@@ -1,6 +1,7 @@
 """FastAPI application entry point for Twiggy Commerce Backend."""
 
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +14,7 @@ from app.database.session import init_db
 from app.schemas.common import HealthResponse
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -29,15 +31,19 @@ app = FastAPI(
         "Twiggy Genie Commerce Backend providing restaurant discovery, "
         "menu browsing, cart management, and order placement APIs."
     ),
+    debug=settings.app_debug,
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
 )
 
+_origins = settings.cors_origin_list
+_allow_credentials = "*" not in _origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
+    allow_origins=_origins,
+    allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -47,6 +53,16 @@ app.add_middleware(
 async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
     """Translate domain exceptions into structured HTTP JSON error responses."""
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Prevent internal stack traces or environment details from leaking in HTTP 500 responses."""
+    logger.exception("Unhandled backend exception: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "An unexpected internal server error occurred."},
+    )
 
 
 @app.get(

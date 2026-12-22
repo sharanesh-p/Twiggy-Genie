@@ -6,6 +6,8 @@ from typing import Annotated, Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from src.backend_client import BackendClientError, TwiggyBackendClient
 from src.config import get_mcp_settings
@@ -65,6 +67,18 @@ def create_mcp_server(
         ),
         log_level=settings.log_level,
     )
+
+    @server.custom_route("/health", methods=["GET"])
+    async def health_check(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": settings.mcp_server_name,
+                "version": settings.mcp_server_version,
+                "transport": "streamable-http",
+                "mcp_path": settings.mcp_path,
+            }
+        )
 
     @server.tool(
         name="search_restaurants",

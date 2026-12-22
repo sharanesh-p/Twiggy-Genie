@@ -71,8 +71,11 @@ Twiggy-Genie/
 ├── documentation/        # Detailed specs, API contracts, and challenge notes
 ├── .env.example          # Environment variable template (no real secrets)
 ├── .gitignore            # Git ignore rules for Python, Node.js, DBs, and .env files
+├── render.yaml           # Managed Render deployment blueprint (PostgreSQL + Backend + MCP + Static Web)
 ├── ARCHITECTURE.md       # System architecture and data/MCP design
-└── README.md             # Project overview and setup guide
+├── DEPLOYMENT.md         # Production deployment, environment, and troubleshooting guide
+├── README.md             # Project overview and local setup guide
+└── SUBMISSION.md         # Challenge submission summary and readiness checklist
 ```
 
 ## Twiggy Commerce Backend — Setup & Run Guide
@@ -330,4 +333,4 @@ npm run build
 - **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
 - **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
 - **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
-- **Upcoming Stages:** Deployment & final challenge polish.
+- **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests (`25` backend + `4` MCP + `3` frontend tests), `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`. See [DEPLOYMENT.md](DEPLOYMENT.md) to deploy with your cloud & LLM credentials.

@@ -71,4 +71,5 @@ To ensure portability from SQLite to PostgreSQL:
 
 - **Credential Isolation**: API keys and database URLs are injected solely via environment variables (`.env`, templated by `.env.example`).
 - **Input Validation**: Strict Pydantic schemas on backend endpoints and typed parameter schemas on MCP tools.
-- **Error Handling**: Structured HTTP error responses and graceful MCP tool error propagation so the assistant never fabricates order or cart state.
+- **Error Handling**: Structured HTTP error responses, a catch-all HTTP 500 handler in `backend/app/main.py` (`APP_DEBUG=false`), and graceful MCP tool error propagation so internal stack traces and credentials are never leaked.
+- **Production Database & CORS**: `normalize_database_url` converts `postgres://` / `postgresql://` URLs to `postgresql+psycopg://` for managed PostgreSQL deployments, and CORS credentials are disabled if wildcard origins are used. See [`DEPLOYMENT.md`](DEPLOYMENT.md) for the production hosting architecture.

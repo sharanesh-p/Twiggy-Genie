@@ -1,9 +1,10 @@
 /**
  * Central HTTP client for Twiggy Commerce Backend & AI Chat APIs.
- * Reads base URL from VITE_API_BASE_URL (defaulting to http://localhost:8000).
+ * Reads base URL from VITE_API_BASE_URL (falling back to localhost only in dev mode).
  */
 
-const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+const RAW_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '');
 export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
 
 export class ApiError extends Error {
@@ -16,6 +17,13 @@ export class ApiError extends Error {
 }
 
 async function request(path, options = {}) {
+  if (!API_BASE_URL) {
+    throw new ApiError(
+      'Frontend VITE_API_BASE_URL is not configured for production.',
+      0,
+      'config'
+    );
+  }
   const url = `${API_BASE_URL}${path}`;
   const config = {
     headers: {

@@ -13,8 +13,9 @@ class Settings(BaseSettings):
     """Settings sourced from environment variables with safe local defaults."""
 
     app_name: str = "Twiggy Commerce Backend"
-    app_version: str = "0.4.0"
+    app_version: str = "1.0.0"
     app_env: str = "development"
+    app_debug: bool = False
     log_level: str = "INFO"
 
     database_url: str = f"sqlite:///{DEFAULT_SQLITE_PATH}"

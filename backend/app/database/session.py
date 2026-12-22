@@ -14,6 +14,16 @@ class Base(DeclarativeBase):
     """Base declarative class for all ORM models."""
 
 
+def normalize_database_url(url: str) -> str:
+    """Normalize managed PostgreSQL URLs to SQLAlchemy psycopg driver syntax."""
+    cleaned = url.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned.removeprefix("postgres://")
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned.removeprefix("postgresql://")
+    return cleaned
+
+
 def _is_sqlite(url: str) -> bool:
     return url.startswith("sqlite")
 
@@ -30,18 +40,19 @@ def _ensure_sqlite_parent_dir(url: str) -> None:
 
 def create_db_engine(database_url: str) -> Engine:
     """Create a SQLAlchemy engine compatible with SQLite and PostgreSQL."""
-    _ensure_sqlite_parent_dir(database_url)
+    normalized_url = normalize_database_url(database_url)
+    _ensure_sqlite_parent_dir(normalized_url)
     connect_args: dict[str, Any] = {}
-    if _is_sqlite(database_url):
+    if _is_sqlite(normalized_url):
         connect_args["check_same_thread"] = False
 
     db_engine = create_engine(
-        database_url,
+        normalized_url,
         connect_args=connect_args,
         pool_pre_ping=True,
     )
 
-    if _is_sqlite(database_url):
+    if _is_sqlite(normalized_url):
         @event.listens_for(db_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
             cursor = dbapi_connection.cursor()
