@@ -59,7 +59,10 @@ def test_create_order_snapshots_clears_cart_and_lists_history(
     db_item.price = 999.0
     db_session.commit()
 
-    order_detail = client.get(f"/api/orders/{order['id']}").json()
+    order_detail = client.get(
+        f"/api/orders/{order['id']}",
+        params={"user_id": user_id},
+    ).json()
     assert order_detail["items"][0]["item_name"] == item_a["name"]
     assert order_detail["items"][0]["unit_price"] == item_a["price"]
     assert order_detail["total_amount"] == expected_total
@@ -70,6 +73,41 @@ def test_create_order_snapshots_clears_cart_and_lists_history(
     history = history_resp.json()
     assert len(history) == 1
     assert history[0]["id"] == order["id"]
+
+
+def test_order_retrieval_requires_ownership_and_handles_missing(client: TestClient) -> None:
+    restaurants = client.get("/api/restaurants").json()
+    dosa_darbar = next(r for r in restaurants if r["name"] == "Dosa Darbar")
+    menu = client.get(f"/api/restaurants/{dosa_darbar['id']}/menu").json()
+    avail_item = next(i for i in menu if i["is_available"])
+
+    owner_id = "order-owner-1"
+    client.post(
+        "/api/cart/items",
+        json={"user_id": owner_id, "menu_item_id": avail_item["id"], "quantity": 1},
+    )
+    order = client.post(
+        "/api/orders",
+        json={"user_id": owner_id, "delivery_address": "15 Jayanagar 4th Block, Bengaluru"},
+    ).json()
+
+    # Missing user_id query parameter must be rejected
+    missing_user_resp = client.get(f"/api/orders/{order['id']}")
+    assert missing_user_resp.status_code == 422
+
+    # Another user must receive HTTP 403 Forbidden
+    forbidden_resp = client.get(
+        f"/api/orders/{order['id']}",
+        params={"user_id": "other-user"},
+    )
+    assert forbidden_resp.status_code == 403
+
+    # Non-existent order must receive HTTP 404 Not Found
+    not_found_resp = client.get(
+        "/api/orders/99999",
+        params={"user_id": owner_id},
+    )
+    assert not_found_resp.status_code == 404
 
 
 def test_order_validation_empty_cart_and_unavailable_restaurant(

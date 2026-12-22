@@ -110,8 +110,12 @@ def create_order(db: Session, payload: CreateOrderRequest) -> OrderResponse:
     return _build_order_response(created_order)
 
 
-def get_order(db: Session, order_id: int, user_id: str | None = None) -> OrderResponse:
-    """Retrieve details for a specific order, optionally verifying user ownership."""
+def get_order(db: Session, order_id: int, user_id: str) -> OrderResponse:
+    """Retrieve details for a specific order after enforcing mandatory user ownership."""
+    cleaned_user_id = user_id.strip()
+    if not cleaned_user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+
     order = db.scalar(
         select(Order)
         .options(selectinload(Order.restaurant), selectinload(Order.items))
@@ -120,7 +124,7 @@ def get_order(db: Session, order_id: int, user_id: str | None = None) -> OrderRe
     if order is None:
         raise NotFoundError(f"Order with id {order_id} was not found.")
 
-    if user_id is not None and order.user_id != user_id.strip():
+    if order.user_id != cleaned_user_id:
         raise ForbiddenError("Order does not belong to the requesting user.")
 
     return _build_order_response(order)

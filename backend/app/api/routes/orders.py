@@ -49,7 +49,7 @@ def list_user_orders(
     "/{order_id}",
     response_model=OrderResponse,
     summary="Get order details",
-    description="Retrieve full details and status for a specific order.",
+    description="Retrieve full details and status for a specific order after verifying user ownership.",
     responses={
         403: {"model": ErrorResponse, "description": "Order belongs to a different user"},
         404: {"model": ErrorResponse, "description": "Order not found"},
@@ -57,7 +57,7 @@ def list_user_orders(
 )
 def get_order(
     order_id: int = Path(..., gt=0, description="Unique order ID"),
-    user_id: str | None = Query(default=None, min_length=1, max_length=100, description="Optional user ID for ownership check"),
+    user_id: str = Query(..., min_length=1, max_length=100, description="Requesting user/session identifier"),
     db: Session = Depends(get_db),
 ) -> OrderResponse:
     return order_service.get_order(db=db, order_id=order_id, user_id=user_id)
