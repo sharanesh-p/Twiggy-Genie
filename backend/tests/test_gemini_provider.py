@@ -1,0 +1,395 @@
+"""Regression tests for Gemini thought_signature preservation and OpenAI provider stability."""
+
+import json
+from types import SimpleNamespace
+from typing import Any
+
+from google.genai import types as genai_types
+import pytest
+from sqlalchemy.orm import Session
+
+from app.services.llm_provider import (
+    GeminiLLMProvider,
+    OpenAICompatibleLLMProvider,
+)
+from tests.test_ai_chat import open_wired_chat_client
+
+
+@pytest.fixture()
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _make_gemini_response(content: genai_types.Content) -> SimpleNamespace:
+    return SimpleNamespace(candidates=[SimpleNamespace(content=content)])
+
+
+@pytest.mark.anyio
+async def test_gemini_preserves_thought_signature_with_real_mcp_execution(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Single tool-call round trip preserves thought_signature and executes real MCP search."""
+    recorded_requests: list[list[genai_types.Content]] = []
+    sig_1 = b"gemini-thought-sig-iter-1"
+
+    provider = GeminiLLMProvider(api_key="test-gemini-key", model="gemini-2.5-flash")
+
+    async def fake_generate_content(*, model: str, contents: list[genai_types.Content], config: Any):
+        recorded_requests.append(contents)
+        if len(recorded_requests) == 1:
+            model_content = genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        thought=True,
+                        text="I should search for South Indian restaurants.",
+                        thought_signature=b"gemini-thought-part-sig",
+                    ),
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="gem_call_1",
+                            name="search_restaurants",
+                            args={"cuisine": "South Indian"},
+                        ),
+                        thought_signature=sig_1,
+                    ),
+                ],
+            )
+            return _make_gemini_response(model_content)
+
+        # Second call: verify first model turn retained exact thought_signature and tool result follows
+        assert len(contents) == 3
+        assert contents[0].role == "user"
+        assert contents[1].role == "model"
+        assert contents[1].parts[0].thought is True
+        assert contents[1].parts[0].thought_signature == b"gemini-thought-part-sig"
+        assert contents[1].parts[1].function_call.name == "search_restaurants"
+        assert contents[1].parts[1].thought_signature == sig_1
+
+        assert contents[2].role == "user"
+        fr = contents[2].parts[0].function_response
+        assert fr.name == "search_restaurants"
+        assert fr.id == "gem_call_1"
+        assert fr.response["count"] == 1
+        assert fr.response["restaurants"][0]["name"] == "Dosa Darbar"
+
+        return _make_gemini_response(
+            genai_types.Content(
+                role="model",
+                parts=[genai_types.Part.from_text(text="Found Dosa Darbar in Jayanagar!")],
+            )
+        )
+
+    provider._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=fake_generate_content)
+        )
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: provider,
+    ) as (api_client, _store):
+        resp = await api_client.post(
+            "/api/chat",
+            json={"user_id": "gem-user-1", "message": "Find South Indian restaurants"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["reply"] == "Found Dosa Darbar in Jayanagar!"
+        assert data["tool_calls"][0]["tool_name"] == "search_restaurants"
+        assert data["tool_calls"][0]["result"]["restaurants"][0]["name"] == "Dosa Darbar"
+        assert len(recorded_requests) == 2
+
+
+@pytest.mark.anyio
+async def test_gemini_multiple_tool_calls_and_multiple_iterations_preserve_all_signatures(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Multiple parallel tool calls and multiple iterations preserve every thought_signature."""
+    recorded_requests: list[list[genai_types.Content]] = []
+    sig_multi_a = b"sig-multi-a"
+    sig_multi_b = b"sig-multi-b"
+    sig_iter_2 = b"sig-iter-2-add-cart"
+
+    provider = GeminiLLMProvider(api_key="test-gemini-key", model="gemini-2.5-flash")
+
+    async def fake_generate_content(*, model: str, contents: list[genai_types.Content], config: Any):
+        recorded_requests.append(contents)
+        turn = len(recorded_requests)
+
+        if turn == 1:
+            # Iteration 1: 2 parallel tool calls, each with its own thought_signature
+            return _make_gemini_response(
+                genai_types.Content(
+                    role="model",
+                    parts=[
+                        genai_types.Part(
+                            function_call=genai_types.FunctionCall(
+                                id="call_a",
+                                name="search_restaurants",
+                                args={"cuisine": "South Indian"},
+                            ),
+                            thought_signature=sig_multi_a,
+                        ),
+                        genai_types.Part(
+                            function_call=genai_types.FunctionCall(
+                                id="call_b",
+                                name="get_restaurant_menu",
+                                args={"restaurant_id": 2},
+                            ),
+                            thought_signature=sig_multi_b,
+                        ),
+                    ],
+                )
+            )
+
+        if turn == 2:
+            # Verify both parallel function calls + both grouped responses exist
+            assert contents[1].role == "model"
+            assert contents[1].parts[0].thought_signature == sig_multi_a
+            assert contents[1].parts[1].thought_signature == sig_multi_b
+            assert contents[2].role == "user"
+            assert len(contents[2].parts) == 2
+            assert contents[2].parts[0].function_response.name == "search_restaurants"
+            assert contents[2].parts[0].function_response.id == "call_a"
+            assert contents[2].parts[1].function_response.name == "get_restaurant_menu"
+            assert contents[2].parts[1].function_response.id == "call_b"
+
+            menu_items = contents[2].parts[1].function_response.response["menu_items"]
+            dosa = next(i for i in menu_items if i["name"] == "Mysore Masala Dosa")
+
+            # Iteration 2: add_to_cart (testing user_id spoofing neutralization + sig_iter_2)
+            return _make_gemini_response(
+                genai_types.Content(
+                    role="model",
+                    parts=[
+                        genai_types.Part(
+                            function_call=genai_types.FunctionCall(
+                                name="add_to_cart",  # omit id to test optional fc.id path too
+                                args={
+                                    "user_id": "attacker-user",
+                                    "restaurant_id": 2,
+                                    "menu_item_id": dosa["menu_item_id"],
+                                    "quantity": 2,
+                                },
+                            ),
+                            thought_signature=sig_iter_2,
+                        )
+                    ],
+                )
+            )
+
+        # Iteration 3: verify ALL prior model turns kept their thought_signatures
+        assert len(contents) == 5
+        assert contents[1].parts[0].thought_signature == sig_multi_a
+        assert contents[1].parts[1].thought_signature == sig_multi_b
+        assert contents[3].role == "model"
+        assert contents[3].parts[0].thought_signature == sig_iter_2
+        assert contents[4].role == "user"
+        assert contents[4].parts[0].function_response.name == "add_to_cart"
+        # No fabricated id when Gemini omitted fc.id
+        assert contents[4].parts[0].function_response.id is None
+        assert contents[4].parts[0].function_response.response["cart"]["total_amount"] == 280.0
+
+        return _make_gemini_response(
+            genai_types.Content(
+                role="model",
+                parts=[genai_types.Part.from_text(text="Added 2 Mysore Masala Dosas (₹280).")],
+            )
+        )
+
+    provider._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=fake_generate_content)
+        )
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: provider,
+    ) as (api_client, _store):
+        resp = await api_client.post(
+            "/api/chat",
+            json={
+                "user_id": "gem-multi-user",
+                "message": "Check South Indian food and add 2 Mysore Masala Dosas",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [t["tool_name"] for t in data["tool_calls"]] == [
+            "search_restaurants",
+            "get_restaurant_menu",
+            "add_to_cart",
+        ]
+        # Session user_id ownership enforced
+        assert data["tool_calls"][2]["arguments"]["user_id"] == "gem-multi-user"
+        assert "280" in data["reply"]
+        assert len(recorded_requests) == 3
+
+        # Verify real DB cart updated
+        cart = (await api_client.get("/api/cart/gem-multi-user")).json()
+        assert cart["item_count"] == 2
+        assert cart["total_amount"] == 280.0
+
+
+@pytest.mark.anyio
+async def test_gemini_order_confirmation_safeguard_and_confirmed_placement(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Gemini attempting place_order without confirmation is blocked; /confirm places real order."""
+    provider = GeminiLLMProvider(api_key="test-gemini-key", model="gemini-2.5-flash")
+    call_count = 0
+
+    async def fake_generate_content(*, model: str, contents: list[genai_types.Content], config: Any):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _make_gemini_response(
+                genai_types.Content(
+                    role="model",
+                    parts=[
+                        genai_types.Part(
+                            function_call=genai_types.FunctionCall(
+                                id="ord_try_1",
+                                name="place_order",
+                                args={
+                                    "user_id": "gem-order-user",
+                                    "delivery_address": "12 Indiranagar, Bengaluru",
+                                },
+                            ),
+                            thought_signature=b"sig-order-gate",
+                        )
+                    ],
+                )
+            )
+        assert contents[1].parts[0].thought_signature == b"sig-order-gate"
+        gate_payload = contents[2].parts[0].function_response.response
+        assert gate_payload["confirmation_required"] is True
+        return _make_gemini_response(
+            genai_types.Content(
+                role="model",
+                parts=[genai_types.Part.from_text(text="Please confirm your Dosa Darbar order.")],
+            )
+        )
+
+    provider._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=fake_generate_content)
+        )
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: provider,
+    ) as (api_client, _store):
+        # Seed cart via REST
+        menu = (await api_client.get("/api/restaurants/2/menu")).json()
+        item = next(i for i in menu if i["is_available"])
+        await api_client.post(
+            "/api/cart/items",
+            json={"user_id": "gem-order-user", "menu_item_id": item["id"], "quantity": 1},
+        )
+
+        # Gemini tries place_order -> blocked by confirmation gate
+        chat_resp = await api_client.post(
+            "/api/chat",
+            json={
+                "user_id": "gem-order-user",
+                "message": "Order now to 12 Indiranagar, Bengaluru",
+            },
+        )
+        assert chat_resp.status_code == 200
+        chat_data = chat_resp.json()
+        assert chat_data["requires_confirmation"] is True
+        assert chat_data["order"] is None
+        assert chat_data["tool_calls"][0]["blocked_for_confirmation"] is True
+
+        # Confirm via /api/chat/confirm -> creates real order
+        confirm_resp = await api_client.post(
+            "/api/chat/confirm",
+            json={
+                "session_id": chat_data["session_id"],
+                "user_id": "gem-order-user",
+                "confirm": True,
+                "delivery_address": "12 Indiranagar, Bengaluru",
+            },
+        )
+        assert confirm_resp.status_code == 200
+        order = confirm_resp.json()["order"]
+        assert order["order_status"] == "PLACED"
+
+        # Cross-user order access remains forbidden
+        forbidden = await api_client.get(
+            f"/api/orders/{order['id']}",
+            params={"user_id": "other-user"},
+        )
+        assert forbidden.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_provider_unchanged(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """OpenAICompatibleLLMProvider continues formatting tool_calls and tool messages cleanly."""
+    recorded_payloads: list[list[dict[str, Any]]] = []
+    provider = OpenAICompatibleLLMProvider(
+        api_key="test-openai-key",
+        model="gpt-4o-mini",
+        base_url="https://api.openai.com/v1",
+    )
+
+    async def fake_create(*, model: str, messages: list[dict[str, Any]], temperature: float, tools: list[dict[str, Any]] | None = None):
+        recorded_payloads.append(messages)
+        if len(recorded_payloads) == 1:
+            tc = SimpleNamespace(
+                id="call_oai_1",
+                function=SimpleNamespace(
+                    name="search_restaurants",
+                    arguments=json.dumps({"cuisine": "Italian"}),
+                ),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))]
+            )
+
+        # Verify OpenAI format preserved (0=system, 1=user, 2=assistant, 3=tool)
+        assert messages[0]["role"] == "system"
+        assert messages[1]["role"] == "user"
+        assert messages[2]["role"] == "assistant"
+        assert messages[2]["tool_calls"][0]["id"] == "call_oai_1"
+        assert messages[3]["role"] == "tool"
+        assert messages[3]["tool_call_id"] == "call_oai_1"
+
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Found Bella Napoli Pizzeria!", tool_calls=[])
+                )
+            ]
+        )
+
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: provider,
+    ) as (api_client, _store):
+        resp = await api_client.post(
+            "/api/chat",
+            json={"user_id": "oai-user", "message": "Find Italian restaurants"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["reply"] == "Found Bella Napoli Pizzeria!"
+        assert len(recorded_payloads) == 2

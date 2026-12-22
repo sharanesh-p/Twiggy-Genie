@@ -36,17 +36,19 @@ class LLMToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    has_provider_id: bool = True
 
 
 @dataclass(frozen=True)
 class LLMMessage:
-    """Provider-agnostic conversation message."""
+    """Provider-agnostic conversation message with optional lossless provider content."""
 
     role: Literal["system", "user", "assistant", "tool"]
     content: str | None = None
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     tool_call_id: str | None = None
     name: str | None = None
+    provider_content: Any = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class LLMResponse:
 
     text: str | None = None
     tool_calls: list[LLMToolCall] = field(default_factory=list)
+    provider_content: Any = None
 
 
 class BaseLLMProvider(ABC):
@@ -226,15 +229,48 @@ class GeminiLLMProvider(BaseLLMProvider):
         self._client = genai.Client(api_key=api_key)
 
     @staticmethod
+    def _clone_provider_content(content: genai_types.Content) -> genai_types.Content:
+        """Clone native Gemini Content losslessly (preserving thought parts and thought_signatures)."""
+        dumped = content.model_dump(exclude_none=True)
+        if not dumped.get("role"):
+            dumped["role"] = "model"
+        return genai_types.Content.model_validate(dumped)
+
+    @staticmethod
     def _build_contents(messages: list[LLMMessage]) -> tuple[str | None, list[genai_types.Content]]:
         system_parts: list[str] = []
         contents: list[genai_types.Content] = []
+        native_call_ids: set[str] = set()
+        pending_tool_parts: list[genai_types.Part] = []
+
+        def _flush_tool_parts() -> None:
+            if pending_tool_parts:
+                contents.append(genai_types.Content(role="user", parts=list(pending_tool_parts)))
+                pending_tool_parts.clear()
 
         for msg in messages:
             if msg.role == "system":
                 if msg.content:
                     system_parts.append(msg.content)
                 continue
+
+            if msg.role == "tool":
+                try:
+                    parsed = json.loads(msg.content or "{}")
+                    response_dict = parsed if isinstance(parsed, dict) else {"result": parsed}
+                except ValueError:
+                    response_dict = {"result": msg.content or ""}
+
+                fr_kwargs: dict[str, Any] = {
+                    "name": msg.name or "tool",
+                    "response": response_dict,
+                }
+                if msg.tool_call_id and msg.tool_call_id in native_call_ids:
+                    fr_kwargs["id"] = msg.tool_call_id
+                pending_tool_parts.append(genai_types.Part.from_function_response(**fr_kwargs))
+                continue
+
+            _flush_tool_parts()
 
             if msg.role == "user":
                 contents.append(
@@ -244,6 +280,20 @@ class GeminiLLMProvider(BaseLLMProvider):
                     )
                 )
             elif msg.role == "assistant":
+                for tc in msg.tool_calls:
+                    if tc.has_provider_id and tc.id:
+                        native_call_ids.add(tc.id)
+
+                if msg.provider_content is not None:
+                    if isinstance(msg.provider_content, genai_types.Content):
+                        preserved = GeminiLLMProvider._clone_provider_content(msg.provider_content)
+                    else:
+                        preserved = genai_types.Content.model_validate(msg.provider_content)
+                        if not preserved.role:
+                            preserved.role = "model"
+                    contents.append(preserved)
+                    continue
+
                 parts: list[genai_types.Part] = []
                 if msg.content:
                     parts.append(genai_types.Part.from_text(text=msg.content))
@@ -256,24 +306,8 @@ class GeminiLLMProvider(BaseLLMProvider):
                     )
                 if parts:
                     contents.append(genai_types.Content(role="model", parts=parts))
-            elif msg.role == "tool":
-                try:
-                    parsed = json.loads(msg.content or "{}")
-                    response_dict = parsed if isinstance(parsed, dict) else {"result": parsed}
-                except ValueError:
-                    response_dict = {"result": msg.content or ""}
-                contents.append(
-                    genai_types.Content(
-                        role="user",
-                        parts=[
-                            genai_types.Part.from_function_response(
-                                name=msg.name or "tool",
-                                response=response_dict,
-                            )
-                        ],
-                    )
-                )
 
+        _flush_tool_parts()
         system_instruction = "\n\n".join(system_parts) if system_parts else None
         return system_instruction, contents
 
@@ -316,25 +350,34 @@ class GeminiLLMProvider(BaseLLMProvider):
 
         tool_calls: list[LLMToolCall] = []
         text_parts: list[str] = []
+        preserved_content: genai_types.Content | None = None
 
         candidates = getattr(response, "candidates", None) or []
         if candidates and getattr(candidates[0], "content", None):
-            for part in candidates[0].content.parts or []:
+            raw_content = candidates[0].content
+            preserved_content = self._clone_provider_content(raw_content)
+            for part in raw_content.parts or []:
+                if getattr(part, "thought", False):
+                    continue
                 if getattr(part, "text", None):
                     text_parts.append(part.text)
                 if getattr(part, "function_call", None):
                     fc = part.function_call
+                    raw_id = getattr(fc, "id", None)
+                    has_provider_id = bool(raw_id)
                     tool_calls.append(
                         LLMToolCall(
-                            id=getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:10]}",
+                            id=raw_id or f"call_{uuid.uuid4().hex[:10]}",
                             name=fc.name,
                             arguments=dict(fc.args or {}),
+                            has_provider_id=has_provider_id,
                         )
                     )
 
         return LLMResponse(
             text="\n".join(text_parts).strip() if text_parts else None,
             tool_calls=tool_calls,
+            provider_content=preserved_content if tool_calls else None,
         )
 
 

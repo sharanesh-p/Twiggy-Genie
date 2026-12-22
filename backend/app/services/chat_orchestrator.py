@@ -208,6 +208,7 @@ class ChatOrchestrator:
                     role="assistant",
                     content=llm_response.text,
                     tool_calls=llm_response.tool_calls,
+                    provider_content=llm_response.provider_content,
                 )
             )
 
