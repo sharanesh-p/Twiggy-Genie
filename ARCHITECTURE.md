@@ -45,17 +45,21 @@ flowchart LR
 ### 2.5 Documentation (`documentation/`)
 - Houses supplementary technical documentation such as REST API contracts, MCP tool specifications, and evaluation/demo notes.
 
-## 3. Planned Data Model (SQLite → PostgreSQL)
+## 3. Data Model (SQLite → PostgreSQL)
 
 To ensure portability from SQLite to PostgreSQL:
-- Avoid SQLite-only SQL dialects in queries; rely on standard SQLAlchemy models and migrations.
-- Planned core entities:
-  - `restaurants`: id, name, cuisine, city/area, rating, delivery_time_mins, is_open
-  - `menu_items`: id, restaurant_id (FK), name, description, category, price, is_veg, is_available
-  - `carts`: id, session_id, restaurant_id (nullable FK), created_at, updated_at
-  - `cart_items`: id, cart_id (FK), menu_item_id (FK), quantity, unit_price
-  - `orders`: id, session_id, restaurant_id (FK), status, subtotal, tax, delivery_fee, total_amount, delivery_address, created_at
-  - `order_items`: id, order_id (FK), menu_item_id (FK), item_name, quantity, unit_price
+- Rely on standard SQLAlchemy 2.0 ORM types (`Numeric(10, 2, asdecimal=False)`, `DateTime(timezone=True)`, `SqlEnum(..., native_enum=False)`) and enable `PRAGMA foreign_keys=ON` for SQLite connections.
+- Implemented Stage 2 core entities (`backend/app/models/entities.py`):
+  - `restaurants`: `id`, `name` (unique), `description`, `cuisine_type`, `location`, `rating`, `delivery_time`, `is_available`
+  - `menu_items`: `id`, `restaurant_id` (FK), `name`, `description`, `category`, `price`, `is_vegetarian`, `is_available`
+  - `carts`: `id`, `user_id` (unique session/user identifier), `restaurant_id` (nullable FK), `created_at`
+  - `cart_items`: `id`, `cart_id` (FK), `menu_item_id` (FK), `quantity` (`> 0`), `unit_price`
+  - `orders`: `id`, `user_id`, `restaurant_id` (FK), `total_amount`, `order_status` (`PLACED`, `CONFIRMED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `CANCELLED`), `delivery_address`, `created_at`
+  - `order_items`: `id`, `order_id` (FK), `menu_item_id` (FK), `item_name` (snapshot), `quantity` (`> 0`), `unit_price` (snapshot)
+
+### Initial Scope & Known Limitations
+- **Session-based User Identity:** Stage 2 uses a lightweight `user_id` string (user/session identifier) without JWT/OAuth authentication. Ownership checks verify that `cart_item.cart.user_id` and `order.user_id` match the requesting `user_id`, which assumes trusted client/MCP session IDs until authentication is added if required later.
+- **No Tax/Delivery Fee or Payment Gateway Yet:** `total_amount` currently equals the sum of backend-calculated item subtotals (`unit_price * quantity`), and orders start in `PLACED` status without simulated background status progression or payment processing.
 
 ## 4. Security & Reliability Design
 

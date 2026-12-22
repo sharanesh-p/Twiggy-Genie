@@ -29,28 +29,94 @@
 ```text
 Twiggy-Genie/
 ├── backend/
-│   ├── app/              # FastAPI application modules (API, models, schemas, services)
-│   └── tests/            # Backend unit and API integration tests
+│   ├── app/
+│   │   ├── api/          # FastAPI routers and REST endpoints
+│   │   ├── core/         # Environment settings and domain exceptions
+│   │   ├── database/     # SQLAlchemy engine, session management, and init_db
+│   │   ├── models/       # SQLAlchemy ORM models and OrderStatus enum
+│   │   ├── schemas/      # Pydantic request/response schemas
+│   │   ├── services/     # Commerce business logic (restaurants, cart, orders)
+│   │   └── main.py       # FastAPI application entry point
+│   ├── tests/            # Pytest suite using an isolated test database
+│   ├── pytest.ini        # Pytest configuration
+│   └── requirements.txt  # Backend Python dependencies
 ├── mcp_server/
-│   ├── src/              # MCP server implementation and tool definitions
-│   └── tests/            # MCP tool and transport tests
+│   ├── src/              # MCP server implementation and tool definitions (upcoming)
+│   └── tests/            # MCP tool and transport tests (upcoming)
 ├── frontend/
-│   └── src/              # React.js application source code
-├── dataset/              # Restaurant & menu seed data files
+│   └── src/              # React.js application source code (upcoming)
+├── dataset/
+│   ├── restaurants.json  # Sample catalog (6 restaurants, 8-9 menu items each)
+│   └── seed.py           # Idempotent database seed script
 ├── documentation/        # Detailed specs, API contracts, and challenge notes
 ├── .env.example          # Environment variable template (no real secrets)
 ├── .gitignore            # Git ignore rules for Python, Node.js, DBs, and .env files
-├── ARCHITECTURE.md       # System architecture and planned data/MCP design
+├── ARCHITECTURE.md       # System architecture and data/MCP design
 └── README.md             # Project overview and setup guide
+```
+
+## Twiggy Commerce Backend — Setup & Run Guide
+
+### 1. Create Virtual Environment & Install Dependencies
+
+From the repository root:
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# macOS/Linux:
+# source .venv/bin/activate
+
+pip install -r backend/requirements.txt
+```
+
+### 2. Configure Environment Variables
+
+```bash
+cp .env.example .env
+```
+
+By default, `DATABASE_URL` points to a local SQLite database (`sqlite:///./backend/twiggy_genie.db`). Update `DATABASE_URL` in `.env` when migrating to PostgreSQL.
+
+### 3. Seed the Database
+
+Run the idempotent seed script from the repository root (safe to run multiple times without creating duplicate records):
+
+```bash
+python dataset/seed.py
+```
+
+### 4. Start the FastAPI Server
+
+From the `backend/` directory:
+
+```bash
+cd backend
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+- Health check: `http://localhost:8000/health`
+- Interactive Swagger UI: `http://localhost:8000/docs`
+- ReDoc UI: `http://localhost:8000/redoc`
+
+### 5. Run Backend Tests
+
+Tests use an isolated temporary SQLite database and do not modify your development database:
+
+```bash
+cd backend
+pytest -v
 ```
 
 ## Security & Configuration
 
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
-- `.env` is excluded from version control via `.gitignore`.
+- `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
 
 ## Current Project Status
 
 - **Stage 1 (Initial Setup):** Completed repository cloning, modular folder structure, environment templates, `.gitignore`, and architectural documentation.
-- Application features are not implemented yet and will be built incrementally in subsequent stages.
+- **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), Swagger `/docs`, and pytest verification.
+- **Upcoming Stages:** Twiggy MCP Server (Stage 3), AI Orchestration, and Genie Web Application (React.js).

@@ -1,0 +1,484 @@
+[
+  {
+    "name": "Spice Route Kitchen",
+    "description": "Authentic North Indian tandoor specialties, rich curries, and slow-cooked biryanis.",
+    "cuisine_type": "North Indian",
+    "location": "Indiranagar, Bengaluru",
+    "rating": 4.6,
+    "delivery_time": 30,
+    "is_available": true,
+    "menu_items": [
+      {
+        "name": "Paneer Tikka Masala",
+        "description": "Char-grilled cottage cheese simmered in spiced tomato cashew gravy.",
+        "category": "Main Course",
+        "price": 320.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Butter Chicken",
+        "description": "Tandoori chicken pieces folded into velvety butter-tomato makhani sauce.",
+        "category": "Main Course",
+        "price": 360.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Dal Makhani",
+        "description": "Black lentils slow-simmered overnight with butter, cream, and fenugreek.",
+        "category": "Main Course",
+        "price": 270.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Garlic Naan",
+        "description": "Soft tandoor-baked flatbread brushed with roasted garlic butter.",
+        "category": "Breads",
+        "price": 65.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Tandoori Roti",
+        "description": "Whole wheat crisp flatbread baked in a clay oven.",
+        "category": "Breads",
+        "price": 45.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chicken Seekh Kebab",
+        "description": "Spiced minced chicken skewers grilled over charcoal with mint chutney.",
+        "category": "Starters",
+        "price": 290.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Subz Dum Biryani",
+        "description": "Fragrant basmati rice layered with spiced seasonal vegetables and saffron.",
+        "category": "Rice & Biryani",
+        "price": 295.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Gulab Jamun",
+        "description": "Warm milk-solid dumplings soaked in cardamom rose syrup (2 pcs).",
+        "category": "Desserts",
+        "price": 110.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Mango Lassi",
+        "description": "Chilled yogurt smoothie blended with Alphonso mango pulp.",
+        "category": "Beverages",
+        "price": 120.0,
+        "is_vegetarian": true,
+        "is_available": false
+      }
+    ]
+  },
+  {
+    "name": "Dosa Darbar",
+    "description": "Crispy South Indian dosas, fluffy idlis, filter coffee, and coastal curries.",
+    "cuisine_type": "South Indian",
+    "location": "Jayanagar, Bengaluru",
+    "rating": 4.7,
+    "delivery_time": 25,
+    "is_available": true,
+    "menu_items": [
+      {
+        "name": "Mysore Masala Dosa",
+        "description": "Crisp fermented crepe smeared with red garlic chutney and potato masala.",
+        "category": "Dosas",
+        "price": 140.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Ghee Roast Dosa",
+        "description": "Golden paper-thin dosa roasted in pure cow ghee with sambar and chutneys.",
+        "category": "Dosas",
+        "price": 155.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Idli Vada Combo",
+        "description": "Two steamed rice cakes paired with one crispy medu vada and sambar.",
+        "category": "Breakfast",
+        "price": 110.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Rava Onion Uttapam",
+        "description": "Thick semolina pancake topped with caramelized onions, chilies, and curry leaves.",
+        "category": "Breakfast",
+        "price": 135.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chettinad Chicken Curry",
+        "description": "Fiery Tamil-style chicken simmered with roasted black pepper, star anise, and coconut.",
+        "category": "Main Course",
+        "price": 310.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Malabar Parotta",
+        "description": "Flaky layered South Indian flatbread (2 pcs).",
+        "category": "Breads",
+        "price": 75.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Bisi Bele Bath",
+        "description": "Spiced rice and lentil medley cooked with tamarind and roasted cashews.",
+        "category": "Rice & Bowls",
+        "price": 165.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Madras Filter Coffee",
+        "description": "Traditional decoction coffee frothed with hot milk.",
+        "category": "Beverages",
+        "price": 60.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Payasam Cup",
+        "description": "Warm vermicelli milk pudding garnished with raisins and ghee-roasted nuts.",
+        "category": "Desserts",
+        "price": 95.0,
+        "is_vegetarian": true,
+        "is_available": true
+      }
+    ]
+  },
+  {
+    "name": "Wok & Dragon",
+    "description": "Pan-Asian wok-tossed noodles, dim sum, ramen bowls, and spicy Thai curries.",
+    "cuisine_type": "Pan-Asian",
+    "location": "Koramangala, Bengaluru",
+    "rating": 4.4,
+    "delivery_time": 35,
+    "is_available": true,
+    "menu_items": [
+      {
+        "name": "Veg Hakka Noodles",
+        "description": "Wok-tossed noodles with crunchy bell peppers, cabbage, carrots, and soy.",
+        "category": "Noodles",
+        "price": 220.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Kung Pao Chicken",
+        "description": "Diced chicken stir-fried with dried red chilies, scallions, and roasted peanuts.",
+        "category": "Main Course",
+        "price": 340.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Crispy Chilli Paneer",
+        "description": "Golden fried paneer cubes tossed in spicy garlic-soy chili glaze.",
+        "category": "Starters",
+        "price": 260.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chicken Steamed Momos",
+        "description": "Juicy minced chicken dumplings served with fiery Schezwan dip (6 pcs).",
+        "category": "Dim Sum",
+        "price": 195.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Thai Green Curry Veg",
+        "description": "Aromatic coconut milk curry with Thai herbs, broccoli, and jasmine rice.",
+        "category": "Bowls",
+        "price": 310.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Burnt Garlic Fried Rice",
+        "description": "Fragrant wok-fried rice infused with crispy golden garlic and spring onions.",
+        "category": "Rice",
+        "price": 230.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Hot & Sour Chicken Soup",
+        "description": "Hearty broth with shredded chicken, mushrooms, bamboo shoots, and white pepper.",
+        "category": "Soups",
+        "price": 165.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Matcha Cheesecake Slice",
+        "description": "Creamy Japanese-style green tea cheesecake.",
+        "category": "Desserts",
+        "price": 210.0,
+        "is_vegetarian": true,
+        "is_available": false
+      },
+      {
+        "name": "Iced Peach Tea",
+        "description": "Chilled brewed black tea infused with sweet peach nectar.",
+        "category": "Beverages",
+        "price": 115.0,
+        "is_vegetarian": true,
+        "is_available": true
+      }
+    ]
+  },
+  {
+    "name": "Bella Napoli Pizzeria",
+    "description": "Wood-fired sourdough pizzas, fresh handmade pastas, and classic Italian desserts.",
+    "cuisine_type": "Italian",
+    "location": "HSR Layout, Bengaluru",
+    "rating": 4.5,
+    "delivery_time": 32,
+    "is_available": true,
+    "menu_items": [
+      {
+        "name": "Margherita Classica",
+        "description": "San Marzano tomato sauce, fresh buffalo mozzarella, and sweet basil leaves.",
+        "category": "Pizza",
+        "price": 330.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Peri Peri Chicken Pizza",
+        "description": "Smoky grilled peri-peri chicken, jalapeños, red onions, and mozzarella.",
+        "category": "Pizza",
+        "price": 420.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Truffle Mushroom Pizza",
+        "description": "Roasted cremini mushrooms, thyme, mozzarella, and white truffle oil.",
+        "category": "Pizza",
+        "price": 395.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Penne Arrabbiata",
+        "description": "Al dente penne tossed in fiery garlic-chili tomato sauce with parmesan.",
+        "category": "Pasta",
+        "price": 290.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chicken Alfredo Fettuccine",
+        "description": "Silky parmesan cream pasta topped with herb-seared chicken strips.",
+        "category": "Pasta",
+        "price": 360.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Cheesy Garlic Bread",
+        "description": "Toasted artisan baguette loaded with herb butter and melted mozzarella.",
+        "category": "Sides",
+        "price": 175.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Classic Caesar Salad",
+        "description": "Crisp romaine lettuce, garlic croutons, shaved parmesan, and dressing.",
+        "category": "Salads",
+        "price": 240.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Tiramisu",
+        "description": "Espresso-soaked savoiardi layered with whipped mascarpone and cocoa.",
+        "category": "Desserts",
+        "price": 230.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Sparkling Lemon Mint",
+        "description": "Refreshing Sicilian lemon fizz with crushed garden mint.",
+        "category": "Beverages",
+        "price": 110.0,
+        "is_vegetarian": true,
+        "is_available": true
+      }
+    ]
+  },
+  {
+    "name": "Green Bowl Co.",
+    "description": "Wholesome protein bowls, cold-pressed juices, wraps, and guilt-free desserts.",
+    "cuisine_type": "Healthy & Salads",
+    "location": "Whitefield, Bengaluru",
+    "rating": 4.3,
+    "delivery_time": 28,
+    "is_available": true,
+    "menu_items": [
+      {
+        "name": "Quinoa Paneer Power Bowl",
+        "description": "Herbed quinoa, grilled paneer, roasted sweet potato, avocado, and tahini drizzle.",
+        "category": "Bowls",
+        "price": 325.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Grilled Chicken Teriyaki Bowl",
+        "description": "Brown rice, teriyaki-glazed chicken breast, edamame, sesame broccoli.",
+        "category": "Bowls",
+        "price": 355.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Falafel Hummus Wrap",
+        "description": "Whole-grain tortilla filled with crispy chickpea falafel, hummus, and greens.",
+        "category": "Wraps",
+        "price": 245.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Smoked Chicken Pesto Wrap",
+        "description": "Basil pesto grilled chicken, baby spinach, and sun-dried tomatoes.",
+        "category": "Wraps",
+        "price": 275.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Mediterranean Greek Salad",
+        "description": "Cucumber, Kalamata olives, cherry tomatoes, feta cheese, and oregano vinaigrette.",
+        "category": "Salads",
+        "price": 255.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Roasted Pumpkin Soup",
+        "description": "Velvety spiced pumpkin soup topped with toasted pepitas.",
+        "category": "Soups",
+        "price": 175.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chia Berry Parfait",
+        "description": "Overnight coconut chia pudding layered with mixed berries and granola.",
+        "category": "Desserts",
+        "price": 190.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "ABC Cold-Pressed Juice",
+        "description": "Freshly pressed apple, beetroot, carrot, and ginger blend.",
+        "category": "Beverages",
+        "price": 145.0,
+        "is_vegetarian": true,
+        "is_available": true
+      }
+    ]
+  },
+  {
+    "name": "Nizam Royal Biryani",
+    "description": "Traditional Hyderabadi dum biryanis, haleem, and Mughlai kebabs.",
+    "cuisine_type": "Hyderabadi",
+    "location": "MG Road, Bengaluru",
+    "rating": 4.2,
+    "delivery_time": 40,
+    "is_available": false,
+    "menu_items": [
+      {
+        "name": "Hyderabadi Chicken Dum Biryani",
+        "description": "Long-grain basmati rice sealed and slow-cooked with marinated chicken and mirchi ka salan.",
+        "category": "Biryani",
+        "price": 340.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Mutton Zafrani Biryani",
+        "description": "Tender mutton chunks slow-cooked with saffron-infused rice and caramelized onions.",
+        "category": "Biryani",
+        "price": 430.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Paneer 65 Biryani",
+        "description": "Crispy spiced paneer tossed into aromatic Hyderabadi dum rice.",
+        "category": "Biryani",
+        "price": 295.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Mirchi Ka Salan",
+        "description": "Classic peanut, sesame, and tamarind curry served with green chilies.",
+        "category": "Sides",
+        "price": 120.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Chicken 65",
+        "description": "Crispy curry-leaf tempered spiced fried chicken bites.",
+        "category": "Starters",
+        "price": 280.0,
+        "is_vegetarian": false,
+        "is_available": true
+      },
+      {
+        "name": "Haleem Bowl",
+        "description": "Rich slow-pounded wheat, lentil, and mutton delicacy topped with ghee and fried onions.",
+        "category": "Specials",
+        "price": 310.0,
+        "is_vegetarian": false,
+        "is_available": false
+      },
+      {
+        "name": "Double Ka Meetha",
+        "description": "Traditional Hyderabadi saffron bread pudding topped with nuts.",
+        "category": "Desserts",
+        "price": 140.0,
+        "is_vegetarian": true,
+        "is_available": true
+      },
+      {
+        "name": "Mint Chaas",
+        "description": "Spiced buttermilk tempered with roasted cumin and fresh coriander.",
+        "category": "Beverages",
+        "price": 70.0,
+        "is_vegetarian": true,
+        "is_available": true
+      }
+    ]
+  }
+]
