@@ -32,12 +32,13 @@ flowchart LR
 - **Persistence Layer**: Uses SQLAlchemy ORM with SQLite for local development and PostgreSQL-compatible types/queries for smooth migration via `DATABASE_URL`.
 
 ### 2.3 Twiggy MCP Server (`mcp_server/`)
-- Built with the official Python MCP SDK using **Streamable HTTP** transport.
-- Exposes atomic, schema-validated tools mapped to Twiggy Commerce Backend operations:
-  - **Discovery**: `search_restaurants`, `get_restaurant_menu`
-  - **Cart Management**: `get_cart`, `add_to_cart`, `update_cart_item`, `remove_from_cart`, `clear_cart`
-  - **Order Lifecycle**: `place_order`, `track_order`, `list_orders`
-- Decouples AI tool contracts from core database models so external MCP clients can also interact with Twiggy Genie cleanly.
+- Built with the official Python MCP SDK v2 (`mcp.server.mcpserver.MCPServer`, `mcp>=2.0.0`) using **Streamable HTTP** transport at `/mcp`.
+- Communicates with the Twiggy Commerce Backend over REST via `TwiggyBackendClient` (`httpx.AsyncClient`), ensuring all cart, pricing, availability, and ownership business rules remain centralized in the backend.
+- Exposes 9 schema-validated MCP tools:
+  - **Discovery & Menu**: `search_restaurants`, `get_restaurant_menu`
+  - **Cart Management**: `add_to_cart`, `get_cart`, `update_cart_item`, `remove_cart_item`
+  - **Order Lifecycle**: `place_order`, `get_order_status`, `get_user_orders`
+- Translates backend 4xx domain errors into MCP `ToolError` (`is_error=True`) responses without leaking internal tracebacks or credentials.
 
 ### 2.4 Dataset (`dataset/`)
 - Stores structured seed data (restaurants, cuisines, menu items, dietary tags, pricing, preparation times) loaded during development and testing.

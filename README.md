@@ -41,8 +41,14 @@ Twiggy-Genie/
 │   ├── pytest.ini        # Pytest configuration
 │   └── requirements.txt  # Backend Python dependencies
 ├── mcp_server/
-│   ├── src/              # MCP server implementation and tool definitions (upcoming)
-│   └── tests/            # MCP tool and transport tests (upcoming)
+│   ├── src/
+│   │   ├── backend_client.py # Async REST client for Twiggy Commerce Backend
+│   │   ├── config.py         # MCP server environment settings
+│   │   ├── main.py           # Streamable HTTP entrypoint
+│   │   └── server.py         # MCPServer setup & 9 commerce tools
+│   ├── tests/                # Streamable HTTP MCP test suite
+│   ├── pytest.ini            # Pytest configuration
+│   └── requirements.txt      # MCP server Python dependencies
 ├── frontend/
 │   └── src/              # React.js application source code (upcoming)
 ├── dataset/
@@ -109,14 +115,73 @@ cd backend
 pytest -v
 ```
 
+## Twiggy MCP Server — Setup, Tools & Verification
+
+### 1. Install MCP Server Dependencies
+
+```bash
+pip install -r mcp_server/requirements.txt
+```
+
+### 2. Start the MCP Server (Streamable HTTP)
+
+Ensure the Twiggy Commerce Backend is running on `BACKEND_BASE_URL` (default `http://localhost:8000`), then run from `mcp_server/`:
+
+```bash
+cd mcp_server
+python -m src.main
+```
+
+- **Streamable HTTP Endpoint:** `http://localhost:8001/mcp` (configured via `MCP_HOST`, `MCP_PORT`, and `MCP_PATH` in `.env`)
+
+### 3. Available MCP Tools
+
+| Tool Name | Parameters | Purpose |
+| :--- | :--- | :--- |
+| `search_restaurants` | `search?`, `cuisine?`, `location?` | Search/list restaurants with IDs, ratings, delivery times, and availability |
+| `get_restaurant_menu` | `restaurant_id` | Retrieve restaurant details and full menu items |
+| `add_to_cart` | `user_id`, `restaurant_id`, `menu_item_id`, `quantity` | Add an item to the user's cart enforcing availability & single-restaurant rules |
+| `get_cart` | `user_id` | View active cart items and backend-calculated totals |
+| `update_cart_item` | `user_id`, `cart_item_id`, `quantity` | Update quantity of a cart item owned by `user_id` |
+| `remove_cart_item` | `user_id`, `cart_item_id` | Remove an item from `user_id`'s cart |
+| `place_order` | `user_id`, `delivery_address` | Place an order from the active cart with item/price snapshots |
+| `get_order_status` | `order_id`, `user_id` | Retrieve order details & status (enforces `user_id` ownership) |
+| `get_user_orders` | `user_id` | List order history for `user_id` |
+
+### 4. Example MCP Client Configuration
+
+Example Streamable HTTP client config (e.g. for an MCP-compatible host/inspector):
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "transport": "streamable-http",
+      "url": "http://localhost:8001/mcp"
+    }
+  }
+}
+```
+
+### 5. Run MCP Server Tests
+
+Tests spin up the FastAPI backend against an isolated temporary SQLite database and connect over Streamable HTTP:
+
+```bash
+cd mcp_server
+pytest -v
+```
+
 ## Security & Configuration
 
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
+- **Prototype Identity Limitation:** `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent accidental cross-user access across carts and orders, but `user_id` itself is caller-supplied and not cryptographically authenticated in this prototype stage.
 
 ## Current Project Status
 
 - **Stage 1 (Initial Setup):** Completed repository cloning, modular folder structure, environment templates, `.gitignore`, and architectural documentation.
-- **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), Swagger `/docs`, and pytest verification.
-- **Upcoming Stages:** Twiggy MCP Server (Stage 3), AI Orchestration, and Genie Web Application (React.js).
+- **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), mandatory order ownership checks, Swagger `/docs`, and pytest verification.
+- **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
+- **Upcoming Stages:** AI Orchestration (LLM + MCP client) and Genie Web Application (React.js).
