@@ -1,0 +1,348 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../App';
+
+function jsonResponse(data, status = 200) {
+  return Promise.resolve(
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  );
+}
+
+describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.history.pushState({}, '', '/');
+    vi.restoreAllMocks();
+  });
+
+  it('renders welcome screen, health degradation warning, and suggested prompts', async () => {
+    globalThis.fetch = vi.fn((url) => {
+      if (url.includes('/api/chat/health')) {
+        return jsonResponse({
+          status: 'degraded',
+          llm_configured: false,
+          llm_provider: 'openai_compatible',
+          llm_model: null,
+          llm_error: 'LLM_API_KEY is missing.',
+          mcp_connected: true,
+          mcp_server_url: 'http://localhost:8001/mcp',
+          discovered_tools: ['search_restaurants'],
+          mcp_error: null,
+        });
+      }
+      if (url.includes('/api/cart/')) {
+        return jsonResponse({
+          id: null,
+          user_id: 'u1',
+          restaurant_id: null,
+          restaurant_name: null,
+          items: [],
+          item_count: 0,
+          total_amount: 0,
+        });
+      }
+      if (url.includes('/api/orders/user/')) {
+        return jsonResponse([]);
+      }
+      return jsonResponse({});
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText(/Welcome to Twiggy Genie/i)).toBeInTheDocument();
+    expect(await screen.findByText(/AI Provider Not Configured:/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Find South Indian restaurants in Jayanagar/i })
+    ).toBeInTheDocument();
+  });
+
+  it('executes chat -> restaurant cards -> menu cards -> order confirmation flow', async () => {
+    const fetchMock = vi.fn((url, options = {}) => {
+      if (url.includes('/api/chat/health')) {
+        return jsonResponse({
+          status: 'ok',
+          llm_configured: true,
+          llm_provider: 'openai_compatible',
+          llm_model: 'gpt-4o-mini',
+          llm_error: null,
+          mcp_connected: true,
+          mcp_server_url: 'http://localhost:8001/mcp',
+          discovered_tools: ['search_restaurants', 'get_restaurant_menu', 'place_order'],
+          mcp_error: null,
+        });
+      }
+      if (url.includes('/api/cart/')) {
+        return jsonResponse({
+          id: 1,
+          user_id: 'u1',
+          restaurant_id: 2,
+          restaurant_name: 'Dosa Darbar',
+          items: [
+            {
+              id: 10,
+              menu_item_id: 11,
+              item_name: 'Mysore Masala Dosa',
+              is_vegetarian: true,
+              quantity: 2,
+              unit_price: 140,
+              subtotal: 280,
+            },
+          ],
+          item_count: 2,
+          total_amount: 280,
+        });
+      }
+      if (url.includes('/api/orders/user/')) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith('/api/chat') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        if (body.message.includes('South Indian')) {
+          return jsonResponse({
+            session_id: 'sess_test_1',
+            user_id: body.user_id,
+            reply: 'Here is Dosa Darbar in Jayanagar.',
+            tool_calls: [
+              {
+                tool_name: 'search_restaurants',
+                arguments: { cuisine: 'South Indian' },
+                is_error: false,
+                blocked_for_confirmation: false,
+                result: {
+                  success: true,
+                  count: 1,
+                  restaurants: [
+                    {
+                      restaurant_id: 2,
+                      name: 'Dosa Darbar',
+                      description: 'Crispy South Indian dosas and filter coffee.',
+                      cuisine_type: 'South Indian',
+                      location: 'Jayanagar, Bengaluru',
+                      rating: 4.7,
+                      delivery_time: 25,
+                      is_available: true,
+                    },
+                  ],
+                },
+              },
+            ],
+            requires_confirmation: false,
+            pending_order: null,
+            order: null,
+          });
+        }
+        if (body.message.includes('menu of Dosa Darbar')) {
+          return jsonResponse({
+            session_id: 'sess_test_1',
+            user_id: body.user_id,
+            reply: 'Here is the menu for Dosa Darbar.',
+            tool_calls: [
+              {
+                tool_name: 'get_restaurant_menu',
+                arguments: { restaurant_id: 2 },
+                is_error: false,
+                blocked_for_confirmation: false,
+                result: {
+                  success: true,
+                  restaurant: { restaurant_id: 2, name: 'Dosa Darbar' },
+                  menu_count: 1,
+                  menu_items: [
+                    {
+                      menu_item_id: 11,
+                      name: 'Mysore Masala Dosa',
+                      description: 'Crisp crepe with red garlic chutney.',
+                      category: 'Dosas',
+                      price: 140,
+                      is_vegetarian: true,
+                      is_available: true,
+                    },
+                  ],
+                },
+              },
+            ],
+            requires_confirmation: false,
+            pending_order: null,
+            order: null,
+          });
+        }
+        return jsonResponse({
+          session_id: 'sess_test_1',
+          user_id: body.user_id,
+          reply: 'Please confirm your order from Dosa Darbar for ₹280.',
+          tool_calls: [
+            {
+              tool_name: 'place_order',
+              arguments: { user_id: body.user_id },
+              is_error: false,
+              blocked_for_confirmation: true,
+              result: null,
+            },
+          ],
+          requires_confirmation: true,
+          pending_order: {
+            confirmation_token: 'conf_abc',
+            restaurant_id: 2,
+            restaurant_name: 'Dosa Darbar',
+            items: [
+              {
+                menu_item_id: 11,
+                item_name: 'Mysore Masala Dosa',
+                quantity: 2,
+                unit_price: 140,
+                subtotal: 280,
+              },
+            ],
+            item_count: 2,
+            total_amount: 280,
+            delivery_address: null,
+          },
+          order: null,
+        });
+      }
+      if (url.endsWith('/api/chat/confirm') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        expect(body.session_id).toBe('sess_test_1');
+        expect(body.confirm).toBe(true);
+        expect(body.delivery_address).toBe('42 MG Road, Bengaluru');
+        return jsonResponse({
+          session_id: 'sess_test_1',
+          user_id: body.user_id,
+          confirmed: true,
+          reply: 'Order #42 has been placed with status PLACED (Total: ₹280).',
+          order: {
+            id: 42,
+            user_id: body.user_id,
+            restaurant_id: 2,
+            restaurant_name: 'Dosa Darbar',
+            total_amount: 280,
+            order_status: 'PLACED',
+            delivery_address: '42 MG Road, Bengaluru',
+            created_at: '2026-12-22T09:00:00Z',
+            items: [],
+          },
+          requires_confirmation: false,
+          pending_order: null,
+        });
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<App />);
+
+    // Step 1: Click suggested prompt -> renders restaurant card
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Find South Indian restaurants in Jayanagar/i })
+    );
+    expect(await screen.findByText('Dosa Darbar')).toBeInTheDocument();
+
+    // Step 2: Click "Ask Genie for Menu" -> renders menu card
+    fireEvent.click(screen.getByRole('button', { name: /Ask Genie for Menu/i }));
+    expect(await screen.findByText('Mysore Masala Dosa')).toBeInTheDocument();
+
+    // Step 3: Ask to place order -> renders OrderConfirmationCard
+    const input = screen.getByLabelText(/Message Twiggy Genie/i);
+    fireEvent.change(input, { target: { value: 'Place my order' } });
+    fireEvent.click(screen.getByRole('button', { name: /Send/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: /Confirm Your Order/i })
+    ).toBeInTheDocument();
+
+    // Step 4: Missing address shows validation message
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
+    expect(await screen.findByText(/at least 5 characters/i)).toBeInTheDocument();
+
+    // Step 5: Enter valid delivery address and confirm -> calls /api/chat/confirm
+    const addrInput = screen.getByLabelText(/Delivery Address/i);
+    fireEvent.change(addrInput, { target: { value: '42 MG Road, Bengaluru' } });
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Order #42 Confirmed/i)).toBeInTheDocument();
+    });
+  });
+
+  it('navigates to Discover Restaurants, Cart, and My Orders pages', async () => {
+    globalThis.fetch = vi.fn((url) => {
+      if (url.includes('/api/chat/health')) {
+        return jsonResponse({
+          status: 'ok',
+          llm_configured: true,
+          llm_provider: 'openai_compatible',
+          llm_model: 'gpt-4o-mini',
+          mcp_connected: true,
+          mcp_server_url: 'http://localhost:8001/mcp',
+          discovered_tools: [],
+        });
+      }
+      if (url.endsWith('/api/restaurants')) {
+        return jsonResponse([
+          {
+            id: 1,
+            name: 'Spice Route Kitchen',
+            description: 'North Indian tandoor specialties.',
+            cuisine_type: 'North Indian',
+            location: 'Indiranagar, Bengaluru',
+            rating: 4.6,
+            delivery_time: 30,
+            is_available: true,
+          },
+        ]);
+      }
+      if (url.includes('/api/cart/')) {
+        return jsonResponse({
+          id: null,
+          user_id: 'u1',
+          restaurant_id: null,
+          restaurant_name: null,
+          items: [],
+          item_count: 0,
+          total_amount: 0,
+        });
+      }
+      if (url.includes('/api/orders/user/')) {
+        return jsonResponse([
+          {
+            id: 7,
+            user_id: 'u1',
+            restaurant_id: 1,
+            restaurant_name: 'Spice Route Kitchen',
+            total_amount: 320,
+            order_status: 'PLACED',
+            delivery_address: '10 Church Street, Bengaluru',
+            created_at: '2026-12-22T09:00:00Z',
+            items: [
+              {
+                id: 1,
+                menu_item_id: 1,
+                item_name: 'Paneer Tikka Masala',
+                quantity: 1,
+                unit_price: 320,
+                subtotal: 320,
+              },
+            ],
+          },
+        ]);
+      }
+      return jsonResponse({});
+    });
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('link', { name: /Discover Restaurants/i }));
+    expect(await screen.findByText('Spice Route Kitchen')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: /^Cart$/i }));
+    expect(await screen.findByText(/Your cart is empty/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: /My Orders/i }));
+    expect(await screen.findByText(/Order #7 — Spice Route Kitchen/i)).toBeInTheDocument();
+    expect(screen.getByText(/Paneer Tikka Masala/i)).toBeInTheDocument();
+  });
+});

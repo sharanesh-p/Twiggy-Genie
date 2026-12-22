@@ -1,0 +1,383 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { api, ApiError } from '../services/api';
+import {
+  getOrCreatePrototypeUserId,
+  getStoredActiveSessionId,
+  getStoredRecentSessions,
+  saveRecentSession,
+  setStoredActiveSessionId,
+} from '../utils/session';
+
+const AppContext = createContext(null);
+
+function makeMsgId() {
+  return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function AppProvider({ children }) {
+  const [userId] = useState(() => getOrCreatePrototypeUserId());
+  const [sessionId, setSessionIdState] = useState(() => getStoredActiveSessionId());
+  const [recentSessions, setRecentSessions] = useState(() => getStoredRecentSessions(userId));
+  const [messages, setMessages] = useState([]);
+  const [pendingConfirmation, setPendingConfirmation] = useState(null);
+  const [isSendingChat, setIsSendingChat] = useState(false);
+  const [isConfirmingOrder, setIsConfirmingOrder] = useState(false);
+  const [chatError, setChatError] = useState(null);
+
+  const [cart, setCart] = useState({
+    id: null,
+    user_id: userId,
+    restaurant_id: null,
+    restaurant_name: null,
+    items: [],
+    item_count: 0,
+    total_amount: 0,
+  });
+  const [cartLoading, setCartLoading] = useState(false);
+  const [cartError, setCartError] = useState(null);
+
+  const [orders, setOrders] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState(null);
+
+  const [health, setHealth] = useState({
+    backendOnline: null,
+    status: 'checking',
+    llmConfigured: false,
+    llmProvider: '',
+    llmModel: null,
+    llmError: null,
+    mcpConnected: false,
+    discoveredTools: [],
+    mcpError: null,
+  });
+
+  const setSessionId = useCallback((nextId) => {
+    setSessionIdState(nextId);
+    setStoredActiveSessionId(nextId);
+  }, []);
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const data = await api.getChatHealth();
+      setHealth({
+        backendOnline: true,
+        status: data.status,
+        llmConfigured: Boolean(data.llm_configured),
+        llmProvider: data.llm_provider || '',
+        llmModel: data.llm_model || null,
+        llmError: data.llm_error || null,
+        mcpConnected: Boolean(data.mcp_connected),
+        discoveredTools: data.discovered_tools || [],
+        mcpError: data.mcp_error || null,
+      });
+    } catch (err) {
+      setHealth({
+        backendOnline: false,
+        status: 'offline',
+        llmConfigured: false,
+        llmProvider: '',
+        llmModel: null,
+        llmError: err instanceof ApiError ? err.message : 'Backend unavailable.',
+        mcpConnected: false,
+        discoveredTools: [],
+        mcpError: null,
+      });
+    }
+  }, []);
+
+  const refreshCart = useCallback(async () => {
+    setCartLoading(true);
+    setCartError(null);
+    try {
+      const data = await api.getCart(userId);
+      setCart(data);
+    } catch (err) {
+      setCartError(err instanceof Error ? err.message : 'Failed to load cart.');
+    } finally {
+      setCartLoading(false);
+    }
+  }, [userId]);
+
+  const refreshOrders = useCallback(async () => {
+    setOrdersLoading(true);
+    setOrdersError(null);
+    try {
+      const data = await api.getUserOrders(userId);
+      setOrders(Array.isArray(data) ? data : []);
+    } catch (err) {
+      setOrdersError(err instanceof Error ? err.message : 'Failed to load orders.');
+    } finally {
+      setOrdersLoading(false);
+    }
+  }, [userId]);
+
+  const loadSession = useCallback(
+    async (targetSessionId) => {
+      if (!targetSessionId) return;
+      setChatError(null);
+      try {
+        const data = await api.getChatSessionHistory(targetSessionId, userId);
+        setSessionId(data.session_id);
+        setMessages(
+          (data.messages || []).map((m, idx) => ({
+            id: `hist_${idx}_${m.timestamp}`,
+            role: m.role,
+            content: m.content,
+            toolCalls: [],
+          }))
+        );
+        setPendingConfirmation(
+          data.requires_confirmation && data.pending_order
+            ? { sessionId: data.session_id, pendingOrder: data.pending_order }
+            : null
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          // Prototype memory resets on backend restart — start cleanly
+          setSessionId(null);
+          setMessages([]);
+          setPendingConfirmation(null);
+          setChatError('Previous chat session expired after a backend restart. Starting a new session.');
+        } else {
+          setChatError(err instanceof Error ? err.message : 'Unable to load conversation.');
+        }
+      }
+    },
+    [setSessionId, userId]
+  );
+
+  useEffect(() => {
+    refreshHealth();
+    refreshCart();
+    refreshOrders();
+    if (sessionId) {
+      loadSession(sessionId);
+    }
+  }, [refreshHealth, refreshCart, refreshOrders, loadSession]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const startNewChat = useCallback(() => {
+    setSessionId(null);
+    setMessages([]);
+    setPendingConfirmation(null);
+    setChatError(null);
+  }, [setSessionId]);
+
+  const sendMessage = useCallback(
+    async (rawText, options = {}) => {
+      const text = (rawText || '').trim();
+      if (!text || isSendingChat) return null;
+
+      setChatError(null);
+      const userMsg = { id: makeMsgId(), role: 'user', content: text };
+      setMessages((prev) => [...prev, userMsg]);
+      setIsSendingChat(true);
+
+      try {
+        const res = await api.sendChatMessage({
+          userId,
+          message: text,
+          sessionId,
+          deliveryAddress: options.deliveryAddress || null,
+          confirmOrder: Boolean(options.confirmOrder),
+        });
+
+        setSessionId(res.session_id);
+        const updatedRecent = saveRecentSession(userId, res.session_id, text);
+        setRecentSessions(updatedRecent);
+
+        const assistantMsg = {
+          id: makeMsgId(),
+          role: 'assistant',
+          content: res.reply,
+          toolCalls: res.tool_calls || [],
+          requiresConfirmation: Boolean(res.requires_confirmation),
+          pendingOrder: res.pending_order || null,
+          order: res.order || null,
+        };
+        setMessages((prev) => [...prev, assistantMsg]);
+
+        if (res.requires_confirmation && res.pending_order) {
+          setPendingConfirmation({
+            sessionId: res.session_id,
+            pendingOrder: res.pending_order,
+          });
+        } else {
+          setPendingConfirmation(null);
+        }
+
+        const toolNames = new Set((res.tool_calls || []).map((t) => t.tool_name));
+        if (
+          toolNames.has('add_to_cart') ||
+          toolNames.has('update_cart_item') ||
+          toolNames.has('remove_cart_item') ||
+          toolNames.has('get_cart') ||
+          res.order
+        ) {
+          await refreshCart();
+        }
+        if (res.order || toolNames.has('place_order')) {
+          await refreshOrders();
+        }
+
+        return res;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Failed to communicate with Twiggy Genie.';
+        setChatError(msg);
+        return null;
+      } finally {
+        setIsSendingChat(false);
+      }
+    },
+    [isSendingChat, refreshCart, refreshOrders, sessionId, setSessionId, userId]
+  );
+
+  const confirmOrder = useCallback(
+    async ({ confirm, deliveryAddress }) => {
+      const targetSessionId = pendingConfirmation?.sessionId || sessionId;
+      if (!targetSessionId || isConfirmingOrder) return null;
+
+      setChatError(null);
+      setIsConfirmingOrder(true);
+      try {
+        const res = await api.confirmPendingOrder({
+          sessionId: targetSessionId,
+          userId,
+          confirm,
+          deliveryAddress: deliveryAddress || null,
+        });
+
+        const assistantMsg = {
+          id: makeMsgId(),
+          role: 'assistant',
+          content: res.reply,
+          toolCalls: [],
+          requiresConfirmation: Boolean(res.requires_confirmation),
+          pendingOrder: res.pending_order || null,
+          order: res.order || null,
+        };
+        setMessages((prev) => [...prev, assistantMsg]);
+
+        if (res.requires_confirmation && res.pending_order) {
+          setPendingConfirmation({
+            sessionId: res.session_id,
+            pendingOrder: res.pending_order,
+          });
+        } else {
+          setPendingConfirmation(null);
+        }
+
+        await refreshCart();
+        if (res.order) {
+          await refreshOrders();
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Order confirmation failed.';
+        setChatError(msg);
+        return { error: msg };
+      } finally {
+        setIsConfirmingOrder(false);
+      }
+    },
+    [isConfirmingOrder, pendingConfirmation, refreshCart, refreshOrders, sessionId, userId]
+  );
+
+  const addItemDirectly = useCallback(
+    async (menuItemId, quantity = 1) => {
+      setCartError(null);
+      try {
+        const updatedCart = await api.addToCart({ userId, menuItemId, quantity });
+        setCart(updatedCart);
+        setPendingConfirmation(null);
+        return { ok: true, cart: updatedCart };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Could not add item to cart.';
+        setCartError(message);
+        return { ok: false, error: message };
+      }
+    },
+    [userId]
+  );
+
+  const updateCartQuantity = useCallback(
+    async (cartItemId, quantity) => {
+      setCartError(null);
+      try {
+        const updatedCart = await api.updateCartItem({ cartItemId, userId, quantity });
+        setCart(updatedCart);
+        setPendingConfirmation(null);
+        return { ok: true, cart: updatedCart };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Could not update cart item.';
+        setCartError(message);
+        return { ok: false, error: message };
+      }
+    },
+    [userId]
+  );
+
+  const removeCartItem = useCallback(
+    async (cartItemId) => {
+      setCartError(null);
+      try {
+        const updatedCart = await api.removeCartItem({ cartItemId, userId });
+        setCart(updatedCart);
+        setPendingConfirmation(null);
+        return { ok: true, cart: updatedCart };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Could not remove cart item.';
+        setCartError(message);
+        return { ok: false, error: message };
+      }
+    },
+    [userId]
+  );
+
+  return (
+    <AppContext.Provider
+      value={{
+        userId,
+        sessionId,
+        recentSessions,
+        messages,
+        pendingConfirmation,
+        isSendingChat,
+        isConfirmingOrder,
+        chatError,
+        setChatError,
+        cart,
+        cartLoading,
+        cartError,
+        setCartError,
+        orders,
+        ordersLoading,
+        ordersError,
+        health,
+        refreshHealth,
+        refreshCart,
+        refreshOrders,
+        startNewChat,
+        loadSession,
+        sendMessage,
+        confirmOrder,
+        addItemDirectly,
+        updateCartQuantity,
+        removeCartItem,
+      }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+}
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) {
+    throw new Error('useApp must be used inside AppProvider');
+  }
+  return ctx;
+}

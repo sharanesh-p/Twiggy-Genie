@@ -50,7 +50,21 @@ Twiggy-Genie/
 │   ├── pytest.ini            # Pytest configuration
 │   └── requirements.txt      # MCP server Python dependencies
 ├── frontend/
-│   └── src/              # React.js application source code (upcoming)
+│   ├── public/
+│   │   └── favicon.svg       # Twiggy Genie SVG icon
+│   ├── src/
+│   │   ├── components/       # Sidebar, RestaurantCard, MenuItemCard, CartPanel, ChatMessage, OrderConfirmationCard
+│   │   ├── context/          # AppContext managing prototype session, cart, orders, chat, and health
+│   │   ├── pages/            # ChatPage, RestaurantsPage, CartPage, OrdersPage
+│   │   ├── services/         # Fetch API client reading VITE_API_BASE_URL
+│   │   ├── styles/           # Responsive warm food-tech CSS design system
+│   │   ├── test/             # Vitest + React Testing Library test suite
+│   │   ├── utils/            # INR/date formatters and prototype browser session helpers
+│   │   ├── App.jsx           # Router and responsive layout shell
+│   │   └── main.jsx          # React entry point
+│   ├── index.html            # HTML shell loading Plus Jakarta Sans & /src/main.jsx
+│   ├── package.json          # React, Vite, React Router, and Vitest dependencies
+│   └── vite.config.js        # Vite & Vitest configuration
 ├── dataset/
 │   ├── restaurants.json  # Sample catalog (6 restaurants, 8-9 menu items each)
 │   └── seed.py           # Idempotent database seed script
@@ -246,6 +260,60 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
   3. Check `GET http://localhost:8000/api/chat/health` returns `"status": "ok"`.
   4. Send a `POST http://localhost:8000/api/chat` request with `{"user_id": "demo-user", "message": "Find South Indian restaurants"}` and verify `tool_calls` shows real MCP execution.
 
+## Genie Web Application (`frontend/`) — Setup, Run & Verification
+
+### 1. Install Frontend Dependencies
+
+```bash
+cd frontend
+npm install
+```
+
+### 2. Configure Backend URL
+
+In `.env` (or `frontend/.env`), set:
+
+```env
+VITE_API_BASE_URL=http://localhost:8000
+```
+
+### 3. Complete Local Development Run (All 3 Services)
+
+1. **Seed DB & Start Backend** (`:8000`):
+   ```bash
+   python dataset/seed.py
+   cd backend
+   uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+   ```
+2. **Start Twiggy MCP Server** (`:8001/mcp`):
+   ```bash
+   cd mcp_server
+   python -m src.main
+   ```
+3. **Start Genie React Frontend** (`:5173`):
+   ```bash
+   cd frontend
+   npm run dev
+   ```
+   Open `http://localhost:5173`.
+
+### 4. Frontend Tests & Production Build
+
+```bash
+cd frontend
+npm test
+npm run build
+```
+
+### 5. Verified User Journey
+
+- Verified with automated Vitest tests (mocked `/api/chat` & `/api/chat/confirm`) and live browser testing against FastAPI (`:8000`) + MCP Server (`:8001/mcp`):
+  - Connection status displays live MCP discovery (`9 tools`) and LLM readiness.
+  - Discover Restaurants (`GET /api/restaurants`) and Browse Menu (`GET /api/restaurants/{id}/menu`) load seeded data, filter vegetarian items, and add items directly to the backend cart (`POST /api/cart/items`).
+  - Cart page (`GET/PATCH/DELETE /api/cart/...`) updates quantities and recalculates backend totals.
+  - My Orders page (`GET /api/orders/user/{user_id}`) displays placed order records and statuses.
+  - Responsive desktop (`1440x900`) and mobile (`390x844`) layouts verified with slide-out navigation drawer.
+
 ## Security & Configuration
 
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
@@ -261,4 +329,5 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
 - **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), mandatory order ownership checks, Swagger `/docs`, and pytest verification.
 - **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
 - **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
-- **Upcoming Stages:** Genie Web Application (React.js).
+- **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
+- **Upcoming Stages:** Deployment & final challenge polish.

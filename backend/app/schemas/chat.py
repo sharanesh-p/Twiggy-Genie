@@ -63,6 +63,7 @@ class ToolExecutionRecord(BaseModel):
     arguments: dict[str, Any]
     is_error: bool = False
     blocked_for_confirmation: bool = False
+    result: dict[str, Any] | None = None
 
 
 class PendingOrderItemSummary(BaseModel):

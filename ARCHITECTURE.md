@@ -21,9 +21,10 @@ flowchart LR
 ## 2. Component Responsibilities
 
 ### 2.1 Genie Web Application (`frontend/`)
-- Renders the conversational interface where users issue natural-language requests (e.g., *"Find spicy paneer dishes under ₹300 and add 2 to my cart"*).
-- Displays structured results returned by the backend (restaurant cards, menu items, live cart totals, and order tracking timelines).
-- Communicates only with the Twiggy Commerce Backend over REST; never holds LLM API keys.
+- Built with React 19, Vite 6, and React Router (`frontend/src/`).
+- Provides four views: **Genie Chat** (`/`), **Discover Restaurants** (`/restaurants`), **Cart** (`/cart`), and **My Orders** (`/orders`), plus a responsive sidebar/mobile drawer with live service health status (`GET /api/chat/health`).
+- Renders inline `RestaurantCard` and `MenuItemCard` grids directly from `tool_calls[].result` payloads returned by `POST /api/chat`, and renders `OrderConfirmationCard` calling `POST /api/chat/confirm` whenever `requires_confirmation=true`.
+- Stores only a prototype `user_id` and `session_id` in browser storage (`localStorage`/`sessionStorage`); never holds LLM API keys or MCP credentials.
 
 ### 2.2 Twiggy Commerce Backend (`backend/`)
 - **REST API Layer**: Exposes endpoints for restaurants, menus, carts, orders, health checks, and conversational AI (`/api/chat`, `/api/chat/confirm`, `/api/chat/health`, `/api/chat/sessions/{session_id}`).

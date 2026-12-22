@@ -266,6 +266,7 @@ class ChatOrchestrator:
                         tool_name=tc.name,
                         arguments=tool_args,
                         is_error=mcp_result.is_error,
+                        result=mcp_result.data,
                     )
                 )
 
