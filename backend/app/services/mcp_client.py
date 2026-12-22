@@ -1,0 +1,158 @@
+"""Official Python MCP SDK client for Streamable HTTP communication."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import json
+import logging
+from typing import Any
+
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+
+from app.core.exceptions import ServiceUnavailableError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MCPToolDefinition:
+    """Normalized MCP tool metadata discovered from the MCP server."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class MCPToolCallResult:
+    """Result returned by invoking an MCP tool."""
+
+    tool_name: str
+    is_error: bool
+    content_text: str
+    data: dict[str, Any]
+
+
+class MCPClient:
+    """Async MCP client using Streamable HTTP transport."""
+
+    def __init__(
+        self,
+        server_url: str,
+        timeout: float = 15.0,
+        http_client_factory: Callable[[], httpx2.AsyncClient] | None = None,
+    ) -> None:
+        self.server_url = server_url
+        self.timeout = timeout
+        self._http_client_factory = http_client_factory
+
+    def _create_http_client(self) -> httpx2.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory()
+        return httpx2.AsyncClient(timeout=httpx2.Timeout(self.timeout))
+
+    async def list_tools(self) -> list[MCPToolDefinition]:
+        """Connect to the MCP server over Streamable HTTP and discover available tools."""
+        try:
+            async with self._create_http_client() as http_client:
+                async with streamable_http_client(
+                    self.server_url,
+                    http_client=http_client,
+                ) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        result = await session.list_tools()
+                        return [
+                            MCPToolDefinition(
+                                name=tool.name,
+                                description=tool.description or "",
+                                input_schema=dict(tool.input_schema or {"type": "object", "properties": {}}),
+                            )
+                            for tool in result.tools
+                        ]
+        except httpx2.TimeoutException as exc:
+            logger.warning("Timed out discovering MCP tools from %s: %s", self.server_url, exc)
+            raise ServiceUnavailableError(
+                "Timed out connecting to Twiggy MCP Server. Please verify the MCP server is running."
+            ) from exc
+        except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
+            logger.error("Failed to discover MCP tools from %s: %s", self.server_url, exc)
+            raise ServiceUnavailableError(
+                "Twiggy MCP Server is unavailable or unreachable."
+            ) from exc
+
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> MCPToolCallResult:
+        """Invoke a discovered MCP tool over Streamable HTTP and return structured results."""
+        try:
+            async with self._create_http_client() as http_client:
+                async with streamable_http_client(
+                    self.server_url,
+                    http_client=http_client,
+                ) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        result = await session.call_tool(tool_name, arguments)
+        except httpx2.TimeoutException as exc:
+            logger.warning("MCP tool '%s' timed out: %s", tool_name, exc)
+            raise ServiceUnavailableError(
+                f"Timed out waiting for MCP tool '{tool_name}'."
+            ) from exc
+        except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
+            logger.error("MCP communication error calling '%s': %s", tool_name, exc)
+            raise ServiceUnavailableError(
+                "Twiggy MCP Server is unavailable or encountered a communication error."
+            ) from exc
+
+        text_parts = [
+            getattr(block, "text", str(block))
+            for block in (result.content or [])
+            if getattr(block, "text", None) is not None
+        ]
+        content_text = "\n".join(text_parts).strip()
+
+        if result.structured_content is not None:
+            data = dict(result.structured_content)
+        elif content_text:
+            try:
+                parsed = json.loads(content_text)
+                data = parsed if isinstance(parsed, dict) else {"result": parsed}
+            except ValueError:
+                data = {"message": content_text}
+        else:
+            data = {}
+
+        if result.is_error and "error" not in data:
+            data["error"] = content_text or f"Tool '{tool_name}' failed."
+
+        return MCPToolCallResult(
+            tool_name=tool_name,
+            is_error=bool(result.is_error),
+            content_text=content_text or json.dumps(data),
+            data=data,
+        )
+
+    async def check_health(self) -> dict[str, Any]:
+        """Verify live MCP connectivity and return discovered tool names."""
+        try:
+            tools = await self.list_tools()
+            return {
+                "connected": True,
+                "server_url": self.server_url,
+                "tool_count": len(tools),
+                "tools": [tool.name for tool in tools],
+                "error": None,
+            }
+        except ServiceUnavailableError as exc:
+            return {
+                "connected": False,
+                "server_url": self.server_url,
+                "tool_count": 0,
+                "tools": [],
+                "error": exc.message,
+            }

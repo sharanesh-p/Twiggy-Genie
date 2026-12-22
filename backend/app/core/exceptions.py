@@ -36,3 +36,17 @@ class ValidationDomainError(DomainError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=400)
+
+
+class ConfigurationError(DomainError):
+    """Raised when required server configuration (e.g. LLM API key/model) is missing or invalid."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=503)
+
+
+class ServiceUnavailableError(DomainError):
+    """Raised when an external dependency (MCP server or LLM provider) fails or times out."""
+
+    def __init__(self, message: str, status_code: int = 503) -> None:
+        super().__init__(message, status_code=status_code)

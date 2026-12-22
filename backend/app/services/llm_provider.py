@@ -1,0 +1,396 @@
+"""Modular LLM provider abstraction supporting OpenAI-compatible and Gemini APIs."""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+import json
+import logging
+from typing import Any, Literal
+import uuid
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+import openai
+from openai import AsyncOpenAI
+
+from app.core.config import Settings
+from app.core.exceptions import ConfigurationError, ServiceUnavailableError
+from app.services.mcp_client import MCPToolDefinition
+
+logger = logging.getLogger(__name__)
+
+_PLACEHOLDER_VALUES = {
+    "",
+    "your_llm_api_key_here",
+    "your_api_key_here",
+    "your_model_name_here",
+    "changeme",
+    "replace_me",
+}
+
+
+@dataclass(frozen=True)
+class LLMToolCall:
+    """Normalized tool/function call emitted by an LLM."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LLMMessage:
+    """Provider-agnostic conversation message."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | None = None
+    tool_calls: list[LLMToolCall] = field(default_factory=list)
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    """Normalized response returned by an LLM provider."""
+
+    text: str | None = None
+    tool_calls: list[LLMToolCall] = field(default_factory=list)
+
+
+class BaseLLMProvider(ABC):
+    """Abstract base class for pluggable LLM providers."""
+
+    provider_name: str
+    model_name: str
+
+    @abstractmethod
+    async def generate(
+        self,
+        messages: list[LLMMessage],
+        tools: list[MCPToolDefinition],
+    ) -> LLMResponse:
+        """Generate a response or tool-call requests given conversation messages and tools."""
+
+
+class OpenAICompatibleLLMProvider(BaseLLMProvider):
+    """LLM provider using the official OpenAI Python SDK against OpenAI-compatible endpoints."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        base_url: str | None = None,
+        temperature: float = 0.2,
+        timeout: float = 30.0,
+        provider_name: str = "openai_compatible",
+    ) -> None:
+        self.provider_name = provider_name
+        self.model_name = model
+        self.temperature = temperature
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": timeout,
+        }
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        self._client = AsyncOpenAI(**client_kwargs)
+
+    @staticmethod
+    def _format_tools(tools: list[MCPToolDefinition]) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                },
+            }
+            for tool in tools
+        ]
+
+    @staticmethod
+    def _format_messages(messages: list[LLMMessage]) -> list[dict[str, Any]]:
+        formatted: list[dict[str, Any]] = []
+        for msg in messages:
+            if msg.role == "assistant" and msg.tool_calls:
+                formatted.append(
+                    {
+                        "role": "assistant",
+                        "content": msg.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": json.dumps(tc.arguments),
+                                },
+                            }
+                            for tc in msg.tool_calls
+                        ],
+                    }
+                )
+            elif msg.role == "tool":
+                formatted.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": msg.tool_call_id or "",
+                        "content": msg.content or "{}",
+                    }
+                )
+            else:
+                formatted.append(
+                    {
+                        "role": msg.role,
+                        "content": msg.content or "",
+                    }
+                )
+        return formatted
+
+    async def generate(
+        self,
+        messages: list[LLMMessage],
+        tools: list[MCPToolDefinition],
+    ) -> LLMResponse:
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": self._format_messages(messages),
+            "temperature": self.temperature,
+        }
+        if tools:
+            kwargs["tools"] = self._format_tools(tools)
+
+        try:
+            completion = await self._client.chat.completions.create(**kwargs)
+        except openai.AuthenticationError as exc:
+            logger.error("LLM authentication failed for provider %s", self.provider_name)
+            raise ConfigurationError(
+                "LLM provider rejected the configured API key. Please check LLM_API_KEY."
+            ) from exc
+        except openai.APITimeoutError as exc:
+            logger.warning("LLM request timed out: %s", exc)
+            raise ServiceUnavailableError(
+                "LLM provider request timed out. Please try again."
+            ) from exc
+        except openai.RateLimitError as exc:
+            logger.warning("LLM rate limit hit: %s", exc)
+            raise ServiceUnavailableError(
+                "LLM provider rate limit reached. Please retry shortly."
+            ) from exc
+        except openai.APIError as exc:
+            logger.error("LLM API error (%s): %s", type(exc).__name__, exc)
+            raise ServiceUnavailableError(
+                "LLM provider returned an error while generating a response.",
+                status_code=502,
+            ) from exc
+
+        choice = completion.choices[0].message
+        tool_calls: list[LLMToolCall] = []
+        for tc in choice.tool_calls or []:
+            raw_args = tc.function.arguments or "{}"
+            try:
+                parsed_args = json.loads(raw_args)
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {}
+            except ValueError:
+                parsed_args = {}
+            tool_calls.append(
+                LLMToolCall(
+                    id=tc.id or f"call_{uuid.uuid4().hex[:10]}",
+                    name=tc.function.name,
+                    arguments=parsed_args,
+                )
+            )
+
+        return LLMResponse(
+            text=choice.content.strip() if choice.content else None,
+            tool_calls=tool_calls,
+        )
+
+
+class GeminiLLMProvider(BaseLLMProvider):
+    """LLM provider using the official Google GenAI Python SDK (`google-genai`)."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        temperature: float = 0.2,
+    ) -> None:
+        self.provider_name = "gemini"
+        self.model_name = model
+        self.temperature = temperature
+        self._client = genai.Client(api_key=api_key)
+
+    @staticmethod
+    def _build_contents(messages: list[LLMMessage]) -> tuple[str | None, list[genai_types.Content]]:
+        system_parts: list[str] = []
+        contents: list[genai_types.Content] = []
+
+        for msg in messages:
+            if msg.role == "system":
+                if msg.content:
+                    system_parts.append(msg.content)
+                continue
+
+            if msg.role == "user":
+                contents.append(
+                    genai_types.Content(
+                        role="user",
+                        parts=[genai_types.Part.from_text(text=msg.content or "")],
+                    )
+                )
+            elif msg.role == "assistant":
+                parts: list[genai_types.Part] = []
+                if msg.content:
+                    parts.append(genai_types.Part.from_text(text=msg.content))
+                for tc in msg.tool_calls:
+                    parts.append(
+                        genai_types.Part.from_function_call(
+                            name=tc.name,
+                            args=tc.arguments,
+                        )
+                    )
+                if parts:
+                    contents.append(genai_types.Content(role="model", parts=parts))
+            elif msg.role == "tool":
+                try:
+                    parsed = json.loads(msg.content or "{}")
+                    response_dict = parsed if isinstance(parsed, dict) else {"result": parsed}
+                except ValueError:
+                    response_dict = {"result": msg.content or ""}
+                contents.append(
+                    genai_types.Content(
+                        role="user",
+                        parts=[
+                            genai_types.Part.from_function_response(
+                                name=msg.name or "tool",
+                                response=response_dict,
+                            )
+                        ],
+                    )
+                )
+
+        system_instruction = "\n\n".join(system_parts) if system_parts else None
+        return system_instruction, contents
+
+    async def generate(
+        self,
+        messages: list[LLMMessage],
+        tools: list[MCPToolDefinition],
+    ) -> LLMResponse:
+        system_instruction, contents = self._build_contents(messages)
+        tool_decls = [
+            genai_types.FunctionDeclaration(
+                name=tool.name,
+                description=tool.description,
+                parameters_json_schema=tool.input_schema,
+            )
+            for tool in tools
+        ]
+        config = genai_types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=self.temperature,
+            tools=[genai_types.Tool(function_declarations=tool_decls)] if tool_decls else None,
+        )
+
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self.model_name,
+                contents=contents,
+                config=config,
+            )
+        except genai_errors.APIError as exc:
+            logger.error("Gemini API error (%s): %s", exc.code, exc.message)
+            if exc.code in (401, 403):
+                raise ConfigurationError(
+                    "Gemini API rejected the configured API key. Please check LLM_API_KEY."
+                ) from exc
+            raise ServiceUnavailableError(
+                "Gemini LLM provider returned an error while generating a response.",
+                status_code=502,
+            ) from exc
+
+        tool_calls: list[LLMToolCall] = []
+        text_parts: list[str] = []
+
+        candidates = getattr(response, "candidates", None) or []
+        if candidates and getattr(candidates[0], "content", None):
+            for part in candidates[0].content.parts or []:
+                if getattr(part, "text", None):
+                    text_parts.append(part.text)
+                if getattr(part, "function_call", None):
+                    fc = part.function_call
+                    tool_calls.append(
+                        LLMToolCall(
+                            id=getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:10]}",
+                            name=fc.name,
+                            arguments=dict(fc.args or {}),
+                        )
+                    )
+
+        return LLMResponse(
+            text="\n".join(text_parts).strip() if text_parts else None,
+            tool_calls=tool_calls,
+        )
+
+
+def validate_llm_configuration(settings: Settings) -> dict[str, Any]:
+    """Validate LLM configuration without exposing secret values."""
+    provider = settings.llm_provider.strip().lower()
+    api_key = settings.llm_api_key.strip()
+    model = settings.llm_model.strip()
+
+    if provider not in {"openai_compatible", "openai", "gemini"}:
+        raise ConfigurationError(
+            f"Unsupported LLM_PROVIDER '{settings.llm_provider}'. "
+            "Supported values: openai_compatible, openai, gemini."
+        )
+    if api_key.lower() in _PLACEHOLDER_VALUES:
+        raise ConfigurationError(
+            "LLM_API_KEY is missing or still set to a placeholder. "
+            "Configure a valid LLM_API_KEY in your environment variables."
+        )
+    if model.lower() in _PLACEHOLDER_VALUES:
+        raise ConfigurationError(
+            "LLM_MODEL is missing or still set to a placeholder. "
+            "Configure a valid LLM_MODEL in your environment variables."
+        )
+    if not (0.0 <= settings.llm_temperature <= 2.0):
+        raise ConfigurationError("LLM_TEMPERATURE must be between 0.0 and 2.0.")
+
+    base_url = settings.llm_base_url.strip() or None
+    if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+        raise ConfigurationError("LLM_BASE_URL must start with http:// or https://.")
+
+    return {
+        "provider": provider,
+        "api_key": api_key,
+        "model": model,
+        "base_url": base_url,
+        "temperature": settings.llm_temperature,
+        "timeout": settings.llm_timeout,
+    }
+
+
+def create_llm_provider(settings: Settings) -> BaseLLMProvider:
+    """Instantiate the configured LLM provider after validating environment settings."""
+    cfg = validate_llm_configuration(settings)
+    if cfg["provider"] == "gemini":
+        return GeminiLLMProvider(
+            api_key=cfg["api_key"],
+            model=cfg["model"],
+            temperature=cfg["temperature"],
+        )
+
+    return OpenAICompatibleLLMProvider(
+        api_key=cfg["api_key"],
+        model=cfg["model"],
+        base_url=cfg["base_url"],
+        temperature=cfg["temperature"],
+        timeout=cfg["timeout"],
+        provider_name=cfg["provider"],
+    )

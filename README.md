@@ -34,8 +34,8 @@ Twiggy-Genie/
 │   │   ├── core/         # Environment settings and domain exceptions
 │   │   ├── database/     # SQLAlchemy engine, session management, and init_db
 │   │   ├── models/       # SQLAlchemy ORM models and OrderStatus enum
-│   │   ├── schemas/      # Pydantic request/response schemas
-│   │   ├── services/     # Commerce business logic (restaurants, cart, orders)
+│   │   ├── schemas/      # Pydantic request/response schemas (including chat)
+│   │   ├── services/     # Commerce, MCP client, LLM provider, and AI orchestration
 │   │   └── main.py       # FastAPI application entry point
 │   ├── tests/            # Pytest suite using an isolated test database
 │   ├── pytest.ini        # Pytest configuration
@@ -172,16 +172,93 @@ cd mcp_server
 pytest -v
 ```
 
+## Twiggy AI Conversational Assistant — Setup, Configuration & Verification
+
+### 1. Configure LLM Provider Locally
+
+Copy `.env.example` to `.env` (never commit `.env` or real API keys) and configure one of the supported providers:
+
+- **OpenAI-compatible API (`openai_compatible` or `openai`):**
+  ```env
+  LLM_PROVIDER=openai_compatible
+  LLM_API_KEY=<your_local_api_key>
+  LLM_MODEL=gpt-4o-mini
+  LLM_BASE_URL=https://api.openai.com/v1
+  LLM_TEMPERATURE=0.2
+  ```
+- **Google Gemini (`gemini` via `google-genai`):**
+  ```env
+  LLM_PROVIDER=gemini
+  LLM_API_KEY=<your_local_gemini_api_key>
+  LLM_MODEL=gemini-2.5-flash
+  LLM_TEMPERATURE=0.2
+  ```
+
+Additional orchestration settings in `.env`:
+- `MCP_SERVER_URL=http://localhost:8001/mcp`
+- `MCP_CLIENT_TIMEOUT=15.0`
+- `LLM_TIMEOUT=30.0`
+- `CHAT_HISTORY_LIMIT=20`
+
+If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/chat` returns HTTP `503` with a clear configuration error instead of generating a fake response.
+
+### 2. Start Both Required Services
+
+1. **Start Twiggy Commerce Backend** (from `backend/`, after seeding via `python dataset/seed.py`):
+   ```bash
+   uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+   ```
+2. **Start Twiggy MCP Server** (from `mcp_server/`):
+   ```bash
+   python -m src.main
+   ```
+
+### 3. Conversation API Endpoints & Order Confirmation Safety
+
+- `POST /api/chat` — Send a natural-language message (`user_id`, `message`, optional `session_id`, `delivery_address`, `confirm_order`).
+- `POST /api/chat/confirm` — Explicitly confirm (`confirm: true`) or cancel (`confirm: false`) a pending order summary.
+- `GET /api/chat/health` — Reports LLM config readiness (without exposing keys) and live MCP server connectivity + discovered tools.
+- `GET /api/chat/sessions/{session_id}?user_id=...` — Retrieves bounded in-memory conversation history and pending order state (enforces `user_id` ownership).
+
+**Order Confirmation Behavior:**
+- The orchestrator enforces a server-side confirmation gate before `place_order` can execute.
+- Asking to place an order first retrieves the live cart, stores a SHA-256 `cart_fingerprint`, returns `requires_confirmation: true` with the restaurant, items, quantities, and total, and asks for explicit confirmation + a valid `delivery_address`.
+- Modifying the cart invalidates prior confirmations; confirming a modified cart refreshes the summary and requires fresh confirmation.
+
+### 4. Example Natural-Language Interactions
+
+1. `"Find a South Indian restaurant near Jayanagar."` -> invokes `search_restaurants`
+2. `"Show me its vegetarian menu."` -> invokes `get_restaurant_menu`
+3. `"Add two Mysore Masala Dosas to my cart."` -> invokes `add_to_cart`
+4. `"Place my order to 42 MG Road, Bengaluru."` -> summarizes cart and sets `requires_confirmation: true`
+5. `"Yes, confirm my order."` (or `POST /api/chat/confirm` with `confirm: true`) -> invokes `place_order` and returns the real order ID and status
+
+### 5. Testing (Automated & Optional Live Provider)
+
+- **Automated Tests (Mocked LLM + Real Streamable HTTP MCP + Isolated SQLite DB):**
+  ```bash
+  cd backend
+  pytest -v
+  ```
+- **Optional Live-Provider Verification:**
+  1. Set valid `LLM_PROVIDER`, `LLM_API_KEY`, and `LLM_MODEL` in your local `.env`.
+  2. Start both the backend (`:8000`) and MCP server (`:8001/mcp`).
+  3. Check `GET http://localhost:8000/api/chat/health` returns `"status": "ok"`.
+  4. Send a `POST http://localhost:8000/api/chat` request with `{"user_id": "demo-user", "message": "Find South Indian restaurants"}` and verify `tool_calls` shows real MCP execution.
+
 ## Security & Configuration
 
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
-- **Prototype Identity Limitation:** `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent accidental cross-user access across carts and orders, but `user_id` itself is caller-supplied and not cryptographically authenticated in this prototype stage.
+- **Prototype Identity & Memory Limitations:**
+  - `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent cross-user access across carts, orders, and chat sessions, and the orchestrator overwrites any LLM-supplied `user_id` with the session's `user_id`.
+  - Conversation history is stored in process memory (`InMemoryConversationStore`) capped at `CHAT_HISTORY_LIMIT` messages per session and resets when the backend restarts.
 
 ## Current Project Status
 
 - **Stage 1 (Initial Setup):** Completed repository cloning, modular folder structure, environment templates, `.gitignore`, and architectural documentation.
 - **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), mandatory order ownership checks, Swagger `/docs`, and pytest verification.
 - **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
-- **Upcoming Stages:** AI Orchestration (LLM + MCP client) and Genie Web Application (React.js).
+- **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
+- **Upcoming Stages:** Genie Web Application (React.js).

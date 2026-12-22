@@ -26,9 +26,13 @@ flowchart LR
 - Communicates only with the Twiggy Commerce Backend over REST; never holds LLM API keys.
 
 ### 2.2 Twiggy Commerce Backend (`backend/`)
-- **REST API Layer**: Exposes endpoints for restaurants, menus, carts, orders, health checks, and chat sessions.
-- **Business Logic & Validation**: Enforces pricing calculations (item totals, taxes, delivery fees), cart state consistency, and valid order state transitions.
-- **AI & MCP Orchestration**: Receives user chat messages, invokes the configured LLM with available MCP tool schemas, executes tool calls against the MCP server over Streamable HTTP, and returns grounded responses plus updated state.
+- **REST API Layer**: Exposes endpoints for restaurants, menus, carts, orders, health checks, and conversational AI (`/api/chat`, `/api/chat/confirm`, `/api/chat/health`, `/api/chat/sessions/{session_id}`).
+- **Business Logic & Validation**: Enforces pricing calculations, cart state consistency, and order ownership/snapshot persistence.
+- **AI & MCP Orchestration (Stage 4)**:
+  - `MCPClient` (`backend/app/services/mcp_client.py`) connects to `MCP_SERVER_URL` over Streamable HTTP using the official Python MCP SDK (`mcp==2.4.0`), dynamically discovering the 9 MCP tools and their JSON schemas.
+  - `BaseLLMProvider` (`backend/app/services/llm_provider.py`) provides pluggable implementations for `OpenAICompatibleLLMProvider` (`openai` SDK) and `GeminiLLMProvider` (`google-genai` SDK), validating `LLM_API_KEY` and `LLM_MODEL` before execution.
+  - `ChatOrchestrator` (`backend/app/services/chat_orchestrator.py`) runs multi-step tool-calling loops, enforces `session.user_id` on all user-scoped tool calls, and gates `place_order` behind a deterministic cart-fingerprint + delivery-address confirmation check.
+  - `InMemoryConversationStore` (`backend/app/services/conversation_store.py`) retains up to `CHAT_HISTORY_LIMIT` messages per owned session in process memory.
 - **Persistence Layer**: Uses SQLAlchemy ORM with SQLite for local development and PostgreSQL-compatible types/queries for smooth migration via `DATABASE_URL`.
 
 ### 2.3 Twiggy MCP Server (`mcp_server/`)

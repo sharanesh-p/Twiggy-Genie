@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     """Settings sourced from environment variables with safe local defaults."""
 
     app_name: str = "Twiggy Commerce Backend"
-    app_version: str = "0.2.0"
+    app_version: str = "0.4.0"
     app_env: str = "development"
     log_level: str = "INFO"
 
@@ -22,6 +22,19 @@ class Settings(BaseSettings):
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
     cors_origins: str = "http://localhost:5173"
+
+    # MCP Client settings
+    mcp_server_url: str = "http://localhost:8001/mcp"
+    mcp_client_timeout: float = 15.0
+
+    # Configurable LLM Integration (Server-side only)
+    llm_provider: str = "openai_compatible"
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_base_url: str = ""
+    llm_temperature: float = 0.2
+    llm_timeout: float = 30.0
+    chat_history_limit: int = 20
 
     model_config = SettingsConfigDict(
         env_file=(str(REPO_ROOT / ".env"), ".env"),
