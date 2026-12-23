@@ -351,19 +351,19 @@ npm run build
 
 ## M2 Commerce API, ETA & Order Lifecycle
 
-- **Restaurant Search Filters (`GET /api/restaurants`):** supports `cuisine`, `city`/`location`, `search`, `is_open`/`is_available`, `is_vegetarian` (strict `veg_type == 'veg'`, never misclassifying `egg`), `veg_type` (`veg`/`egg`/`eggetarian`/`nonveg`), `min_price`, `max_price`, `min_rating`, `max_eta` (with optional `origin_lat`, `origin_lng`), plus deterministic SQL pagination (`limit`, `offset`, `X-Total-Count` header). Open restaurants are always sorted first.
+- **Restaurant Search Filters (`GET /api/restaurants`):** supports `cuisine`, `city`/`location`, `search`, independent `is_open` and `is_available` filters (when both are supplied, both conditions apply), `is_vegetarian` (strict `veg_type == 'veg'`, never misclassifying `egg`), `veg_type` (`veg`/`egg`/`eggetarian`/`nonveg`), `min_price`, `max_price`, `min_rating`, `max_eta` (with optional `origin_lat`, `origin_lng`), plus deterministic SQL pagination (`limit`, `offset`, `X-Total-Count` header). Restaurants that are both `is_open=True` and `is_available=True` are always sorted first.
 - **Menu Filters (`GET /api/restaurants/{restaurant_id}/menu`):** supports `category`, `is_vegetarian`, `veg_type`, `jain_friendly`, `min_price`, `max_price`, `is_available`, `spice_level`, and `max_spice_level`.
 - **Approximate Delivery ETA (`backend/app/services/eta_service.py`):**
   - `ETA = prep_minutes + ceil((haversine_km / DEFAULT_DELIVERY_SPEED_KMH) * 60)` (default speed `25.0 km/h`).
-  - Falls back to deterministic dataset-derived city-centre mean coordinates when `origin_lat`/`origin_lng` are omitted; never fabricates customer coordinates or claims live traffic data.
-- **Authenticated Cart (`GET/DELETE /api/cart/me`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{cart_item_id}`, owner-only `GET /api/cart/{user_id}`):** strictly JWT-authenticated, single-restaurant, quantity `1..50`, open-restaurant (`is_open` & `is_available`), `Decimal`-safe DB pricing.
-- **Preview-Confirmation Checkout:**
-  - `POST /api/orders/preview` returns an expiring, cryptographically random `confirmation_id` bound to the authenticated user and SHA-256 cart fingerprint (`ORDER_CONFIRMATION_EXPIRE_MINUTES=10`).
-  - `POST /api/orders` requires a valid, single-use, unexpired `confirmation_id`; revalidates open restaurant, item availability, DB prices, and fingerprint atomically; clears cart only on success; rejects duplicate/stale/expired/cross-user confirmations.
-- **Order Lifecycle & Deterministic Local Simulator:**
+  - At the restaurant level (before a specific dish is selected), `prep_minutes` uses the minimum `prep_minutes` across matching dishes (or all restaurant dishes). Falls back to deterministic dataset-derived city-centre mean coordinates when `origin_lat`/`origin_lng` are omitted; never fabricates customer coordinates or claims live traffic data.
+- **Authenticated & Concurrency-Safe Cart (`GET/DELETE /api/cart/me`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{cart_item_id}`, owner-only `GET /api/cart/{user_id}`):** strictly JWT-authenticated, single-restaurant, quantity `1..50`, open-restaurant (`is_open` & `is_available`), `Decimal`-safe DB pricing. Uses `UNIQUE(user_id)` on `carts`, `UNIQUE(cart_id, menu_item_id)` on `cart_items`, PostgreSQL `SELECT ... FOR UPDATE` row locks, SQLite `PRAGMA busy_timeout=5000`, atomic SQL quantity increments (`quantity = quantity + delta`), and `IntegrityError` retry so concurrent calls cannot create duplicate rows or lose updates.
+- **Preview-Confirmation Checkout & Idempotency:**
+  - `POST /api/orders/preview` returns an expiring, cryptographically random `confirmation_id` bound to the authenticated user, delivery address, and SHA-256 cart fingerprint (`ORDER_CONFIRMATION_EXPIRE_MINUTES=10`).
+  - `POST /api/orders` claims `OrderPreview` atomically via conditional `UPDATE` (plus `FOR UPDATE` on PostgreSQL and unique `order_id` constraint), rejects mismatched delivery addresses (`409` requiring re-preview), rolls back the claim on any failure, revalidates open restaurant, item availability, DB prices, and fingerprint atomically, and clears the cart only on success.
+- **Order Lifecycle & Automatic Elapsed-Time Tracking:**
   - Official sequence: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (plus `CANCELLED` only from `PLACED` or `ACCEPTED`).
-  - `POST /api/orders/{order_id}/advance` and `POST /api/orders/{order_id}/cancel` persist transitions in `order_status_history` and `orders.status_updated_at`. Simulated locally (no external delivery partner).
-- **Database Migration:** `005_m2_order_lifecycle_and_previews` safely adds `order_previews`, `order_status_history`, `orders.status_updated_at`, and maps legacy `CONFIRMED` rows to `ACCEPTED`.
+  - Unrestricted customer-facing manual advance endpoint has been removed; `GET /api/orders/{order_id}`, `GET /api/orders/me`, `GET /api/orders`, and `GET /api/orders/user/{user_id}` automatically run `OrderStatusSimulator.sync_order_by_elapsed_time()` and persist every intermediate transition with deterministic timestamps in `order_status_history`. `POST /api/orders/{order_id}/cancel` remains restricted to `PLACED`/`ACCEPTED`.
+- **Database Migrations:** `005_m2_order_lifecycle_and_previews` (using `SERIAL PRIMARY KEY` on PostgreSQL / `INTEGER PRIMARY KEY` on SQLite) adds `order_previews`, `order_status_history`, `orders.status_updated_at`, and maps legacy `CONFIRMED` rows to `ACCEPTED`. `006_m2_hardening_constraints` ensures unique indexes on `order_previews.order_id`, `carts.user_id`, and `cart_items(cart_id, menu_item_id)`.
 
 ## Current Project Status
 

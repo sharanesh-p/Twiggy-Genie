@@ -1,7 +1,7 @@
 """Deterministic local order lifecycle and status simulator (no external delivery partner)."""
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -138,19 +138,22 @@ class OrderStatusSimulator:
 
         while current_index < target_index:
             prev_status = LIFECYCLE_SEQUENCE[current_index]
-            next_status = LIFECYCLE_SEQUENCE[current_index + 1]
+            next_index = current_index + 1
+            next_status = LIFECYCLE_SEQUENCE[next_index]
+            scheduled_ts = created + timedelta(seconds=next_index * self.interval_seconds)
+            step_ts = scheduled_ts if scheduled_ts <= now else now
             order.order_status = next_status
-            order.status_updated_at = now
+            order.status_updated_at = step_ts
             db.add(
                 OrderStatusHistory(
                     order_id=order.id,
                     status=next_status,
                     previous_status=prev_status,
                     note="Deterministic elapsed-time simulation",
-                    transitioned_at=now,
+                    transitioned_at=step_ts,
                 )
             )
-            current_index += 1
+            current_index = next_index
 
         if db.new or db.dirty:
             db.commit()

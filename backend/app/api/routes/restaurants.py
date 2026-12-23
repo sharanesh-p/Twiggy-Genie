@@ -32,8 +32,8 @@ def list_restaurants(
     cuisine: str | None = Query(default=None, description="Filter by cuisine type (case-insensitive)"),
     location: str | None = Query(default=None, description="Filter by location/city"),
     city: str | None = Query(default=None, description="Filter by city (alias for location)"),
-    is_available: bool | None = Query(default=None, description="Filter by open/availability status"),
-    is_open: bool | None = Query(default=None, description="Filter by is_open status (alias for is_available)"),
+    is_available: bool | None = Query(default=None, description="Filter strictly by Restaurant.is_available"),
+    is_open: bool | None = Query(default=None, description="Filter strictly by Restaurant.is_open"),
     search: str | None = Query(default=None, description="Search restaurant name, cuisine, or description"),
     is_vegetarian: bool | None = Query(default=None, description="Require at least one strict vegetarian dish"),
     veg_type: str | None = Query(default=None, description="Filter by dish veg_type: veg, egg/eggetarian, nonveg"),
@@ -47,13 +47,13 @@ def list_restaurants(
     offset: int = Query(default=0, ge=0, description="Pagination offset"),
     db: Session = Depends(get_db),
 ) -> list[RestaurantResponse]:
-    effective_avail = is_open if is_open is not None else is_available
     rows, total_count = restaurant_service.list_restaurants_with_meta(
         db=db,
         cuisine=cuisine,
         location=location,
         city=city,
-        is_available=effective_avail,
+        is_available=is_available,
+        is_open=is_open,
         search=search,
         is_vegetarian=is_vegetarian,
         veg_type=veg_type,

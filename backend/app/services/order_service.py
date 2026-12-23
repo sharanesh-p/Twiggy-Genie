@@ -6,7 +6,8 @@ import hashlib
 import json
 import secrets
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
@@ -245,75 +246,124 @@ def create_order_from_preview(
     *,
     now: datetime | None = None,
 ) -> OrderResponse:
-    """Place an order transactionally using a valid, single-use, unexpired confirmation_id."""
+    """Place an order atomically using a single-use, unexpired, address-bound confirmation_id.
+
+    Concurrency model:
+    - Claims OrderPreview via an atomic conditional UPDATE (plus FOR UPDATE row lock on
+      PostgreSQL) as the first write statement of the transaction so two simultaneous
+      requests cannot both claim the same confirmation_id.
+    - Rolls back the claim immediately if any subsequent validation or persistence step fails.
+    - Binds preview.order_id (UNIQUE) and clears the cart in the same atomic transaction.
+    """
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
     if payload.user_id is not None and payload.user_id.strip() != cleaned_user_id:
         raise ForbiddenError("Supplied user_id does not match authenticated user.")
 
+    current_time = _ensure_utc(now or _utc_now())
+
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.scalar(
+            select(OrderPreview)
+            .where(OrderPreview.confirmation_id == payload.confirmation_id)
+            .with_for_update()
+        )
+
+    claim_stmt = (
+        update(OrderPreview)
+        .where(
+            OrderPreview.confirmation_id == payload.confirmation_id,
+            OrderPreview.user_id == cleaned_user_id,
+            OrderPreview.used_at.is_(None),
+            OrderPreview.order_id.is_(None),
+            OrderPreview.expires_at >= current_time,
+        )
+        .values(used_at=current_time)
+    )
+    claim_result = db.execute(claim_stmt)
+    if claim_result.rowcount != 1:
+        # Determine exact rejection reason without leaving an uncommitted write
+        preview = db.scalar(
+            select(OrderPreview).where(OrderPreview.confirmation_id == payload.confirmation_id)
+        )
+        db.rollback()
+        if preview is None:
+            raise NotFoundError("Invalid confirmation_id. Please run order preview first.")
+        if preview.user_id != cleaned_user_id:
+            raise ForbiddenError("This confirmation_id belongs to a different user.")
+        if preview.used_at is not None or preview.order_id is not None:
+            raise ConflictError("This confirmation_id has already been used to place an order.")
+        if current_time > _ensure_utc(preview.expires_at):
+            raise ConflictError("This confirmation_id has expired. Please preview your order again.")
+        raise ConflictError("Unable to claim confirmation_id. Please preview your order again.")
+
     preview = db.scalar(
         select(OrderPreview).where(OrderPreview.confirmation_id == payload.confirmation_id)
     )
-    if preview is None:
-        raise NotFoundError("Invalid confirmation_id. Please run order preview first.")
-    if preview.user_id != cleaned_user_id:
-        raise ForbiddenError("This confirmation_id belongs to a different user.")
-    if preview.used_at is not None or preview.order_id is not None:
-        raise ConflictError("This confirmation_id has already been used to place an order.")
+    assert preview is not None
 
-    current_time = _ensure_utc(now or _utc_now())
-    if current_time > _ensure_utc(preview.expires_at):
-        raise ConflictError("This confirmation_id has expired. Please preview your order again.")
+    try:
+        # Strict delivery-address binding: client must re-preview when address changes
+        if payload.delivery_address is not None:
+            if payload.delivery_address.strip() != preview.delivery_address.strip():
+                raise ConflictError(
+                    "Delivery address differs from preview. Please generate a new order preview "
+                    "for the updated delivery address."
+                )
+        delivery_address = preview.delivery_address
 
-    cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(db, cleaned_user_id)
-    live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
-    if live_fingerprint != preview.cart_fingerprint:
-        raise ConflictError(
-            "Cart has changed since preview was generated. Please preview your order again."
-        )
-
-    delivery_address = payload.delivery_address or preview.delivery_address
-
-    order_items_to_create = [
-        OrderItem(
-            menu_item_id=item["menu_item_id"],
-            item_name=item["item_name"],
-            quantity=item["quantity"],
-            unit_price=item["unit_price"],
-        )
-        for item in snapshot_items
-    ]
-
-    order = Order(
-        user_id=cleaned_user_id,
-        restaurant_id=cart.restaurant_id,
-        total_amount=float(total_dec),
-        order_status=OrderStatus.PLACED,
-        delivery_address=delivery_address,
-        created_at=current_time,
-        status_updated_at=current_time,
-        items=order_items_to_create,
-        status_history=[
-            OrderStatusHistory(
-                status=OrderStatus.PLACED,
-                previous_status=None,
-                note="Order placed with verified confirmation",
-                transitioned_at=current_time,
+        cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(db, cleaned_user_id)
+        live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+        if live_fingerprint != preview.cart_fingerprint:
+            raise ConflictError(
+                "Cart has changed since preview was generated. Please preview your order again."
             )
-        ],
-    )
-    db.add(order)
-    db.flush()
 
-    # Bind confirmation record atomically so retries cannot duplicate orders
-    preview.used_at = current_time
-    preview.order_id = order.id
+        order_items_to_create = [
+            OrderItem(
+                menu_item_id=item["menu_item_id"],
+                item_name=item["item_name"],
+                quantity=item["quantity"],
+                unit_price=item["unit_price"],
+            )
+            for item in snapshot_items
+        ]
 
-    # Clear cart only after order and snapshots succeed
-    cart.items.clear()
-    cart.restaurant_id = None
-    db.commit()
+        order = Order(
+            user_id=cleaned_user_id,
+            restaurant_id=cart.restaurant_id,
+            total_amount=float(total_dec),
+            order_status=OrderStatus.PLACED,
+            delivery_address=delivery_address,
+            created_at=current_time,
+            status_updated_at=current_time,
+            items=order_items_to_create,
+            status_history=[
+                OrderStatusHistory(
+                    status=OrderStatus.PLACED,
+                    previous_status=None,
+                    note="Order placed with verified confirmation",
+                    transitioned_at=current_time,
+                )
+            ],
+        )
+        db.add(order)
+        db.flush()
+
+        # Bind confirmation record atomically so retries cannot duplicate orders
+        preview.order_id = order.id
+
+        # Clear cart only after order and snapshots succeed
+        cart.items.clear()
+        cart.restaurant_id = None
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("This confirmation_id has already been consumed.") from exc
+    except Exception:
+        db.rollback()
+        raise
 
     created_order = db.scalar(
         select(Order)
@@ -335,43 +385,41 @@ def create_order(db: Session, payload: CreateOrderRequest) -> OrderResponse:
     return create_order_from_preview(db=db, user_id=payload.user_id, payload=payload)
 
 
-def get_order(db: Session, order_id: int, user_id: str) -> OrderResponse:
-    """Retrieve details and status history for a specific order owned by user_id."""
+def get_order(
+    db: Session,
+    order_id: int,
+    user_id: str,
+    *,
+    simulator: OrderStatusSimulator | None = None,
+) -> OrderResponse:
+    """Retrieve an owned order after synchronizing deterministic elapsed-time status transitions."""
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
 
-    order = db.scalar(
-        select(Order)
-        .options(
-            selectinload(Order.restaurant),
-            selectinload(Order.items),
-            selectinload(Order.status_history),
-        )
-        .where(Order.id == order_id)
-    )
-    if order is None:
-        raise NotFoundError(f"Order with id {order_id} was not found.")
-    if order.user_id != cleaned_user_id:
-        raise ForbiddenError("Order does not belong to the requesting user.")
-
+    sim = simulator or OrderStatusSimulator()
+    order = sim.sync_order_by_elapsed_time(db, order_id, cleaned_user_id)
     return _build_order_response(order)
 
 
-def list_user_orders(db: Session, user_id: str) -> list[OrderResponse]:
-    """List all orders placed by the authenticated user ordered newest first."""
+def list_user_orders(
+    db: Session,
+    user_id: str,
+    *,
+    simulator: OrderStatusSimulator | None = None,
+) -> list[OrderResponse]:
+    """List owned orders newest first after synchronizing eligible elapsed-time transitions."""
     cleaned_user_id = user_id.strip()
-    orders = db.scalars(
-        select(Order)
-        .options(
-            selectinload(Order.restaurant),
-            selectinload(Order.items),
-            selectinload(Order.status_history),
-        )
-        .where(Order.user_id == cleaned_user_id)
-        .order_by(Order.created_at.desc(), Order.id.desc())
-    ).all()
-    return [_build_order_response(order) for order in orders]
+    sim = simulator or OrderStatusSimulator()
+    order_ids = list(
+        db.scalars(
+            select(Order.id)
+            .where(Order.user_id == cleaned_user_id)
+            .order_by(Order.created_at.desc(), Order.id.desc())
+        ).all()
+    )
+    synced_orders = [sim.sync_order_by_elapsed_time(db, oid, cleaned_user_id) for oid in order_ids]
+    return [_build_order_response(order) for order in synced_orders]
 
 
 def advance_order_status(

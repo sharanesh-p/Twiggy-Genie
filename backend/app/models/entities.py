@@ -256,6 +256,7 @@ class OrderPreview(Base):
     __tablename__ = "order_previews"
     __table_args__ = (
         CheckConstraint("total_amount >= 0", name="ck_order_preview_total_non_negative"),
+        UniqueConstraint("order_id", name="uq_order_previews_order_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)

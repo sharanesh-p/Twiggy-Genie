@@ -12,6 +12,7 @@ MIGRATION_VERSION_002 = "002_sqlite_remove_legacy_constraints"
 MIGRATION_VERSION_003 = "003_user_auth_profiles"
 MIGRATION_VERSION_004 = "004_add_eggetarian_diet"
 MIGRATION_VERSION_005 = "005_m2_order_lifecycle_and_previews"
+MIGRATION_VERSION_006 = "006_m2_hardening_constraints"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -455,11 +456,12 @@ def _apply_005_m2_order_lifecycle_and_previews(engine: Engine) -> None:
                 text("UPDATE orders SET order_status = 'ACCEPTED' WHERE order_status = 'CONFIRMED'")
             )
 
+        pk_def = "SERIAL PRIMARY KEY" if engine.dialect.name == "postgresql" else "INTEGER PRIMARY KEY"
         if "order_status_history" not in tables:
             conn.execute(
                 text(
                     "CREATE TABLE IF NOT EXISTS order_status_history ("
-                    "id INTEGER PRIMARY KEY, "
+                    f"id {pk_def}, "
                     "order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, "
                     "status VARCHAR(32) NOT NULL, "
                     "previous_status VARCHAR(32), "
@@ -479,7 +481,7 @@ def _apply_005_m2_order_lifecycle_and_previews(engine: Engine) -> None:
             conn.execute(
                 text(
                     "CREATE TABLE IF NOT EXISTS order_previews ("
-                    "id INTEGER PRIMARY KEY, "
+                    f"id {pk_def}, "
                     "confirmation_id VARCHAR(100) NOT NULL UNIQUE, "
                     "user_id VARCHAR(100) NOT NULL, "
                     "restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE, "
@@ -490,7 +492,7 @@ def _apply_005_m2_order_lifecycle_and_previews(engine: Engine) -> None:
                     "created_at TIMESTAMP NOT NULL, "
                     "expires_at TIMESTAMP NOT NULL, "
                     "used_at TIMESTAMP, "
-                    "order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL, "
+                    "order_id INTEGER UNIQUE REFERENCES orders(id) ON DELETE SET NULL, "
                     "CONSTRAINT ck_order_preview_total_non_negative CHECK (total_amount >= 0)"
                     ")"
                 )
@@ -528,6 +530,31 @@ def _apply_005_m2_order_lifecycle_and_previews(engine: Engine) -> None:
                     )
 
 
+def _apply_006_m2_hardening_constraints(engine: Engine) -> None:
+    """Ensure unique indexes preventing duplicate order previews, carts, and cart items."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        if "order_previews" in tables:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_order_previews_order_id "
+                    "ON order_previews (order_id)"
+                )
+            )
+        if "carts" in tables:
+            conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS ix_carts_user_id ON carts (user_id)")
+            )
+        if "cart_items" in tables:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_cart_menu_item "
+                    "ON cart_items (cart_id, menu_item_id)"
+                )
+            )
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -553,6 +580,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_005,
         "Add order previews, status history, status_updated_at, and migrate CONFIRMED to ACCEPTED",
         _apply_005_m2_order_lifecycle_and_previews,
+    ),
+    (
+        MIGRATION_VERSION_006,
+        "Ensure unique indexes on order_previews.order_id, carts.user_id, and cart_items(cart_id, menu_item_id)",
+        _apply_006_m2_hardening_constraints,
     ),
 ]
 

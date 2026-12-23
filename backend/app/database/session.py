@@ -45,6 +45,7 @@ def create_db_engine(database_url: str) -> Engine:
     connect_args: dict[str, Any] = {}
     if _is_sqlite(normalized_url):
         connect_args["check_same_thread"] = False
+        connect_args["timeout"] = 15.0
 
     db_engine = create_engine(
         normalized_url,
@@ -57,6 +58,7 @@ def create_db_engine(database_url: str) -> Engine:
         def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
     return db_engine

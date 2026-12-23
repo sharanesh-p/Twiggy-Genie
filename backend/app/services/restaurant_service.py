@@ -3,7 +3,7 @@
 import re
 from typing import NamedTuple
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import NotFoundError, ValidationDomainError
@@ -262,6 +262,7 @@ def list_restaurants_with_meta(
     location: str | None = None,
     city: str | None = None,
     is_available: bool | None = None,
+    is_open: bool | None = None,
     search: str | None = None,
     is_vegetarian: bool | None = None,
     veg_type: str | None = None,
@@ -293,6 +294,8 @@ def list_restaurants_with_meta(
         stmt = stmt.where(
             or_(Restaurant.location.ilike(term_l), Restaurant.city.ilike(term_l))
         )
+    if is_open is not None:
+        stmt = stmt.where(Restaurant.is_open.is_(is_open))
     if is_available is not None:
         stmt = stmt.where(Restaurant.is_available.is_(is_available))
     if min_rating is not None:
@@ -338,6 +341,11 @@ def list_restaurants_with_meta(
         stmt = stmt.where(exists(select(1).where(and_(*dish_conditions))))
 
     stmt = stmt.order_by(
+        case(
+            (and_(Restaurant.is_open.is_(True), Restaurant.is_available.is_(True)), 1),
+            else_=0,
+        ).desc(),
+        Restaurant.is_open.desc(),
         Restaurant.is_available.desc(),
         Restaurant.rating.desc(),
         Restaurant.id.asc(),
@@ -452,6 +460,7 @@ def list_restaurants(
     cuisine: str | None = None,
     location: str | None = None,
     is_available: bool | None = None,
+    is_open: bool | None = None,
     search: str | None = None,
 ) -> list[Restaurant]:
     """Return restaurants filtered by optional params, sorting available restaurants first."""
@@ -461,6 +470,8 @@ def list_restaurants(
         stmt = stmt.where(Restaurant.cuisine_type.ilike(f"%{cuisine.strip()}%"))
     if location:
         stmt = stmt.where(Restaurant.location.ilike(f"%{location.strip()}%"))
+    if is_open is not None:
+        stmt = stmt.where(Restaurant.is_open.is_(is_open))
     if is_available is not None:
         stmt = stmt.where(Restaurant.is_available.is_(is_available))
     if search:
@@ -474,6 +485,11 @@ def list_restaurants(
         )
 
     stmt = stmt.order_by(
+        case(
+            (and_(Restaurant.is_open.is_(True), Restaurant.is_available.is_(True)), 1),
+            else_=0,
+        ).desc(),
+        Restaurant.is_open.desc(),
         Restaurant.is_available.desc(),
         Restaurant.rating.desc(),
         Restaurant.id.asc(),

@@ -1,8 +1,19 @@
-"""Service functions for authenticated shopping cart management and validation."""
+"""Service functions for authenticated, concurrency-safe shopping cart management.
+
+Concurrency strategy:
+- Database enforces UNIQUE(user_id) on carts and UNIQUE(cart_id, menu_item_id) on cart_items.
+- On PostgreSQL, cart and cart-item lookups use SELECT ... FOR UPDATE row locks inside the
+  request transaction.
+- On SQLite, connections enable PRAGMA busy_timeout=5000 and writers serialize cleanly.
+- Quantity increments use an atomic conditional SQL UPDATE (quantity = quantity + delta WHERE
+  quantity + delta <= MAX_ITEM_QUANTITY) instead of unsafe Python read-then-write math,
+  preventing lost updates and duplicate cart_items rows under concurrent requests.
+"""
 
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import (
@@ -26,13 +37,17 @@ def _to_money(value: Decimal | float | int | str) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _is_postgresql(db: Session) -> bool:
+    return db.bind is not None and db.bind.dialect.name == "postgresql"
+
+
 def _assert_restaurant_open(restaurant: Restaurant) -> None:
     """Enforce closed-restaurant rejection using both is_open and is_available."""
     if not restaurant.is_open or not restaurant.is_available:
         raise ConflictError(f"Restaurant '{restaurant.name}' is currently closed/unavailable.")
 
 
-def _load_cart_by_user(db: Session, user_id: str) -> Cart | None:
+def _load_cart_by_user(db: Session, user_id: str, *, for_update: bool = False) -> Cart | None:
     stmt = (
         select(Cart)
         .options(
@@ -41,6 +56,8 @@ def _load_cart_by_user(db: Session, user_id: str) -> Cart | None:
         )
         .where(Cart.user_id == user_id)
     )
+    if for_update and _is_postgresql(db):
+        stmt = stmt.with_for_update()
     return db.scalar(stmt)
 
 
@@ -96,13 +113,52 @@ def get_cart(db: Session, user_id: str) -> CartResponse:
     return _build_cart_response(cart, cleaned_user_id)
 
 
+def _atomic_increment_cart_item(
+    db: Session,
+    cart_id: int,
+    menu_item_id: int,
+    delta: int,
+    authoritative_price: float,
+) -> bool:
+    """Atomically increment quantity if row exists and stays <= MAX_ITEM_QUANTITY.
+
+    Returns True if incremented, False if row does not exist.
+    Raises ValidationDomainError if row exists but increment would exceed MAX_ITEM_QUANTITY.
+    """
+    upd_stmt = (
+        update(CartItem)
+        .where(
+            CartItem.cart_id == cart_id,
+            CartItem.menu_item_id == menu_item_id,
+            CartItem.quantity + delta <= MAX_ITEM_QUANTITY,
+        )
+        .values(
+            quantity=CartItem.quantity + delta,
+            unit_price=authoritative_price,
+        )
+    )
+    res = db.execute(upd_stmt)
+    if res.rowcount == 1:
+        return True
+
+    exists = db.scalar(
+        select(CartItem.id).where(
+            CartItem.cart_id == cart_id,
+            CartItem.menu_item_id == menu_item_id,
+        )
+    )
+    if exists is not None:
+        raise ValidationDomainError(f"Maximum quantity per item is {MAX_ITEM_QUANTITY}.")
+    return False
+
+
 def add_item_to_cart(
     db: Session,
     payload: AddCartItemRequest,
     *,
     authenticated_user_id: str | None = None,
 ) -> CartResponse:
-    """Add a menu item to the authenticated user's cart with single-restaurant and open checks."""
+    """Add a menu item to the authenticated user's cart safely under concurrent calls."""
     effective_user_id = (authenticated_user_id or payload.user_id or "").strip()
     if not effective_user_id:
         raise ValidationDomainError("user_id must not be empty.")
@@ -110,61 +166,66 @@ def add_item_to_cart(
         if payload.user_id.strip() != authenticated_user_id.strip():
             raise ForbiddenError("Supplied user_id does not match authenticated user.")
 
-    menu_item = db.scalar(
-        select(MenuItem)
-        .options(selectinload(MenuItem.restaurant))
-        .where(MenuItem.id == payload.menu_item_id)
-    )
-    if menu_item is None:
-        raise NotFoundError(f"Menu item with id {payload.menu_item_id} was not found.")
-
-    _assert_restaurant_open(menu_item.restaurant)
-
-    if not menu_item.is_available:
-        raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
-
-    cart = _load_cart_by_user(db, effective_user_id)
-    if cart is None:
-        cart = Cart(user_id=effective_user_id, restaurant_id=menu_item.restaurant_id)
-        db.add(cart)
-        db.flush()
-    else:
-        if (
-            cart.items
-            and cart.restaurant_id is not None
-            and cart.restaurant_id != menu_item.restaurant_id
-        ):
-            raise ConflictError(
-                "Cart already contains items from another restaurant. "
-                "Remove existing items before adding from a different restaurant."
-            )
-        cart.restaurant_id = menu_item.restaurant_id
-
-    existing_item = next(
-        (item for item in cart.items if item.menu_item_id == menu_item.id),
-        None,
-    )
-    authoritative_price = _to_money(menu_item.price)
-
-    if existing_item is not None:
-        new_qty = existing_item.quantity + payload.quantity
-        if new_qty > MAX_ITEM_QUANTITY:
-            raise ValidationDomainError(
-                f"Maximum quantity per item is {MAX_ITEM_QUANTITY}."
-            )
-        existing_item.quantity = new_qty
-        existing_item.unit_price = float(authoritative_price)
-    else:
-        new_item = CartItem(
-            cart_id=cart.id,
-            menu_item_id=menu_item.id,
-            quantity=payload.quantity,
-            unit_price=float(authoritative_price),
+    for attempt in range(3):
+        menu_item = db.scalar(
+            select(MenuItem)
+            .options(selectinload(MenuItem.restaurant))
+            .where(MenuItem.id == payload.menu_item_id)
         )
-        db.add(new_item)
+        if menu_item is None:
+            raise NotFoundError(f"Menu item with id {payload.menu_item_id} was not found.")
 
-    db.commit()
-    db.expire_all()
+        _assert_restaurant_open(menu_item.restaurant)
+
+        if not menu_item.is_available:
+            raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
+
+        authoritative_price = float(_to_money(menu_item.price))
+
+        try:
+            cart = _load_cart_by_user(db, effective_user_id, for_update=True)
+            if cart is None:
+                cart = Cart(user_id=effective_user_id, restaurant_id=menu_item.restaurant_id)
+                db.add(cart)
+                db.flush()
+            else:
+                if (
+                    cart.items
+                    and cart.restaurant_id is not None
+                    and cart.restaurant_id != menu_item.restaurant_id
+                ):
+                    raise ConflictError(
+                        "Cart already contains items from another restaurant. "
+                        "Remove existing items before adding from a different restaurant."
+                    )
+                cart.restaurant_id = menu_item.restaurant_id
+
+            incremented = _atomic_increment_cart_item(
+                db=db,
+                cart_id=cart.id,
+                menu_item_id=menu_item.id,
+                delta=payload.quantity,
+                authoritative_price=authoritative_price,
+            )
+            if not incremented:
+                db.add(
+                    CartItem(
+                        cart_id=cart.id,
+                        menu_item_id=menu_item.id,
+                        quantity=payload.quantity,
+                        unit_price=authoritative_price,
+                    )
+                )
+
+            db.commit()
+            db.expire_all()
+            refreshed_cart = _load_cart_by_user(db, effective_user_id)
+            return _build_cart_response(refreshed_cart, effective_user_id)
+        except IntegrityError:
+            db.rollback()
+            if attempt == 2:
+                raise ConflictError("Concurrent cart update conflict. Please retry.")
+
     refreshed_cart = _load_cart_by_user(db, effective_user_id)
     return _build_cart_response(refreshed_cart, effective_user_id)
 
@@ -184,7 +245,7 @@ def update_cart_item(
         if payload.user_id.strip() != authenticated_user_id.strip():
             raise ForbiddenError("Supplied user_id does not match authenticated user.")
 
-    cart_item = db.scalar(
+    stmt = (
         select(CartItem)
         .options(
             selectinload(CartItem.cart),
@@ -192,6 +253,10 @@ def update_cart_item(
         )
         .where(CartItem.id == cart_item_id)
     )
+    if _is_postgresql(db):
+        stmt = stmt.with_for_update()
+
+    cart_item = db.scalar(stmt)
     if cart_item is None:
         raise NotFoundError(f"Cart item with id {cart_item_id} was not found.")
 
@@ -203,8 +268,14 @@ def update_cart_item(
     if not cart_item.menu_item.is_available:
         raise ConflictError(f"Menu item '{cart_item.menu_item.name}' is currently unavailable.")
 
-    cart_item.quantity = payload.quantity
-    cart_item.unit_price = float(_to_money(cart_item.menu_item.price))
+    db.execute(
+        update(CartItem)
+        .where(CartItem.id == cart_item_id)
+        .values(
+            quantity=payload.quantity,
+            unit_price=float(_to_money(cart_item.menu_item.price)),
+        )
+    )
     db.commit()
     db.expire_all()
 
@@ -246,7 +317,7 @@ def remove_cart_item(db: Session, cart_item_id: int, user_id: str) -> CartRespon
 def clear_cart(db: Session, user_id: str) -> CartResponse:
     """Clear all items and restaurant lock from the authenticated user's cart."""
     cleaned_user_id = user_id.strip()
-    cart = _load_cart_by_user(db, cleaned_user_id)
+    cart = _load_cart_by_user(db, cleaned_user_id, for_update=True)
     if cart is not None:
         cart.items.clear()
         cart.restaurant_id = None

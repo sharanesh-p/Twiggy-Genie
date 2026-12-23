@@ -266,13 +266,6 @@ export const api = {
     return request(`/api/orders/${orderId}`);
   },
 
-  advanceOrderStatus(orderId, note = null) {
-    return request(`/api/orders/${orderId}/advance`, {
-      method: 'POST',
-      body: JSON.stringify(note ? { note } : {}),
-    });
-  },
-
   cancelOrder(orderId, note = null) {
     return request(`/api/orders/${orderId}/cancel`, {
       method: 'POST',

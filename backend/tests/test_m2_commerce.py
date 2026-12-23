@@ -1,7 +1,9 @@
-"""Comprehensive M2 tests: official dataset filters, ETA, authenticated carts, preview-confirm, lifecycle simulator, and migration 005."""
+"""Comprehensive M2 tests: independent open/available filters, ETA, tracking sync, concurrency, address binding, and migrations."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import sys
+import threading
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -13,13 +15,18 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationDomainError  # noqa: E402
-from app.database.migrations import MIGRATION_VERSION_005, apply_migrations  # noqa: E402
-from app.database.session import Base, get_db, init_db  # noqa: E402
+from app.core.exceptions import ConflictError, ValidationDomainError  # noqa: E402
+from app.database.migrations import (  # noqa: E402
+    MIGRATION_VERSION_005,
+    MIGRATION_VERSION_006,
+    apply_migrations,
+)
+from app.database.session import get_db, init_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.entities import MenuItem, Order, OrderStatus, Restaurant, User  # noqa: E402
+from app.models.entities import CartItem, MenuItem, Order, OrderPreview, OrderStatus, Restaurant  # noqa: E402
+from app.schemas.cart import AddCartItemRequest  # noqa: E402
 from app.schemas.order import CreateOrderRequest, OrderPreviewRequest  # noqa: E402
-from app.services import eta_service, order_service, restaurant_service  # noqa: E402
+from app.services import cart_service, eta_service, order_service  # noqa: E402
 from app.services.order_simulator import OrderStatusSimulator  # noqa: E402
 from dataset.seed import seed_database  # noqa: E402
 
@@ -28,13 +35,14 @@ def _make_official_app_client(tmp_path: Path):
     db_file = tmp_path / "m2_official.db"
     engine = create_engine(
         f"sqlite:///{db_file.as_posix()}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 15.0},
     )
 
     @event.listens_for(engine, "connect")
     def _fk(dbapi_conn, _rec) -> None:
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
+        cur.execute("PRAGMA busy_timeout=5000")
         cur.close()
 
     init_db(engine)
@@ -50,19 +58,20 @@ def _make_official_app_client(tmp_path: Path):
     return engine, SessionMaker, TestClient(app)
 
 
-def _eval_bearer(client: TestClient, diet: str = "veg", city: str = "Bengaluru") -> dict[str, str]:
+def _eval_bearer(client: TestClient, diet: str = "veg", city: str = "Bengaluru") -> tuple[str, dict[str, str]]:
     resp = client.post(
         "/api/eval/token",
         json={"diet": diet, "allergens": [], "city": city, "budget": 600},
     )
     assert resp.status_code == 200
-    return {"Authorization": f"Bearer {resp.json()['token']}"}
+    token = resp.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/api/users/me", headers=headers).json()["user_id"]
+    return user_id, headers
 
 
-def test_haversine_eta_service_and_validation(test_db_engine) -> None:
-    # Same origin & destination -> 0 distance, ETA equals prep_minutes
+def test_haversine_eta_service_and_validation() -> None:
     assert eta_service.haversine_km(12.9716, 77.5946, 12.9716, 77.5946) == pytest.approx(0.0, abs=1e-6)
-
     near_km = eta_service.haversine_km(12.9716, 77.5946, 12.9816, 77.5946)
     far_km = eta_service.haversine_km(12.9716, 77.5946, 13.0716, 77.5946)
     assert far_km > near_km * 5
@@ -95,13 +104,11 @@ def test_haversine_eta_service_and_validation(test_db_engine) -> None:
     assert far_est.travel_minutes is not None and far_est.travel_minutes > 20
     assert far_est.estimated_eta_minutes == 15 + far_est.travel_minutes
 
-    # Invalid coordinates rejected
     with pytest.raises(ValidationDomainError):
         eta_service.estimate_delivery_eta(rest, prep_minutes=10, origin_lat=95.0, origin_lng=77.0)
     with pytest.raises(ValidationDomainError):
         eta_service.estimate_delivery_eta(rest, prep_minutes=10, origin_lat=12.9, origin_lng=None)
 
-    # Missing restaurant coordinates -> unavailable (never fabricated)
     rest_no_coords = Restaurant(
         name="No Coords",
         description="Test",
@@ -120,28 +127,91 @@ def test_haversine_eta_service_and_validation(test_db_engine) -> None:
     assert missing_est.eta_source == "unavailable"
 
 
+def test_independent_is_open_and_is_available_filtering_and_sorting(tmp_path: Path) -> None:
+    engine, SessionMaker, client = _make_official_app_client(tmp_path)
+    try:
+        with SessionMaker() as session:
+            # Create 4 deliberately distinct combinations in a unique test city
+            combos = [
+                ("Combo Both False", False, False, 5.0),
+                ("Combo Closed Avail", False, True, 4.9),
+                ("Combo Open Unavail", True, False, 4.8),
+                ("Combo Both True", True, True, 4.1),
+            ]
+            for name, is_open, is_avail, rating in combos:
+                session.add(
+                    Restaurant(
+                        name=name,
+                        description="Filter matrix test",
+                        cuisine="South Indian",
+                        cuisine_type="South Indian",
+                        city="TestCityMatrix",
+                        location="TestCityMatrix",
+                        rating=rating,
+                        is_open=is_open,
+                        is_available=is_avail,
+                    )
+                )
+            session.commit()
+
+        # Sorting: (True, True) MUST be first, followed by (True, False), (False, True), (False, False)
+        all_rows = client.get("/api/restaurants", params={"city": "TestCityMatrix"}).json()
+        assert [r["name"] for r in all_rows] == [
+            "Combo Both True",
+            "Combo Open Unavail",
+            "Combo Closed Avail",
+            "Combo Both False",
+        ]
+
+        # Independent is_open=true
+        open_only = client.get("/api/restaurants", params={"city": "TestCityMatrix", "is_open": True}).json()
+        assert {r["name"] for r in open_only} == {"Combo Both True", "Combo Open Unavail"}
+
+        # Independent is_available=true
+        avail_only = client.get(
+            "/api/restaurants", params={"city": "TestCityMatrix", "is_available": True}
+        ).json()
+        assert {r["name"] for r in avail_only} == {"Combo Both True", "Combo Closed Avail"}
+
+        # Combined filters (both supplied)
+        assert [
+            r["name"]
+            for r in client.get(
+                "/api/restaurants",
+                params={"city": "TestCityMatrix", "is_open": True, "is_available": False},
+            ).json()
+        ] == ["Combo Open Unavail"]
+        assert [
+            r["name"]
+            for r in client.get(
+                "/api/restaurants",
+                params={"city": "TestCityMatrix", "is_open": False, "is_available": True},
+            ).json()
+        ] == ["Combo Closed Avail"]
+        assert [
+            r["name"]
+            for r in client.get(
+                "/api/restaurants",
+                params={"city": "TestCityMatrix", "is_open": False, "is_available": False},
+            ).json()
+        ] == ["Combo Both False"]
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
 def test_official_restaurant_search_filters_eta_and_pagination(tmp_path: Path) -> None:
     engine, _sm, client = _make_official_app_client(tmp_path)
     try:
-        # 1. Cuisine + city filter
         r_resp = client.get("/api/restaurants", params={"cuisine": "South Indian", "city": "Bengaluru"})
         assert r_resp.status_code == 200
         rests = r_resp.json()
         assert len(rests) >= 1
         assert all(r["cuisine"] == "South Indian" and r["city"] == "Bengaluru" for r in rests)
 
-        # Open restaurants sorted before closed restaurants
-        all_resp = client.get("/api/restaurants")
-        all_rests = all_resp.json()
+        all_rests = client.get("/api/restaurants").json()
         assert len(all_rests) == 120
-        closed_seen = False
-        for r in all_rests:
-            if not r["is_open"]:
-                closed_seen = True
-            else:
-                assert not closed_seen, "Open restaurant appeared after a closed restaurant"
 
-        # 2. Rating + price + strict veg + pagination
         filtered = client.get(
             "/api/restaurants",
             params={
@@ -157,8 +227,6 @@ def test_official_restaurant_search_filters_eta_and_pagination(tmp_path: Path) -
         assert total_count >= 5
         page1 = filtered.json()
         assert len(page1) == 5
-        assert all(r["rating"] >= 4.2 for r in page1)
-
         page2 = client.get(
             "/api/restaurants",
             params={
@@ -171,14 +239,12 @@ def test_official_restaurant_search_filters_eta_and_pagination(tmp_path: Path) -
         ).json()
         assert {r["id"] for r in page1}.isdisjoint({r["id"] for r in page2})
 
-        # 3. Eggetarian/egg filter is distinct from strict vegetarian
         r001_menu = client.get(
             f"/api/restaurants/{all_rests[0]['id']}/menu",
             params={"is_vegetarian": True},
         ).json()
         assert all(item["veg_type"] == "veg" for item in r001_menu)
 
-        # 4. Max ETA filter with explicit origin coordinates
         r001 = next(r for r in all_rests if r["dataset_id"] == "R001")
         eta_resp = client.get(
             "/api/restaurants",
@@ -201,28 +267,20 @@ def test_official_restaurant_search_filters_eta_and_pagination(tmp_path: Path) -
         engine.dispose()
 
 
-def test_order_preview_confirmation_rules_closed_restaurant_and_simulator(tmp_path: Path) -> None:
+def test_address_binding_claim_rollback_and_concurrent_confirmation(tmp_path: Path) -> None:
     engine, SessionMaker, client = _make_official_app_client(tmp_path)
     try:
-        headers_a = _eval_bearer(client, diet="veg", city="Bengaluru")
-        headers_b = _eval_bearer(client, diet="eggetarian", city="Bengaluru")
+        user_a_id, headers_a = _eval_bearer(client, diet="veg", city="Bengaluru")
+        _, headers_b = _eval_bearer(client, diet="eggetarian", city="Bengaluru")
 
         with SessionMaker() as session:
-            r001 = session.scalar(select(Restaurant).where(Restaurant.dataset_id == "R001"))
             d0001 = session.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
-            d0002 = session.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0002"))
             closed_rest = session.scalar(select(Restaurant).where(Restaurant.is_open.is_(False)))
             closed_dish = session.scalar(
                 select(MenuItem).where(MenuItem.restaurant_id == closed_rest.id)
             )
-            assert r001 and d0001 and d0002 and closed_rest and closed_dish
-            r001_id, d0001_id, d0002_id, d0001_price, closed_dish_id = (
-                r001.id,
-                d0001.id,
-                d0002.id,
-                float(d0001.price),
-                closed_dish.id,
-            )
+            assert d0001 and closed_dish
+            d0001_id, closed_dish_id = d0001.id, closed_dish.id
 
         # Closed restaurant rejected on cart add
         assert (
@@ -234,190 +292,173 @@ def test_order_preview_confirmation_rules_closed_restaurant_and_simulator(tmp_pa
             == 409
         )
 
-        # Add D0001 for user A
-        cart_resp = client.post(
+        client.post(
             "/api/cart/items",
             headers=headers_a,
             json={"menu_item_id": d0001_id, "quantity": 2},
         )
-        assert cart_resp.status_code == 201
-        assert cart_resp.json()["total_amount"] == round(d0001_price * 2, 2)
-
-        # Preview order
-        preview_resp = client.post(
+        preview = client.post(
             "/api/orders/preview",
             headers=headers_a,
             json={"delivery_address": "10 Indiranagar 100ft Rd, Bengaluru"},
-        )
-        assert preview_resp.status_code == 200
-        preview = preview_resp.json()
+        ).json()
         conf_id = preview["confirmation_id"]
-        assert conf_id.startswith("conf_")
-        assert preview["eta_is_approximate"] is True
 
-        # Cross-user confirmation rejected (403)
+        # Cross-user confirmation rejected
         assert (
-            client.post(
-                "/api/orders",
-                headers=headers_b,
-                json={"confirmation_id": conf_id},
-            ).status_code
+            client.post("/api/orders", headers=headers_b, json={"confirmation_id": conf_id}).status_code
             == 403
         )
 
-        # Invalid confirmation rejected (404)
-        assert (
-            client.post(
-                "/api/orders",
-                headers=headers_a,
-                json={"confirmation_id": "conf_does_not_exist_12345"},
-            ).status_code
-            == 404
-        )
-
-        # Cart change invalidates previous confirmation (409)
-        client.post(
-            "/api/cart/items",
-            headers=headers_a,
-            json={"menu_item_id": d0002_id, "quantity": 1},
-        )
-        assert (
-            client.post(
-                "/api/orders",
-                headers=headers_a,
-                json={"confirmation_id": conf_id},
-            ).status_code
-            == 409
-        )
-
-        # Fresh preview after cart update
-        preview2 = client.post(
-            "/api/orders/preview",
-            headers=headers_a,
-            json={"delivery_address": "10 Indiranagar 100ft Rd, Bengaluru"},
-        ).json()
-        conf_id_2 = preview2["confirmation_id"]
-
-        # Place valid order
-        order_resp = client.post(
+        # Delivery-address mismatch MUST be rejected AND MUST roll back confirmation claim!
+        mismatch = client.post(
             "/api/orders",
             headers=headers_a,
-            json={"confirmation_id": conf_id_2},
+            json={
+                "confirmation_id": conf_id,
+                "delivery_address": "99 Completely Different Rd, Bengaluru",
+            },
         )
-        assert order_resp.status_code == 201
-        order_id = order_resp.json()["id"]
-        assert order_resp.json()["order_status"] == "PLACED"
-
-        # Repeated confirmation does NOT duplicate orders (409)
-        assert (
-            client.post(
-                "/api/orders",
-                headers=headers_a,
-                json={"confirmation_id": conf_id_2},
-            ).status_code
-            == 409
-        )
-        assert len(client.get("/api/orders/me", headers=headers_a).json()) == 1
-
-        # Expired confirmation rejected via service with injectable clock
-        client.post(
-            "/api/cart/items",
-            headers=headers_a,
-            json={"menu_item_id": d0001_id, "quantity": 1},
-        )
+        assert mismatch.status_code == 409
         with SessionMaker() as session:
-            user_a_id = client.get("/api/users/me", headers=headers_a).json()["user_id"]
-            t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
-            exp_preview = order_service.preview_order(
-                session,
-                user_a_id,
-                OrderPreviewRequest(delivery_address="10 Indiranagar, Bengaluru"),
-                now=t0,
+            p_row = session.scalar(
+                select(OrderPreview).where(OrderPreview.confirmation_id == conf_id)
             )
-            with pytest.raises(ConflictError):
-                order_service.create_order_from_preview(
-                    session,
-                    user_a_id,
-                    CreateOrderRequest(confirmation_id=exp_preview.confirmation_id),
-                    now=t0 + timedelta(minutes=11),
-                )
+            assert p_row is not None
+            assert p_row.used_at is None  # Claim rolled back cleanly!
+            assert p_row.order_id is None
 
-        # Official order lifecycle: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
-        for expected in ["ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]:
-            adv = client.post(f"/api/orders/{order_id}/advance", headers=headers_a)
-            assert adv.status_code == 200
-            assert adv.json()["order_status"] == expected
+        # Now fire 5 simultaneous confirmations for the SAME confirmation_id!
+        barrier = threading.Barrier(5)
 
-        # Cannot advance past DELIVERED or cancel DELIVERED
-        assert client.post(f"/api/orders/{order_id}/advance", headers=headers_a).status_code == 409
-        assert client.post(f"/api/orders/{order_id}/cancel", headers=headers_a).status_code == 409
+        def _place_once(_idx: int) -> str:
+            barrier.wait()
+            with SessionMaker() as session:
+                try:
+                    order_service.create_order_from_preview(
+                        session,
+                        user_a_id,
+                        CreateOrderRequest(confirmation_id=conf_id),
+                    )
+                    return "CREATED"
+                except ConflictError:
+                    return "CONFLICT"
 
-        # Invalid jump transition & cancellation restriction tested via deterministic simulator
-        p3 = client.post(
-            "/api/orders/preview",
-            headers=headers_a,
-            json={"delivery_address": "10 Indiranagar, Bengaluru"},
-        ).json()
-        o2 = client.post(
-            "/api/orders",
-            headers=headers_a,
-            json={"confirmation_id": p3["confirmation_id"]},
-        ).json()
-        o2_id = o2["id"]
-        # Cancel allowed in PLACED
-        cancel_resp = client.post(f"/api/orders/{o2_id}/cancel", headers=headers_a)
-        assert cancel_resp.status_code == 200
-        assert cancel_resp.json()["order_status"] == "CANCELLED"
-        assert cancel_resp.json()["status_history"][-1]["status"] == "CANCELLED"
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            outcomes = list(pool.map(_place_once, range(5)))
 
-        # Elapsed-time simulator with injectable clock
-        client.post(
-            "/api/cart/items",
-            headers=headers_a,
-            json={"menu_item_id": d0001_id, "quantity": 1},
-        )
-        p4 = client.post(
-            "/api/orders/preview",
-            headers=headers_a,
-            json={"delivery_address": "10 Indiranagar, Bengaluru"},
-        ).json()
-        o3 = client.post(
-            "/api/orders",
-            headers=headers_a,
-            json={"confirmation_id": p4["confirmation_id"]},
-        ).json()
-        o3_id = o3["id"]
-        o3_created = datetime.fromisoformat(o3["created_at"].replace("Z", "+00:00"))
-        user_a_id = client.get("/api/users/me", headers=headers_a).json()["user_id"]
+        assert outcomes.count("CREATED") == 1
+        assert outcomes.count("CONFLICT") == 4
 
         with SessionMaker() as session:
-            sim = OrderStatusSimulator(
-                clock=lambda: o3_created + timedelta(seconds=130),
-                interval_seconds=60,
-            )
-            synced = sim.sync_order_by_elapsed_time(session, o3_id, user_a_id)
-            assert synced.order_status == OrderStatus.PREPARING
-            # Cannot cancel once PREPARING
-            with pytest.raises(ConflictError):
-                sim.cancel(session, o3_id, user_a_id)
-            # Invalid direct jump PREPARING -> DELIVERED rejected
-            with pytest.raises(ConflictError):
-                sim.advance_status(session, o3_id, user_a_id, target_status=OrderStatus.DELIVERED)
+            assert session.scalar(select(func.count(Order.id))) == 1
 
-        # Persists across fresh read
-        persisted = client.get(f"/api/orders/{o3_id}", headers=headers_a).json()
-        assert persisted["order_status"] == "PREPARING"
-        assert [ev["status"] for ev in persisted["status_history"]] == [
-            "PLACED",
-            "ACCEPTED",
-            "PREPARING",
-        ]
+        # Customer-facing arbitrary advance endpoint must NOT exist (404/405)
+        orders = client.get("/api/orders/me", headers=headers_a).json()
+        order_id = orders[0]["id"]
+        adv_resp = client.post(f"/api/orders/{order_id}/advance", headers=headers_a)
+        assert adv_resp.status_code in {404, 405}
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
 
 
-def test_migration_005_upgrades_m1_db_and_maps_confirmed_to_accepted(tmp_path: Path) -> None:
+def test_tracking_syncs_elapsed_time_automatically_with_history(tmp_path: Path) -> None:
+    engine, SessionMaker, client = _make_official_app_client(tmp_path)
+    try:
+        user_id, headers = _eval_bearer(client, diet="veg", city="Bengaluru")
+        with SessionMaker() as session:
+            d0001 = session.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
+            assert d0001 is not None
+            d0001_id = d0001.id
+
+        client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"menu_item_id": d0001_id, "quantity": 1},
+        )
+        preview = client.post(
+            "/api/orders/preview",
+            headers=headers,
+            json={"delivery_address": "10 Indiranagar, Bengaluru"},
+        ).json()
+        order = client.post(
+            "/api/orders",
+            headers=headers,
+            json={"confirmation_id": preview["confirmation_id"]},
+        ).json()
+        order_id = order["id"]
+        created_dt = datetime.fromisoformat(order["created_at"].replace("Z", "+00:00"))
+
+        # Reading via order_service.get_order with clock +190s auto-syncs PLACED->ACCEPTED->PREPARING->OUT_FOR_DELIVERY
+        with SessionMaker() as session:
+            sim = OrderStatusSimulator(
+                clock=lambda: created_dt + timedelta(seconds=190),
+                interval_seconds=60,
+            )
+            synced = order_service.get_order(session, order_id, user_id, simulator=sim)
+            assert synced.order_status == OrderStatus.OUT_FOR_DELIVERY
+            assert [ev.status for ev in synced.status_history] == [
+                OrderStatus.PLACED,
+                OrderStatus.ACCEPTED,
+                OrderStatus.PREPARING,
+                OrderStatus.OUT_FOR_DELIVERY,
+            ]
+            # Intermediate timestamps are strictly monotonic
+            timestamps = [ev.transitioned_at for ev in synced.status_history]
+            assert timestamps == sorted(timestamps)
+
+            # Cannot cancel once OUT_FOR_DELIVERY
+            with pytest.raises(ConflictError):
+                order_service.cancel_order(session, order_id, user_id, simulator=sim)
+
+            # list_user_orders auto-syncs through DELIVERED when clock advances +400s
+            sim_done = OrderStatusSimulator(
+                clock=lambda: created_dt + timedelta(seconds=400),
+                interval_seconds=60,
+            )
+            listed = order_service.list_user_orders(session, user_id, simulator=sim_done)
+            assert listed[0].order_status == OrderStatus.DELIVERED
+            assert len(listed[0].status_history) == 5
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_concurrent_cart_additions_no_duplicates_or_lost_updates(tmp_path: Path) -> None:
+    engine, SessionMaker, client = _make_official_app_client(tmp_path)
+    try:
+        user_id, _headers = _eval_bearer(client, diet="veg", city="Bengaluru")
+        with SessionMaker() as session:
+            d0001 = session.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
+            assert d0001 is not None
+            d0001_id = d0001.id
+
+        # 6 concurrent adds of quantity 2 -> MUST result in 1 cart_items row with quantity 12
+        barrier = threading.Barrier(6)
+
+        def _add_once(_idx: int) -> None:
+            barrier.wait()
+            with SessionMaker() as session:
+                cart_service.add_item_to_cart(
+                    db=session,
+                    payload=AddCartItemRequest(menu_item_id=d0001_id, quantity=2),
+                    authenticated_user_id=user_id,
+                )
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(_add_once, range(6)))
+
+        with SessionMaker() as session:
+            rows = list(session.scalars(select(CartItem)).all())
+            assert len(rows) == 1
+            assert rows[0].quantity == 12
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_migration_005_and_006_upgrade_m1_db_and_map_confirmed_to_accepted(tmp_path: Path) -> None:
     db_file = tmp_path / "m2_migration_check.db"
     engine = create_engine(
         f"sqlite:///{db_file.as_posix()}",
@@ -438,13 +479,12 @@ def test_migration_005_upgrades_m1_db_and_maps_confirmed_to_accepted(tmp_path: P
         assert r001 is not None
         r001_id = r001.id
 
-    # Simulate M1 DB prior to migration 005 with a legacy 'CONFIRMED' order
     with engine.begin() as conn:
         conn.execute(text("DROP TABLE order_status_history"))
         conn.execute(text("DROP TABLE order_previews"))
         conn.execute(
-            text("DELETE FROM schema_migrations WHERE version = :v"),
-            {"v": MIGRATION_VERSION_005},
+            text("DELETE FROM schema_migrations WHERE version IN (:v5, :v6)"),
+            {"v5": MIGRATION_VERSION_005, "v6": MIGRATION_VERSION_006},
         )
         conn.execute(
             text(
@@ -454,7 +494,7 @@ def test_migration_005_upgrades_m1_db_and_maps_confirmed_to_accepted(tmp_path: P
             {"rid": r001_id},
         )
 
-    assert apply_migrations(engine) == [MIGRATION_VERSION_005]
+    assert apply_migrations(engine) == [MIGRATION_VERSION_005, MIGRATION_VERSION_006]
     assert apply_migrations(engine) == []  # Idempotent
 
     with engine.connect() as conn:

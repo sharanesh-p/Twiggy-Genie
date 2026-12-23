@@ -8,7 +8,6 @@ export function OrdersPage() {
     ordersLoading,
     ordersError,
     refreshOrders,
-    advanceOrderStatus,
     cancelOrder,
   } = useApp();
   const [busyOrderId, setBusyOrderId] = useState(null);
@@ -16,12 +15,6 @@ export function OrdersPage() {
   useEffect(() => {
     refreshOrders();
   }, [refreshOrders]);
-
-  const handleAdvance = async (orderId) => {
-    setBusyOrderId(orderId);
-    await advanceOrderStatus(orderId);
-    setBusyOrderId(null);
-  };
 
   const handleCancel = async (orderId) => {
     setBusyOrderId(orderId);
@@ -63,8 +56,6 @@ export function OrdersPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {orders.map((order) => {
               const statusInfo = formatOrderStatus(order.order_status);
-              const isTerminal =
-                order.order_status === 'DELIVERED' || order.order_status === 'CANCELLED';
               const canCancel =
                 order.order_status === 'PLACED' || order.order_status === 'ACCEPTED';
               const isBusy = busyOrderId === order.id;
@@ -121,26 +112,16 @@ export function OrdersPage() {
                     </div>
                   )}
 
-                  {!isTerminal && (
+                  {canCancel && (
                     <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="btn-secondary"
                         disabled={isBusy}
-                        onClick={() => handleAdvance(order.id)}
+                        onClick={() => handleCancel(order.id)}
                       >
-                        {isBusy ? 'Updating...' : 'Advance Status'}
+                        {isBusy ? 'Cancelling...' : 'Cancel Order'}
                       </button>
-                      {canCancel && (
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => handleCancel(order.id)}
-                        >
-                          Cancel Order
-                        </button>
-                      )}
                     </div>
                   )}
                 </article>

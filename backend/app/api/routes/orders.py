@@ -9,7 +9,6 @@ from app.database.session import get_db
 from app.models.entities import User
 from app.schemas.common import ErrorResponse
 from app.schemas.order import (
-    AdvanceOrderStatusRequest,
     CancelOrderRequest,
     CreateOrderRequest,
     OrderPreviewRequest,
@@ -140,37 +139,6 @@ def get_order(
     if user_id is not None and user_id.strip() != current_user.user_id:
         raise ForbiddenError("Supplied user_id does not match authenticated user.")
     return order_service.get_order(db=db, order_id=order_id, user_id=current_user.user_id)
-
-
-@router.post(
-    "/{order_id}/advance",
-    response_model=OrderResponse,
-    summary="Advance order status (deterministic local simulator)",
-    description=(
-        "Advance an owned order along PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED "
-        "and persist a timestamped OrderStatusHistory record."
-    ),
-    responses={
-        401: {"model": ErrorResponse, "description": "Unauthorized"},
-        403: {"model": ErrorResponse, "description": "Forbidden"},
-        404: {"model": ErrorResponse, "description": "Order not found"},
-        409: {"model": ErrorResponse, "description": "Invalid transition or terminal status"},
-    },
-)
-def advance_order(
-    payload: AdvanceOrderStatusRequest | None = None,
-    order_id: int = Path(..., gt=0, description="Unique order ID"),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> OrderResponse:
-    req = payload or AdvanceOrderStatusRequest()
-    return order_service.advance_order_status(
-        db=db,
-        order_id=order_id,
-        user_id=current_user.user_id,
-        target_status=req.target_status,
-        note=req.note,
-    )
 
 
 @router.post(

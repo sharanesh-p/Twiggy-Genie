@@ -481,19 +481,6 @@ export function AppProvider({ children }) {
     [refreshCart, refreshOrders]
   );
 
-  const advanceOrderStatus = useCallback(async (orderId) => {
-    setOrdersError(null);
-    try {
-      const updated = await api.advanceOrderStatus(orderId);
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      return { ok: true, order: updated };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Could not advance order status.';
-      setOrdersError(message);
-      return { ok: false, error: message };
-    }
-  }, []);
-
   const cancelOrder = useCallback(async (orderId) => {
     setOrdersError(null);
     try {
@@ -548,7 +535,6 @@ export function AppProvider({ children }) {
         removeCartItem,
         previewOrder,
         placeOrderFromPreview,
-        advanceOrderStatus,
         cancelOrder,
       }}
     >
