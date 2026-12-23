@@ -46,27 +46,43 @@ async function request(path, options = {}) {
       'config'
     );
   }
+  const DEFAULT_TIMEOUT_MS = 15000;
   const url = `${API_BASE_URL}${path}`;
-  const token = options.token ?? getStoredAccessToken();
+  const { headers: customHeaders, signal: customSignal, timeoutMs: customTimeoutMs, token: customToken, ...fetchOptions } = options;
+  const token = customToken ?? getStoredAccessToken();
+  const timeoutMs = customTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = !customSignal && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
   const config = {
+    ...fetchOptions,
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
+      ...(customHeaders || {}),
     },
-    ...options,
+    ...(customSignal ? { signal: customSignal } : controller ? { signal: controller.signal } : {}),
   };
-  delete config.token;
 
   let response;
   try {
     response = await fetch(url, config);
-  } catch {
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new ApiError(
+        'The request timed out. Please check your connection and try again.',
+        0,
+        'timeout'
+      );
+    }
     throw new ApiError(
       'Unable to reach the Twiggy Commerce Backend. Please verify the backend server is running.',
       0,
       'network'
     );
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 
   let payload = null;
@@ -147,6 +163,7 @@ export const api = {
     city = '',
     search = '',
     isAvailable = null,
+    isOpen = null,
     isVegetarian = null,
     vegType = '',
     minPrice = null,
@@ -162,6 +179,7 @@ export const api = {
     if (city) params.set('city', city);
     if (search) params.set('search', search);
     if (isAvailable !== null) params.set('is_available', String(isAvailable));
+    if (isOpen !== null) params.set('is_open', String(isOpen));
     if (isVegetarian !== null) params.set('is_vegetarian', String(isVegetarian));
     if (vegType) params.set('veg_type', vegType);
     if (minPrice !== null && minPrice !== '') params.set('min_price', String(minPrice));

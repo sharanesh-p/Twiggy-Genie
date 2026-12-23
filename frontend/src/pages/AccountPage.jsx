@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { formatDateTime, formatINR } from '../utils/formatters';
+
+const EMAIL_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
 function parseAllergensInput(raw) {
   return String(raw || '')
@@ -9,19 +12,33 @@ function parseAllergensInput(raw) {
     .filter(Boolean);
 }
 
+function resolvePostRegisterTarget(locationState) {
+  const from = locationState?.from;
+  if (!from) return null;
+  if (typeof from === 'string') {
+    return from.startsWith('/') && !from.startsWith('//') && from !== '/login' ? from : null;
+  }
+  const pathname = from.pathname || null;
+  const search = from.search || '';
+  return pathname && pathname.startsWith('/') && !pathname.startsWith('//') && pathname !== '/login'
+    ? `${pathname}${search}`
+    : null;
+}
+
 export function AccountPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const {
     authUser,
     authLoading,
     authError,
     setAuthError,
-    login,
     register,
     logout,
     updateProfile,
   } = useApp();
 
-  const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [city, setCity] = useState('');
@@ -32,6 +49,13 @@ export function AccountPage() {
   const [localError, setLocalError] = useState(null);
   const [saveSuccess, setSaveSuccess] = useState(null);
 
+  const requestedRegister = searchParams.get('mode') === 'register';
+
+  useEffect(() => {
+    setLocalError(null);
+    setAuthError(null);
+  }, [requestedRegister, setAuthError]);
+
   useEffect(() => {
     if (authUser) {
       setCity(authUser.city || '');
@@ -41,33 +65,32 @@ export function AccountPage() {
         authUser.default_budget != null ? String(authUser.default_budget) : ''
       );
       setDeliveryAddress(authUser.delivery_address || '');
+    } else {
+      setCity('');
+      setDiet('veg');
+      setAllergensText('');
+      setDefaultBudget('');
+      setDeliveryAddress('');
     }
   }, [authUser]);
 
-  const handleLoginSubmit = async (e) => {
-    e.preventDefault();
-    setLocalError(null);
-    setSaveSuccess(null);
-    if (!email.trim() || !password) {
-      setLocalError('Please enter both your email and password.');
-      return;
-    }
-    const res = await login({ email: email.trim(), password });
-    if (res?.ok) {
-      setPassword('');
-    }
-  };
-
   const handleRegisterSubmit = async (e) => {
     e.preventDefault();
+    if (authLoading) return;
     setLocalError(null);
     setSaveSuccess(null);
-    if (!email.trim()) {
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || trimmedEmail.length > 255 || !EMAIL_PATTERN.test(trimmedEmail)) {
       setLocalError('Please enter a valid email address.');
       return;
     }
     if (password.length < 8) {
       setLocalError('Password must be at least 8 characters.');
+      return;
+    }
+    if (!password.trim()) {
+      setLocalError('Password must not be whitespace only.');
       return;
     }
     if (deliveryAddress.trim() && deliveryAddress.trim().length < 5) {
@@ -80,7 +103,7 @@ export function AccountPage() {
     }
 
     const res = await register({
-      email: email.trim(),
+      email: trimmedEmail,
       password,
       city: city.trim(),
       deliveryAddress: deliveryAddress.trim() || null,
@@ -90,11 +113,14 @@ export function AccountPage() {
     });
     if (res?.ok) {
       setPassword('');
+      const target = resolvePostRegisterTarget(location.state);
+      navigate(target || '/account', { replace: true });
     }
   };
 
   const handleProfileSave = async (e) => {
     e.preventDefault();
+    if (authLoading) return;
     setLocalError(null);
     setSaveSuccess(null);
     if (deliveryAddress.trim() && deliveryAddress.trim().length < 5) {
@@ -121,113 +147,69 @@ export function AccountPage() {
   const displayedError = localError || authError;
 
   return (
-    <div className="page-shell">
-      <div className="page-header">
-        <div>
-          <h1>{authUser ? 'My Account & Profile' : 'Sign In or Create Account'}</h1>
-          <p>
-            {authUser
-              ? 'Manage your saved dining preferences, allergens, budget, and delivery address.'
-              : 'Sign in or register to save your dietary preferences, allergens, and delivery address.'}
-          </p>
+    <div className="page-scroll">
+      <div className="page-container">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">
+              {authUser ? 'My Account & Profile' : 'Create Account'}
+            </h1>
+            <p className="page-subtitle">
+              {authUser
+                ? 'Manage your saved dining preferences, allergens, budget, and delivery address.'
+                : 'Register for Twiggy Genie to save dietary preferences, allergens, and delivery details.'}
+            </p>
+          </div>
+          {authUser ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setSaveSuccess(null);
+                setLocalError(null);
+                logout();
+              }}
+            >
+              Sign Out
+            </button>
+          ) : (
+            <Link
+              to="/login"
+              state={{ from: location.state?.from }}
+              className="btn-secondary"
+              style={{ textDecoration: 'none' }}
+            >
+              Sign In
+            </Link>
+          )}
         </div>
-        {authUser && (
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => {
-              setSaveSuccess(null);
-              setLocalError(null);
-              logout();
-            }}
-          >
-            Sign Out
-          </button>
+
+        {displayedError && (
+          <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
+            {displayedError}
+          </div>
         )}
-      </div>
 
-      {displayedError && (
-        <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
-          {displayedError}
-        </div>
-      )}
+        {saveSuccess && (
+          <div className="alert success" role="status" style={{ marginBottom: 16 }}>
+            {saveSuccess}
+          </div>
+        )}
 
-      {saveSuccess && (
-        <div className="alert success" role="status" style={{ marginBottom: 16 }}>
-          {saveSuccess}
-        </div>
-      )}
+        {!authUser ? (
+          <div className="card" style={{ maxWidth: 560 }}>
+            <div className="card-body">
+              <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginBottom: 10 }}>
+                Already have an account?{' '}
+                <Link
+                  to="/login"
+                  state={{ from: location.state?.from }}
+                  className="auth-link"
+                >
+                  Go to the Sign In page
+                </Link>
+              </div>
 
-      {!authUser ? (
-        <div className="card" style={{ maxWidth: 560 }}>
-          <div className="card-body">
-            <div style={{ display: 'flex', gap: 8, marginBottom: 18 }}>
-              <button
-                type="button"
-                className={mode === 'login' ? 'btn-primary' : 'btn-secondary'}
-                onClick={() => {
-                  setMode('login');
-                  setLocalError(null);
-                  setAuthError(null);
-                }}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                className={mode === 'register' ? 'btn-primary' : 'btn-secondary'}
-                onClick={() => {
-                  setMode('register');
-                  setLocalError(null);
-                  setAuthError(null);
-                }}
-              >
-                Create Account
-              </button>
-            </div>
-
-            {mode === 'login' ? (
-              <form onSubmit={handleLoginSubmit} noValidate>
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div>
-                    <label className="field-label" htmlFor="login-email">
-                      Email
-                    </label>
-                    <input
-                      id="login-email"
-                      type="email"
-                      className="text-input"
-                      placeholder="you@example.com"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      disabled={authLoading}
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="login-password">
-                      Password
-                    </label>
-                    <input
-                      id="login-password"
-                      type="password"
-                      className="text-input"
-                      placeholder="Enter your password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      disabled={authLoading}
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    className="btn-primary"
-                    disabled={authLoading}
-                    style={{ marginTop: 4 }}
-                  >
-                    {authLoading ? 'Signing In...' : 'Sign In'}
-                  </button>
-                </div>
-              </form>
-            ) : (
               <form onSubmit={handleRegisterSubmit} noValidate>
                 <div style={{ display: 'grid', gap: 12 }}>
                   <div>
@@ -237,6 +219,7 @@ export function AccountPage() {
                     <input
                       id="reg-email"
                       type="email"
+                      maxLength={255}
                       className="text-input"
                       placeholder="you@example.com"
                       value={email}
@@ -251,6 +234,7 @@ export function AccountPage() {
                     <input
                       id="reg-password"
                       type="password"
+                      maxLength={128}
                       className="text-input"
                       placeholder="At least 8 characters"
                       value={password}
@@ -258,7 +242,7 @@ export function AccountPage() {
                       disabled={authLoading}
                     />
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="form-row-2col">
                     <div>
                       <label className="field-label" htmlFor="reg-city">
                         City
@@ -266,6 +250,7 @@ export function AccountPage() {
                       <input
                         id="reg-city"
                         type="text"
+                        maxLength={100}
                         className="text-input"
                         placeholder="e.g., Bengaluru"
                         value={city}
@@ -291,7 +276,7 @@ export function AccountPage() {
                       </select>
                     </div>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="form-row-2col">
                     <div>
                       <label className="field-label" htmlFor="reg-allergens">
                         Allergens (comma-separated)
@@ -329,6 +314,7 @@ export function AccountPage() {
                     <input
                       id="reg-address"
                       type="text"
+                      maxLength={300}
                       className="text-input"
                       placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
                       value={deliveryAddress}
@@ -346,134 +332,152 @@ export function AccountPage() {
                   </button>
                 </div>
               </form>
-            )}
+            </div>
           </div>
-        </div>
-      ) : (
-        <div style={{ display: 'grid', gap: 18, maxWidth: 720 }}>
-          <section className="card" aria-label="Account summary">
-            <div className="card-body">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: '1.08rem' }}>{authUser.email || 'Evaluation User'}</h2>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                    User ID: <code>{authUser.user_id}</code>
+        ) : (
+          <div style={{ display: 'grid', gap: 18, maxWidth: 720 }}>
+            <section className="card" aria-label="Account summary">
+              <div className="card-body">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: '1.08rem', overflowWrap: 'anywhere' }}>
+                      {authUser.email || 'Evaluation User'}
+                    </h2>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                      User ID: <code>{authUser.user_id}</code>
+                    </div>
                   </div>
+                  <span className="avail-badge open" style={{ textTransform: 'uppercase' }}>
+                    {authUser.diet}
+                  </span>
                 </div>
-                <span className="avail-badge open" style={{ textTransform: 'uppercase' }}>
-                  {authUser.diet}
-                </span>
+                <div className="meta-row" style={{ marginTop: 12 }}>
+                  <span>City: {authUser.city || 'Not set'}</span>
+                  <span>
+                    Budget:{' '}
+                    {authUser.default_budget != null
+                      ? formatINR(authUser.default_budget)
+                      : 'Not set'}
+                  </span>
+                  <span>
+                    Allergens: {authUser.allergens?.length ? authUser.allergens.join(', ') : 'None'}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 8 }}>
+                  Delivery Address: {authUser.delivery_address || 'Not set'}
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 8 }}>
+                  Member since {formatDateTime(authUser.created_at)} · Last updated{' '}
+                  {formatDateTime(authUser.updated_at)}
+                </div>
               </div>
-              <div className="meta-row" style={{ marginTop: 12 }}>
-                <span>City: {authUser.city || 'Not set'}</span>
-                <span>
-                  Budget: {authUser.default_budget != null ? formatINR(authUser.default_budget) : 'Not set'}
-                </span>
-                <span>
-                  Allergens: {authUser.allergens?.length ? authUser.allergens.join(', ') : 'None'}
-                </span>
-              </div>
-              <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 8 }}>
-                Delivery Address: {authUser.delivery_address || 'Not set'}
-              </div>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 8 }}>
-                Member since {formatDateTime(authUser.created_at)} · Last updated {formatDateTime(authUser.updated_at)}
-              </div>
-            </div>
-          </section>
+            </section>
 
-          <section className="card" aria-label="Edit profile">
-            <div className="card-body">
-              <h2 style={{ marginTop: 0, marginBottom: 14, fontSize: '1.05rem' }}>Edit Profile</h2>
-              <form onSubmit={handleProfileSave} noValidate>
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <section className="card" aria-label="Edit profile">
+              <div className="card-body">
+                <h2 style={{ marginTop: 0, marginBottom: 14, fontSize: '1.05rem' }}>
+                  Edit Profile
+                </h2>
+                <form onSubmit={handleProfileSave} noValidate>
+                  <div style={{ display: 'grid', gap: 12 }}>
+                    <div className="form-row-2col">
+                      <div>
+                        <label className="field-label" htmlFor="prof-city">
+                          City
+                        </label>
+                        <input
+                          id="prof-city"
+                          type="text"
+                          maxLength={100}
+                          className="text-input"
+                          value={city}
+                          onChange={(e) => setCity(e.target.value)}
+                          disabled={authLoading}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label" htmlFor="prof-diet">
+                          Dietary Preference
+                        </label>
+                        <select
+                          id="prof-diet"
+                          className="text-input"
+                          value={diet}
+                          onChange={(e) => setDiet(e.target.value)}
+                          disabled={authLoading}
+                        >
+                          <option value="veg">Veg</option>
+                          <option value="nonveg">Non-Veg</option>
+                          <option value="jain">Jain</option>
+                          <option value="eggetarian">Eggetarian</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="form-row-2col">
+                      <div>
+                        <label className="field-label" htmlFor="prof-allergens">
+                          Allergens (comma-separated)
+                        </label>
+                        <input
+                          id="prof-allergens"
+                          type="text"
+                          className="text-input"
+                          placeholder="e.g., peanut, gluten"
+                          value={allergensText}
+                          onChange={(e) => setAllergensText(e.target.value)}
+                          disabled={authLoading}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label" htmlFor="prof-budget">
+                          Default Budget (INR)
+                        </label>
+                        <input
+                          id="prof-budget"
+                          type="number"
+                          min="1"
+                          className="text-input"
+                          value={defaultBudget}
+                          onChange={(e) => setDefaultBudget(e.target.value)}
+                          disabled={authLoading}
+                        />
+                      </div>
+                    </div>
                     <div>
-                      <label className="field-label" htmlFor="prof-city">
-                        City
+                      <label className="field-label" htmlFor="prof-address">
+                        Delivery Address
                       </label>
                       <input
-                        id="prof-city"
+                        id="prof-address"
                         type="text"
+                        maxLength={300}
                         className="text-input"
-                        value={city}
-                        onChange={(e) => setCity(e.target.value)}
+                        placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
+                        value={deliveryAddress}
+                        onChange={(e) => setDeliveryAddress(e.target.value)}
                         disabled={authLoading}
                       />
                     </div>
                     <div>
-                      <label className="field-label" htmlFor="prof-diet">
-                        Dietary Preference
-                      </label>
-                      <select
-                        id="prof-diet"
-                        className="text-input"
-                        value={diet}
-                        onChange={(e) => setDiet(e.target.value)}
-                        disabled={authLoading}
-                      >
-                        <option value="veg">Veg</option>
-                        <option value="nonveg">Non-Veg</option>
-                        <option value="jain">Jain</option>
-                        <option value="eggetarian">Eggetarian</option>
-                      </select>
+                      <button type="submit" className="btn-primary" disabled={authLoading}>
+                        {authLoading ? 'Saving...' : 'Save Profile'}
+                      </button>
                     </div>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div>
-                      <label className="field-label" htmlFor="prof-allergens">
-                        Allergens (comma-separated)
-                      </label>
-                      <input
-                        id="prof-allergens"
-                        type="text"
-                        className="text-input"
-                        placeholder="e.g., peanut, gluten"
-                        value={allergensText}
-                        onChange={(e) => setAllergensText(e.target.value)}
-                        disabled={authLoading}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="prof-budget">
-                        Default Budget (INR)
-                      </label>
-                      <input
-                        id="prof-budget"
-                        type="number"
-                        min="1"
-                        className="text-input"
-                        value={defaultBudget}
-                        onChange={(e) => setDefaultBudget(e.target.value)}
-                        disabled={authLoading}
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="prof-address">
-                      Delivery Address
-                    </label>
-                    <input
-                      id="prof-address"
-                      type="text"
-                      className="text-input"
-                      placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
-                      value={deliveryAddress}
-                      onChange={(e) => setDeliveryAddress(e.target.value)}
-                      disabled={authLoading}
-                    />
-                  </div>
-                  <div>
-                    <button type="submit" className="btn-primary" disabled={authLoading}>
-                      {authLoading ? 'Saving...' : 'Save Profile'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-            </div>
-          </section>
-        </div>
-      )}
+                </form>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

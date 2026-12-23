@@ -38,7 +38,9 @@ export function CartPanel({
               {cart.restaurant_name || 'Restaurant'}
             </h3>
           </div>
-          <span className="avail-badge open">{cart.item_count} items</span>
+          <span className="avail-badge open">
+            {cart.item_count} {cart.item_count === 1 ? 'item' : 'items'}
+          </span>
         </div>
 
         <div className="card-body" style={{ gap: 14 }}>
@@ -60,7 +62,7 @@ export function CartPanel({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} />
+                  <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
                   <div>
                     <div style={{ fontWeight: 700, fontSize: '0.94rem' }}>{item.item_name}</div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
@@ -86,7 +88,7 @@ export function CartPanel({
                     <span>{item.quantity}</span>
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || item.quantity >= 50}
                       aria-label={`Increase quantity of ${item.item_name}`}
                       onClick={() => onUpdateQty(item.id, item.quantity + 1)}
                     >

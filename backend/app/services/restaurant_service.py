@@ -46,6 +46,7 @@ _STOP_WORDS = {
 
 _SYNONYM_MAP = {
     "biriyani": "biryani",
+    "biriyni": "biryani",
     "briyani": "biryani",
     "chilly": "chilli",
     "chili": "chilli",
@@ -140,14 +141,26 @@ def _tokenize(text: str) -> list[str]:
     return [_stem_token(w) for w in raw_words if w]
 
 
+def _escape_like_term(raw: str) -> str:
+    """Escape SQL LIKE wildcards (%, _, \\) for safe literal substring matching."""
+    escaped = raw.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def _levenshtein_one(a: str, b: str) -> bool:
-    """Return True if two words (>= 5 chars) differ by at most 1 edit."""
+    """Return True if two words (>= 5 chars) differ by at most 1 edit or adjacent swap."""
     if a == b:
         return True
     if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:
         return False
     if len(a) == len(b):
-        return sum(c1 != c2 for c1, c2 in zip(a, b)) == 1
+        diffs = [i for i, (c1, c2) in enumerate(zip(a, b)) if c1 != c2]
+        if len(diffs) == 1:
+            return True
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+            i, j = diffs
+            return a[i] == b[j] and a[j] == b[i]
+        return False
     shorter, longer = (a, b) if len(a) < len(b) else (b, a)
     i = j = diffs = 0
     while i < len(shorter) and j < len(longer):
@@ -283,16 +296,22 @@ def list_restaurants_with_meta(
 
     stmt = select(Restaurant)
 
-    if cuisine:
-        term_c = f"%{cuisine.strip()}%"
+    if cuisine and cuisine.strip():
+        term_c = _escape_like_term(cuisine)
         stmt = stmt.where(
-            or_(Restaurant.cuisine_type.ilike(term_c), Restaurant.cuisine.ilike(term_c))
+            or_(
+                Restaurant.cuisine_type.ilike(term_c, escape="\\"),
+                Restaurant.cuisine.ilike(term_c, escape="\\"),
+            )
         )
     effective_location = city or location
-    if effective_location:
-        term_l = f"%{effective_location.strip()}%"
+    if effective_location and effective_location.strip():
+        term_l = _escape_like_term(effective_location)
         stmt = stmt.where(
-            or_(Restaurant.location.ilike(term_l), Restaurant.city.ilike(term_l))
+            or_(
+                Restaurant.location.ilike(term_l, escape="\\"),
+                Restaurant.city.ilike(term_l, escape="\\"),
+            )
         )
     if is_open is not None:
         stmt = stmt.where(Restaurant.is_open.is_(is_open))
@@ -300,14 +319,14 @@ def list_restaurants_with_meta(
         stmt = stmt.where(Restaurant.is_available.is_(is_available))
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= min_rating)
-    if search:
-        term = f"%{search.strip()}%"
+    if search and search.strip():
+        term = _escape_like_term(search)
         stmt = stmt.where(
             or_(
-                Restaurant.name.ilike(term),
-                Restaurant.description.ilike(term),
-                Restaurant.cuisine_type.ilike(term),
-                Restaurant.cuisine.ilike(term),
+                Restaurant.name.ilike(term, escape="\\"),
+                Restaurant.description.ilike(term, escape="\\"),
+                Restaurant.cuisine_type.ilike(term, escape="\\"),
+                Restaurant.cuisine.ilike(term, escape="\\"),
             )
         )
 
@@ -466,21 +485,21 @@ def list_restaurants(
     """Return restaurants filtered by optional params, sorting available restaurants first."""
     stmt = select(Restaurant)
 
-    if cuisine:
-        stmt = stmt.where(Restaurant.cuisine_type.ilike(f"%{cuisine.strip()}%"))
-    if location:
-        stmt = stmt.where(Restaurant.location.ilike(f"%{location.strip()}%"))
+    if cuisine and cuisine.strip():
+        stmt = stmt.where(Restaurant.cuisine_type.ilike(_escape_like_term(cuisine), escape="\\"))
+    if location and location.strip():
+        stmt = stmt.where(Restaurant.location.ilike(_escape_like_term(location), escape="\\"))
     if is_open is not None:
         stmt = stmt.where(Restaurant.is_open.is_(is_open))
     if is_available is not None:
         stmt = stmt.where(Restaurant.is_available.is_(is_available))
-    if search:
-        term = f"%{search.strip()}%"
+    if search and search.strip():
+        term = _escape_like_term(search)
         stmt = stmt.where(
             or_(
-                Restaurant.name.ilike(term),
-                Restaurant.description.ilike(term),
-                Restaurant.cuisine_type.ilike(term),
+                Restaurant.name.ilike(term, escape="\\"),
+                Restaurant.description.ilike(term, escape="\\"),
+                Restaurant.cuisine_type.ilike(term, escape="\\"),
             )
         )
 
@@ -526,16 +545,22 @@ def search_food_items(
         select(MenuItem, Restaurant)
         .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
     )
-    if cuisine:
-        term_c = f"%{cuisine.strip()}%"
+    if cuisine and cuisine.strip():
+        term_c = _escape_like_term(cuisine)
         stmt = stmt.where(
-            or_(Restaurant.cuisine_type.ilike(term_c), Restaurant.cuisine.ilike(term_c))
+            or_(
+                Restaurant.cuisine_type.ilike(term_c, escape="\\"),
+                Restaurant.cuisine.ilike(term_c, escape="\\"),
+            )
         )
     effective_location = city or location
-    if effective_location:
-        term_l = f"%{effective_location.strip()}%"
+    if effective_location and effective_location.strip():
+        term_l = _escape_like_term(effective_location)
         stmt = stmt.where(
-            or_(Restaurant.location.ilike(term_l), Restaurant.city.ilike(term_l))
+            or_(
+                Restaurant.location.ilike(term_l, escape="\\"),
+                Restaurant.city.ilike(term_l, escape="\\"),
+            )
         )
     if veg_type is not None:
         vt = veg_type.strip().lower()
@@ -661,8 +686,8 @@ def get_restaurant_menu(
 
     stmt = select(MenuItem).where(MenuItem.restaurant_id == restaurant_id)
 
-    if category:
-        stmt = stmt.where(MenuItem.category.ilike(f"%{category.strip()}%"))
+    if category and category.strip():
+        stmt = stmt.where(MenuItem.category.ilike(_escape_like_term(category), escape="\\"))
     if veg_type is not None:
         vt = veg_type.strip().lower()
         if vt == "eggetarian":

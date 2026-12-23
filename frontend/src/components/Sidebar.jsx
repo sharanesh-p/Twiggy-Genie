@@ -1,9 +1,10 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import {
   CartIcon,
   ChatIcon,
+  CloseIcon,
   GenieLogoIcon,
   PlusIcon,
   ReceiptIcon,
@@ -13,6 +14,17 @@ import {
 
 export function Sidebar({ isOpen, onClose }) {
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose?.();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
   const {
     userId,
     authUser,
@@ -69,6 +81,14 @@ export function Sidebar({ isOpen, onClose }) {
                 <span className="brand-subtitle">MCP Food Ordering</span>
               </div>
             </NavLink>
+            <button
+              type="button"
+              className="icon-btn sidebar-close-btn"
+              aria-label="Close navigation menu"
+              onClick={onClose}
+            >
+              <CloseIcon size={18} />
+            </button>
           </div>
 
           <button type="button" className="btn-new-chat" onClick={handleNewChat}>
@@ -130,16 +150,41 @@ export function Sidebar({ isOpen, onClose }) {
                 )}
               </NavLink>
 
-              <NavLink
-                to="/account"
-                className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-                onClick={onClose}
-              >
-                <span className="nav-item-left">
-                  <UserIcon size={17} />
-                  {authUser ? 'Profile' : 'Account'}
-                </span>
-              </NavLink>
+              {authUser ? (
+                <NavLink
+                  to="/account"
+                  className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                  onClick={onClose}
+                >
+                  <span className="nav-item-left">
+                    <UserIcon size={17} />
+                    Profile
+                  </span>
+                </NavLink>
+              ) : (
+                <>
+                  <NavLink
+                    to="/login"
+                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                    onClick={onClose}
+                  >
+                    <span className="nav-item-left">
+                      <UserIcon size={17} />
+                      Sign In
+                    </span>
+                  </NavLink>
+                  <NavLink
+                    to="/account?mode=register"
+                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                    onClick={onClose}
+                  >
+                    <span className="nav-item-left">
+                      <UserIcon size={17} />
+                      Account
+                    </span>
+                  </NavLink>
+                </>
+              )}
             </div>
           </nav>
 

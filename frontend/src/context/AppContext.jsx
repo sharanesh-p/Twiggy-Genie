@@ -19,9 +19,22 @@ function makeMsgId() {
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function makeEmptyCart(uid = '') {
+  return {
+    id: null,
+    user_id: uid,
+    restaurant_id: null,
+    restaurant_name: null,
+    items: [],
+    item_count: 0,
+    total_amount: 0,
+  };
+}
+
 export function AppProvider({ children }) {
   const [prototypeUserId] = useState(() => getOrCreatePrototypeUserId());
   const [authUser, setAuthUser] = useState(null);
+  const [authInitialized, setAuthInitialized] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState(null);
   const userId = authUser?.user_id || prototypeUserId;
@@ -33,15 +46,7 @@ export function AppProvider({ children }) {
   const [isConfirmingOrder, setIsConfirmingOrder] = useState(false);
   const [chatError, setChatError] = useState(null);
 
-  const [cart, setCart] = useState({
-    id: null,
-    user_id: userId,
-    restaurant_id: null,
-    restaurant_name: null,
-    items: [],
-    item_count: 0,
-    total_amount: 0,
-  });
+  const [cart, setCart] = useState(() => makeEmptyCart(userId));
   const [cartLoading, setCartLoading] = useState(false);
   const [cartError, setCartError] = useState(null);
 
@@ -96,6 +101,12 @@ export function AppProvider({ children }) {
   }, []);
 
   const refreshCart = useCallback(async () => {
+    if (!getStoredAccessToken()) {
+      setCart(makeEmptyCart(userId));
+      setCartLoading(false);
+      setCartError(null);
+      return;
+    }
     setCartLoading(true);
     setCartError(null);
     try {
@@ -103,15 +114,9 @@ export function AppProvider({ children }) {
       setCart(data);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setCart({
-          id: null,
-          user_id: userId,
-          restaurant_id: null,
-          restaurant_name: null,
-          items: [],
-          item_count: 0,
-          total_amount: 0,
-        });
+        setStoredAccessToken(null);
+        setAuthUser(null);
+        setCart(makeEmptyCart(userId));
       } else {
         setCartError(err instanceof Error ? err.message : 'Failed to load cart.');
       }
@@ -121,6 +126,12 @@ export function AppProvider({ children }) {
   }, [userId]);
 
   const refreshOrders = useCallback(async () => {
+    if (!getStoredAccessToken()) {
+      setOrders([]);
+      setOrdersLoading(false);
+      setOrdersError(null);
+      return;
+    }
     setOrdersLoading(true);
     setOrdersError(null);
     try {
@@ -128,6 +139,8 @@ export function AppProvider({ children }) {
       setOrders(Array.isArray(data) ? data : []);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
+        setStoredAccessToken(null);
+        setAuthUser(null);
         setOrders([]);
       } else {
         setOrdersError(err instanceof Error ? err.message : 'Failed to load orders.');
@@ -175,6 +188,7 @@ export function AppProvider({ children }) {
   const refreshProfile = useCallback(async () => {
     if (!getStoredAccessToken()) {
       setAuthUser(null);
+      setAuthInitialized(true);
       return null;
     }
     try {
@@ -185,52 +199,73 @@ export function AppProvider({ children }) {
       if (err instanceof ApiError && err.status === 401) {
         setStoredAccessToken(null);
         setAuthUser(null);
+        setCart(makeEmptyCart(prototypeUserId));
+        setOrders([]);
       }
       return null;
+    } finally {
+      setAuthInitialized(true);
     }
-  }, []);
+  }, [prototypeUserId]);
 
-  const login = useCallback(async ({ email, password }) => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const res = await api.login({ email, password });
-      setStoredAccessToken(res.access_token);
-      setAuthUser(res.user);
+  const clearPrivateState = useCallback(
+    (nextUserId) => {
       setSessionId(null);
       setMessages([]);
       setPendingConfirmation(null);
-      setRecentSessions(getStoredRecentSessions(res.user.user_id));
-      return { ok: true, user: res.user };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Login failed.';
-      setAuthError(msg);
-      return { ok: false, error: msg };
-    } finally {
-      setAuthLoading(false);
-    }
-  }, [setSessionId]);
+      setChatError(null);
+      setCart(makeEmptyCart(nextUserId));
+      setCartError(null);
+      setOrders([]);
+      setOrdersError(null);
+      setRecentSessions(getStoredRecentSessions(nextUserId));
+    },
+    [setSessionId]
+  );
 
-  const register = useCallback(async (payload) => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const res = await api.register(payload);
-      setStoredAccessToken(res.access_token);
-      setAuthUser(res.user);
-      setSessionId(null);
-      setMessages([]);
-      setPendingConfirmation(null);
-      setRecentSessions(getStoredRecentSessions(res.user.user_id));
-      return { ok: true, user: res.user };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Registration failed.';
-      setAuthError(msg);
-      return { ok: false, error: msg };
-    } finally {
-      setAuthLoading(false);
-    }
-  }, [setSessionId]);
+  const login = useCallback(
+    async ({ email, password }) => {
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        const res = await api.login({ email, password });
+        setStoredAccessToken(res.access_token);
+        clearPrivateState(res.user.user_id);
+        setAuthUser(res.user);
+        setAuthInitialized(true);
+        return { ok: true, user: res.user };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Login failed.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    [clearPrivateState]
+  );
+
+  const register = useCallback(
+    async (payload) => {
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        const res = await api.register(payload);
+        setStoredAccessToken(res.access_token);
+        clearPrivateState(res.user.user_id);
+        setAuthUser(res.user);
+        setAuthInitialized(true);
+        return { ok: true, user: res.user };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Registration failed.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    [clearPrivateState]
+  );
 
   const updateProfile = useCallback(async (payload) => {
     setAuthLoading(true);
@@ -252,11 +287,8 @@ export function AppProvider({ children }) {
     setStoredAccessToken(null);
     setAuthUser(null);
     setAuthError(null);
-    setSessionId(null);
-    setMessages([]);
-    setPendingConfirmation(null);
-    setRecentSessions(getStoredRecentSessions(prototypeUserId));
-  }, [prototypeUserId, setSessionId]);
+    clearPrivateState(prototypeUserId);
+  }, [clearPrivateState, prototypeUserId]);
 
   useEffect(() => {
     refreshProfile();
@@ -410,9 +442,14 @@ export function AppProvider({ children }) {
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
       } catch (err) {
+        const status = err instanceof ApiError ? err.status : 0;
         const message = err instanceof Error ? err.message : 'Could not add item to cart.';
+        if (status === 401) {
+          setStoredAccessToken(null);
+          setAuthUser(null);
+        }
         setCartError(message);
-        return { ok: false, error: message };
+        return { ok: false, error: message, status };
       }
     },
     []
@@ -499,6 +536,7 @@ export function AppProvider({ children }) {
       value={{
         userId,
         authUser,
+        authInitialized,
         authLoading,
         authError,
         setAuthError,

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { FoodResultCard } from '../components/FoodResultCard';
 import { MenuItemCard } from '../components/MenuItemCard';
 import { RestaurantCard } from '../components/RestaurantCard';
@@ -30,6 +30,7 @@ function mapFoodMatchToCardItem(match) {
 
 export function RestaurantsPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { addItemDirectly, sendMessage, cartError, setCartError } = useApp();
 
   const [restaurants, setRestaurants] = useState([]);
@@ -43,6 +44,8 @@ export function RestaurantsPage() {
   const [cuisine, setCuisine] = useState('');
   const [city, setCity] = useState('');
   const [vegOnly, setVegOnly] = useState(false);
+  const [openOnly, setOpenOnly] = useState(false);
+  const [minPrice, setMinPrice] = useState('');
   const [maxPrice, setMaxPrice] = useState('');
   const [minRating, setMinRating] = useState('');
   const [maxEta, setMaxEta] = useState('');
@@ -84,6 +87,9 @@ export function RestaurantsPage() {
       cuisine: (filters.cuisine || '').trim(),
       city: (filters.city || '').trim(),
       isVegetarian: filters.isVegetarian ?? null,
+      isOpen: filters.isOpen ? true : null,
+      minPrice:
+        filters.minPrice !== '' && filters.minPrice != null ? Number(filters.minPrice) : null,
       maxPrice:
         filters.maxPrice !== '' && filters.maxPrice != null ? Number(filters.maxPrice) : null,
       minRating:
@@ -219,6 +225,8 @@ export function RestaurantsPage() {
       cuisine,
       city,
       isVegetarian: vegOnly ? true : null,
+      isOpen: openOnly,
+      minPrice,
       maxPrice,
       minRating,
       maxEta,
@@ -230,6 +238,8 @@ export function RestaurantsPage() {
     setCuisine('');
     setCity('');
     setVegOnly(false);
+    setOpenOnly(false);
+    setMinPrice('');
     setMaxPrice('');
     setMinRating('');
     setMaxEta('');
@@ -254,7 +264,11 @@ export function RestaurantsPage() {
     if (res?.ok) {
       setAddFeedback({ type: 'success', text: 'Added item to cart.' });
     } else if (res?.error) {
-      setAddFeedback({ type: 'error', text: res.error });
+      setAddFeedback({
+        type: 'error',
+        text: res.error,
+        needsAuth: res.status === 401,
+      });
     }
     return res;
   };
@@ -264,7 +278,9 @@ export function RestaurantsPage() {
     await sendMessage(`Add 1 ${item.name} from ${restaurantName} to my cart`);
   };
 
-  const hasAnyFilter = Boolean(search || cuisine || city || maxPrice || minRating || maxEta || vegOnly);
+  const hasAnyFilter = Boolean(
+    search || cuisine || city || minPrice || maxPrice || minRating || maxEta || vegOnly || openOnly
+  );
   const selectedRestOpen =
     selectedRestaurant &&
     selectedRestaurant.is_open !== false &&
@@ -391,7 +407,7 @@ export function RestaurantsPage() {
                 max="5"
                 className="text-input"
                 style={{ maxWidth: 125 }}
-                placeholder="Max spice (0-5)"
+                placeholder="Spice 0–5"
                 aria-label="Menu maximum spice level"
                 value={menuMaxSpice}
                 onChange={(e) => setMenuMaxSpice(e.target.value)}
@@ -405,9 +421,19 @@ export function RestaurantsPage() {
               <div
                 className={`alert ${addFeedback?.type === 'success' ? 'success' : 'error'}`}
                 role="alert"
-                style={{ marginBottom: 14 }}
+                style={{ marginBottom: 14, alignItems: 'center', flexWrap: 'wrap' }}
               >
-                {menuError || addFeedback?.text || cartError}
+                <span>{menuError || addFeedback?.text || cartError}</span>
+                {addFeedback?.needsAuth && (
+                  <Link
+                    to="/login"
+                    state={{ from: location }}
+                    className="btn-primary"
+                    style={{ textDecoration: 'none', padding: '6px 12px', fontSize: '0.8rem' }}
+                  >
+                    Sign In
+                  </Link>
+                )}
               </div>
             )}
 
@@ -456,6 +482,7 @@ export function RestaurantsPage() {
             id="restaurant-search-input"
             name="search"
             type="text"
+            maxLength={150}
             className="text-input"
             style={{ maxWidth: 250 }}
             placeholder="Search restaurants or dishes..."
@@ -468,8 +495,8 @@ export function RestaurantsPage() {
             name="cuisine"
             type="text"
             className="text-input"
-            style={{ maxWidth: 170 }}
-            placeholder="Cuisine (e.g. South Indian)"
+            style={{ maxWidth: 185 }}
+            placeholder="Cuisine (e.g. Indian)"
             value={cuisine}
             onChange={(e) => setCuisine(e.target.value)}
             aria-label="Filter by cuisine"
@@ -479,7 +506,7 @@ export function RestaurantsPage() {
             name="city"
             type="text"
             className="text-input"
-            style={{ maxWidth: 140 }}
+            style={{ maxWidth: 165 }}
             placeholder="City (e.g. Bengaluru)"
             value={city}
             onChange={(e) => setCity(e.target.value)}
@@ -494,6 +521,27 @@ export function RestaurantsPage() {
             />
             Veg only
           </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+            <input
+              type="checkbox"
+              checked={openOnly}
+              onChange={(e) => setOpenOnly(e.target.checked)}
+              aria-label="Open only"
+            />
+            Open only
+          </label>
+          <input
+            id="restaurant-min-price-input"
+            name="minPrice"
+            type="number"
+            min="0"
+            className="text-input"
+            style={{ maxWidth: 105 }}
+            placeholder="Min ₹"
+            value={minPrice}
+            onChange={(e) => setMinPrice(e.target.value)}
+            aria-label="Minimum dish price"
+          />
           <input
             id="restaurant-max-price-input"
             name="maxPrice"
@@ -556,9 +604,19 @@ export function RestaurantsPage() {
           <div
             className={`alert ${addFeedback.type === 'success' ? 'success' : 'error'}`}
             role="status"
-            style={{ marginBottom: 14 }}
+            style={{ marginBottom: 14, alignItems: 'center', flexWrap: 'wrap' }}
           >
-            {addFeedback.text}
+            <span>{addFeedback.text}</span>
+            {addFeedback.needsAuth && (
+              <Link
+                to="/login"
+                state={{ from: location }}
+                className="btn-primary"
+                style={{ textDecoration: 'none', padding: '6px 12px', fontSize: '0.8rem' }}
+              >
+                Sign In
+              </Link>
+            )}
           </div>
         )}
 

@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { formatDateTime, formatINR, formatOrderStatus } from '../utils/formatters';
 
 export function OrdersPage() {
+  const location = useLocation();
   const {
+    authUser,
+    authInitialized,
     orders,
     ordersLoading,
     ordersError,
@@ -22,6 +26,45 @@ export function OrdersPage() {
     setBusyOrderId(null);
   };
 
+  if (authInitialized && !authUser && orders.length === 0 && !ordersLoading) {
+    return (
+      <div className="page-scroll">
+        <div className="page-container">
+          <div className="page-header">
+            <div>
+              <h1 className="page-title">My Orders</h1>
+              <p className="page-subtitle">Sign in to view and track your order history</p>
+            </div>
+          </div>
+          <div className="empty-state">
+            <h3>Sign in to view your orders</h3>
+            <p style={{ margin: '6px 0 16px' }}>
+              Orders and tracking statuses are protected by your Twiggy Genie account.
+            </p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <Link
+                to="/login"
+                state={{ from: location }}
+                className="btn-primary"
+                style={{ textDecoration: 'none' }}
+              >
+                Sign In
+              </Link>
+              <Link
+                to="/account?mode=register"
+                state={{ from: location }}
+                className="btn-secondary"
+                style={{ textDecoration: 'none' }}
+              >
+                Create Account
+              </Link>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="page-scroll">
       <div className="page-container">
@@ -38,7 +81,7 @@ export function OrdersPage() {
         </div>
 
         {ordersError && (
-          <div className="alert error" style={{ marginBottom: 16 }}>
+          <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
             {ordersError}
           </div>
         )}
@@ -49,7 +92,7 @@ export function OrdersPage() {
           <div className="empty-state">
             <h3>No orders placed yet</h3>
             <p style={{ margin: '6px 0 0' }}>
-              Sign in and start a conversation with Twiggy Genie to discover food and place your first order.
+              Start a conversation with Twiggy Genie or browse menus to place your first order.
             </p>
           </div>
         ) : (

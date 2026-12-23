@@ -213,7 +213,7 @@ export function ChatPage() {
             name="message"
             className="chat-input"
             rows={1}
-            placeholder="Ask Genie for restaurants, menus, cart updates, or orders..."
+            placeholder="Ask Genie for dishes, menus, or orders..."
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}

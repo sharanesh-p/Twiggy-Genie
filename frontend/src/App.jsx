@@ -6,10 +6,11 @@ import { AppProvider } from './context/AppContext';
 import { AccountPage } from './pages/AccountPage';
 import { CartPage } from './pages/CartPage';
 import { ChatPage } from './pages/ChatPage';
+import { LoginPage } from './pages/LoginPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { RestaurantsPage } from './pages/RestaurantsPage';
 
-export function AppShell() {
+function MainAppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   return (
@@ -43,6 +44,15 @@ export function AppShell() {
         </Routes>
       </div>
     </div>
+  );
+}
+
+export function AppShell() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/*" element={<MainAppLayout />} />
+    </Routes>
   );
 }
 
