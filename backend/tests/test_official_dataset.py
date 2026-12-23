@@ -11,7 +11,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app.database.migrations import MIGRATION_VERSION_001, apply_migrations  # noqa: E402
+from app.database.migrations import (  # noqa: E402
+    MIGRATION_VERSION_001,
+    MIGRATION_VERSION_002,
+    apply_migrations,
+)
 from app.database.session import Base, init_db  # noqa: E402
 from app.core.exceptions import ConflictError  # noqa: E402
 from app.models.entities import MenuItem, OrderStatus, Restaurant  # noqa: E402
@@ -344,4 +348,239 @@ def test_non_destructive_schema_migration_preserves_existing_data(tmp_path: Path
 
     # Running apply_migrations a second time is a no-op
     assert apply_migrations(engine) == []
+    engine.dispose()
+
+
+def test_legacy_stage6_sqlite_migration_and_official_dataset_import(tmp_path: Path) -> None:
+    """End-to-end test: migrate a Stage 6 SQLite DB (with UNIQUE(restaurant_id, name)),
+    preserve all existing data/PKs/FKs, import 120 official restaurants & 3,000 dishes,
+    and verify idempotency and commerce FK operations.
+    """
+    db_file = tmp_path / "stage6_legacy_full.db"
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE restaurants ("
+                "id INTEGER PRIMARY KEY, "
+                "name VARCHAR(150) NOT NULL UNIQUE, "
+                "description TEXT NOT NULL, "
+                "cuisine_type VARCHAR(100) NOT NULL, "
+                "location VARCHAR(150) NOT NULL, "
+                "rating FLOAT NOT NULL DEFAULT 0.0, "
+                "delivery_time INTEGER NOT NULL, "
+                "is_available BOOLEAN NOT NULL DEFAULT 1)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE menu_items ("
+                "id INTEGER PRIMARY KEY, "
+                "restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE, "
+                "name VARCHAR(150) NOT NULL, "
+                "description TEXT NOT NULL, "
+                "category VARCHAR(100) NOT NULL, "
+                "price NUMERIC(10, 2) NOT NULL, "
+                "is_vegetarian BOOLEAN NOT NULL DEFAULT 1, "
+                "is_available BOOLEAN NOT NULL DEFAULT 1, "
+                "CONSTRAINT uq_menu_item_restaurant_name UNIQUE (restaurant_id, name), "
+                "CONSTRAINT ck_menu_item_price_non_negative CHECK (price >= 0))"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE carts ("
+                "id INTEGER PRIMARY KEY, "
+                "user_id VARCHAR(100) NOT NULL UNIQUE, "
+                "restaurant_id INTEGER REFERENCES restaurants(id) ON DELETE SET NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE cart_items ("
+                "id INTEGER PRIMARY KEY, "
+                "cart_id INTEGER NOT NULL REFERENCES carts(id) ON DELETE CASCADE, "
+                "menu_item_id INTEGER NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE, "
+                "quantity INTEGER NOT NULL CHECK (quantity > 0), "
+                "unit_price NUMERIC(10, 2) NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE orders ("
+                "id INTEGER PRIMARY KEY, "
+                "user_id VARCHAR(100) NOT NULL, "
+                "restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), "
+                "total_amount NUMERIC(10, 2) NOT NULL, "
+                "order_status VARCHAR(32) NOT NULL, "
+                "delivery_address VARCHAR(300) NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE order_items ("
+                "id INTEGER PRIMARY KEY, "
+                "order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, "
+                "menu_item_id INTEGER NOT NULL REFERENCES menu_items(id), "
+                "item_name VARCHAR(150) NOT NULL, "
+                "quantity INTEGER NOT NULL CHECK (quantity > 0), "
+                "unit_price NUMERIC(10, 2) NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE chat_sessions ("
+                "id INTEGER PRIMARY KEY, "
+                "session_id VARCHAR(100) NOT NULL UNIQUE, "
+                "user_id VARCHAR(100) NOT NULL, "
+                "pending_confirmation JSON, "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE chat_messages ("
+                "id INTEGER PRIMARY KEY, "
+                "chat_session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+
+        conn.execute(
+            text(
+                "INSERT INTO restaurants (id, name, description, cuisine_type, location, rating, delivery_time, is_available) "
+                "VALUES (7, 'Legacy Dosa Corner', 'Pre-migration restaurant', 'South Indian', 'Madurai', 4.6, 22, 1)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO menu_items (id, restaurant_id, name, description, category, price, is_vegetarian, is_available) "
+                "VALUES (77, 7, 'Ghee Roast', 'Crispy ghee roast', 'Dosas', 140.0, 1, 1)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO carts (id, user_id, restaurant_id, created_at) "
+                "VALUES (11, 'u-cart-legacy', 7, '2026-12-20T09:00:00Z')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO cart_items (id, cart_id, menu_item_id, quantity, unit_price) "
+                "VALUES (101, 11, 77, 2, 140.0)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO orders (id, user_id, restaurant_id, total_amount, order_status, delivery_address, created_at) "
+                "VALUES (21, 'u-order-legacy', 7, 140.0, 'PLACED', '50 West Masi St, Madurai', '2026-12-20T09:30:00Z')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO order_items (id, order_id, menu_item_id, item_name, quantity, unit_price) "
+                "VALUES (201, 21, 77, 'Ghee Roast', 1, 140.0)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO chat_sessions (id, session_id, user_id, pending_confirmation, created_at, updated_at) "
+                "VALUES (31, 'sess-stage6', 'u-cart-legacy', NULL, '2026-12-20T09:00:00Z', '2026-12-20T09:00:00Z')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO chat_messages (id, chat_session_id, role, content, created_at) "
+                "VALUES (301, 31, 'user', 'Show me South Indian food', '2026-12-20T09:01:00Z')"
+            )
+        )
+
+    # 1. Run non-destructive migration (includes SQLite table rebuild removing UNIQUE(restaurant_id, name))
+    init_db(engine)
+
+    with engine.connect() as conn:
+        migrations = {row[0] for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()}
+        assert MIGRATION_VERSION_001 in migrations
+        assert MIGRATION_VERSION_002 in migrations
+        assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+
+        # Verify UNIQUE(restaurant_id, name) index is gone
+        for idx in conn.execute(text("PRAGMA index_list('menu_items')")).fetchall():
+            if idx[2]:
+                cols = [r[2] for r in conn.execute(text(f"PRAGMA index_info('{idx[1]}')")).fetchall()]
+                assert set(cols) != {"restaurant_id", "name"}
+
+    # 2 & 3. Import official dataset into the migrated legacy database
+    with _create_session(engine) as session:
+        first_run = seed_database(session)
+        assert first_run["restaurants_created"] == 120
+        assert first_run["menu_items_created"] == 3000
+
+        # 4. Verify preserved legacy rows + 120 official restaurants + 3,000 official dishes
+        legacy_rest = session.get(Restaurant, 7)
+        legacy_item = session.get(MenuItem, 77)
+        assert legacy_rest is not None and legacy_rest.name == "Legacy Dosa Corner"
+        assert legacy_item is not None and legacy_item.name == "Ghee Roast"
+
+        official_rest_count = session.scalar(
+            select(func.count(Restaurant.id)).where(Restaurant.dataset_id.is_not(None))
+        )
+        official_dish_count = session.scalar(
+            select(func.count(MenuItem.id)).where(MenuItem.dataset_id.is_not(None))
+        )
+        assert official_rest_count == 120
+        assert official_dish_count == 3000
+
+        # 5. Verify duplicate (restaurant_id, name) pairs coexist in SQLite (e.g. R001 has two Rava Upma)
+        r001 = session.scalar(select(Restaurant).where(Restaurant.dataset_id == "R001"))
+        assert r001 is not None
+        rava_upmas = list(
+            session.scalars(
+                select(MenuItem).where(
+                    MenuItem.restaurant_id == r001.id,
+                    MenuItem.name == "Rava Upma",
+                )
+            ).all()
+        )
+        assert len(rava_upmas) == 2
+        assert {d.dataset_id for d in rava_upmas} == {"D0003", "D0004"}
+
+        # 6. Second seed run is strictly idempotent
+        second_run = seed_database(session)
+        assert second_run == {
+            "restaurants_created": 0,
+            "restaurants_updated": 0,
+            "menu_items_created": 0,
+            "menu_items_updated": 0,
+        }
+
+        # 7. Pre-existing cart and order FK relationships continue working
+        legacy_cart = cart_service.get_cart(session, "u-cart-legacy")
+        assert legacy_cart.id == 11
+        assert legacy_cart.restaurant_id == 7
+        assert legacy_cart.items[0].menu_item_id == 77
+        assert legacy_cart.total_amount == 280.0
+
+        legacy_order = order_service.get_order(session, 21, "u-order-legacy")
+        assert legacy_order.id == 21
+        assert legacy_order.restaurant_id == 7
+        assert legacy_order.items[0].menu_item_id == 77
+        assert legacy_order.total_amount == 140.0
+
     engine.dispose()

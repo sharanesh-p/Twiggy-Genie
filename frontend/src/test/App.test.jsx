@@ -254,12 +254,22 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
       await screen.findByRole('heading', { name: /Confirm Your Order/i })
     ).toBeInTheDocument();
 
-    // Step 4: Missing address shows validation message
+    // Step 4: Empty and too-short addresses show validation message and do NOT call /api/chat/confirm
     fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
     expect(await screen.findByText(/at least 5 characters/i)).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(([reqUrl]) => String(reqUrl).endsWith('/api/chat/confirm'))
+    ).toBe(false);
+
+    const addrInput = screen.getByLabelText(/Delivery Address/i);
+    fireEvent.change(addrInput, { target: { value: 'abc' } });
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
+    expect(await screen.findByText(/at least 5 characters/i)).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(([reqUrl]) => String(reqUrl).endsWith('/api/chat/confirm'))
+    ).toBe(false);
 
     // Step 5: Enter valid delivery address and confirm -> calls /api/chat/confirm
-    const addrInput = screen.getByLabelText(/Delivery Address/i);
     fireEvent.change(addrInput, { target: { value: '42 MG Road, Bengaluru' } });
     fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
 

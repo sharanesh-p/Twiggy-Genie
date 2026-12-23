@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { formatINR } from '../utils/formatters';
 
 export function OrderConfirmationCard({
@@ -10,11 +10,16 @@ export function OrderConfirmationCard({
 }) {
   const [address, setAddress] = useState(pendingOrder?.delivery_address || '');
   const [localError, setLocalError] = useState(null);
+  const pendingKey = `${pendingOrder?.confirmation_token || ''}:${pendingOrder?.delivery_address || ''}`;
+  const prevKeyRef = useRef(pendingKey);
 
   useEffect(() => {
-    setAddress(pendingOrder?.delivery_address || '');
-    setLocalError(null);
-  }, [pendingOrder?.confirmation_token, pendingOrder?.delivery_address]);
+    if (prevKeyRef.current !== pendingKey) {
+      prevKeyRef.current = pendingKey;
+      setAddress(pendingOrder?.delivery_address || '');
+      setLocalError(null);
+    }
+  }, [pendingKey, pendingOrder?.delivery_address]);
 
   if (!pendingOrder) return null;
 
@@ -61,11 +66,14 @@ export function OrderConfirmationCard({
             className="text-input"
             placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
             value={address}
-            onChange={(e) => setAddress(e.target.value)}
+            onChange={(e) => {
+              setAddress(e.target.value);
+              if (localError) setLocalError(null);
+            }}
             disabled={busy}
           />
           {localError && (
-            <div className="alert error" style={{ marginTop: 8, padding: '8px 10px' }}>
+            <div className="alert error" role="alert" style={{ marginTop: 8, padding: '8px 10px' }}>
               {localError}
             </div>
           )}

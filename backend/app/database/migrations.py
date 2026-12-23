@@ -8,6 +8,7 @@ from sqlalchemy import Engine, inspect, text
 logger = logging.getLogger(__name__)
 
 MIGRATION_VERSION_001 = "001_official_dataset_schema"
+MIGRATION_VERSION_002 = "002_sqlite_remove_legacy_constraints"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -111,11 +112,207 @@ def _apply_001_official_dataset_schema(engine: Engine) -> None:
                 conn.execute(text("ALTER TABLE menu_items ALTER COLUMN category DROP NOT NULL"))
 
 
+def _sqlite_needs_restaurants_rebuild(conn) -> bool:
+    """Return True if SQLite restaurants table still enforces NOT NULL on delivery_time."""
+    cols = conn.execute(text("PRAGMA table_info('restaurants')")).fetchall()
+    for col in cols:
+        # PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk)
+        if col[1] == "delivery_time" and col[3] == 1:
+            return True
+    return False
+
+
+def _sqlite_needs_menu_items_rebuild(conn) -> bool:
+    """Return True if SQLite menu_items retains UNIQUE(restaurant_id, name) or NOT NULL desc/cat."""
+    cols = conn.execute(text("PRAGMA table_info('menu_items')")).fetchall()
+    for col in cols:
+        if col[1] in {"description", "category"} and col[3] == 1:
+            return True
+
+    indexes = conn.execute(text("PRAGMA index_list('menu_items')")).fetchall()
+    for idx in indexes:
+        # PRAGMA index_list: (seq, name, unique, origin, partial)
+        idx_name = idx[1]
+        is_unique = bool(idx[2])
+        if not is_unique:
+            continue
+        idx_cols = [
+            row[2]
+            for row in conn.execute(text(f"PRAGMA index_info('{idx_name}')")).fetchall()
+        ]
+        if set(idx_cols) == {"restaurant_id", "name"}:
+            return True
+    return False
+
+
+def _apply_002_sqlite_remove_legacy_constraints(engine: Engine) -> None:
+    """Safely rebuild legacy Stage 6 SQLite tables without losing rows, PKs, or FKs."""
+    if engine.dialect.name != "sqlite":
+        return
+
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "restaurants" not in tables and "menu_items" not in tables:
+        return
+
+    with engine.connect() as probe_conn:
+        rebuild_rest = "restaurants" in tables and _sqlite_needs_restaurants_rebuild(probe_conn)
+        rebuild_items = "menu_items" in tables and _sqlite_needs_menu_items_rebuild(probe_conn)
+
+    if not rebuild_rest and not rebuild_items:
+        return
+
+    raw_conn = engine.raw_connection()
+    try:
+        cursor = raw_conn.cursor()
+        # Must be set outside any transaction in SQLite
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute("BEGIN")
+        try:
+            if rebuild_rest:
+                cursor.execute(
+                    """
+                    CREATE TABLE restaurants_new (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        dataset_id VARCHAR(32),
+                        name VARCHAR(150) NOT NULL UNIQUE,
+                        city VARCHAR(100) NOT NULL DEFAULT '',
+                        cuisine VARCHAR(100) NOT NULL DEFAULT '',
+                        cuisine_type VARCHAR(100) NOT NULL,
+                        description TEXT NOT NULL,
+                        location VARCHAR(150) NOT NULL,
+                        latitude FLOAT,
+                        longitude FLOAT,
+                        rating FLOAT NOT NULL DEFAULT 0.0,
+                        opening_hours VARCHAR(50),
+                        is_open BOOLEAN NOT NULL DEFAULT TRUE,
+                        price_band INTEGER,
+                        delivery_time INTEGER,
+                        is_available BOOLEAN NOT NULL DEFAULT TRUE
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO restaurants_new (
+                        id, dataset_id, name, city, cuisine, cuisine_type, description,
+                        location, latitude, longitude, rating, opening_hours, is_open,
+                        price_band, delivery_time, is_available
+                    )
+                    SELECT
+                        id, dataset_id, name, city, cuisine, cuisine_type, description,
+                        location, latitude, longitude, rating, opening_hours, is_open,
+                        price_band, delivery_time, is_available
+                    FROM restaurants
+                    """
+                )
+                cursor.execute("DROP TABLE restaurants")
+                cursor.execute("ALTER TABLE restaurants_new RENAME TO restaurants")
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_restaurants_id ON restaurants (id)")
+                cursor.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_restaurants_dataset_id "
+                    "ON restaurants (dataset_id)"
+                )
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_restaurants_city ON restaurants (city)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_restaurants_cuisine ON restaurants (cuisine)")
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_restaurants_cuisine_type "
+                    "ON restaurants (cuisine_type)"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_restaurants_location ON restaurants (location)"
+                )
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_restaurants_is_open ON restaurants (is_open)")
+
+            if rebuild_items:
+                cursor.execute(
+                    """
+                    CREATE TABLE menu_items_new (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        dataset_id VARCHAR(32),
+                        restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+                        name VARCHAR(150) NOT NULL,
+                        description TEXT,
+                        category VARCHAR(100),
+                        veg_type VARCHAR(20) NOT NULL DEFAULT 'veg',
+                        jain_friendly BOOLEAN NOT NULL DEFAULT FALSE,
+                        spice_level INTEGER,
+                        allergens JSON NOT NULL DEFAULT '[]',
+                        price NUMERIC(10, 2) NOT NULL,
+                        prep_minutes INTEGER,
+                        rating FLOAT,
+                        is_vegetarian BOOLEAN NOT NULL DEFAULT TRUE,
+                        is_available BOOLEAN NOT NULL DEFAULT TRUE,
+                        CONSTRAINT ck_menu_item_price_non_negative CHECK (price >= 0)
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO menu_items_new (
+                        id, dataset_id, restaurant_id, name, description, category,
+                        veg_type, jain_friendly, spice_level, allergens, price,
+                        prep_minutes, rating, is_vegetarian, is_available
+                    )
+                    SELECT
+                        id, dataset_id, restaurant_id, name, description, category,
+                        veg_type, jain_friendly, spice_level, allergens, price,
+                        prep_minutes, rating, is_vegetarian, is_available
+                    FROM menu_items
+                    """
+                )
+                cursor.execute("DROP TABLE menu_items")
+                cursor.execute("ALTER TABLE menu_items_new RENAME TO menu_items")
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_menu_items_id ON menu_items (id)")
+                cursor.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_menu_items_dataset_id "
+                    "ON menu_items (dataset_id)"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_menu_items_restaurant_id "
+                    "ON menu_items (restaurant_id)"
+                )
+                cursor.execute("CREATE INDEX IF NOT EXISTS ix_menu_items_name ON menu_items (name)")
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_menu_items_category ON menu_items (category)"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_menu_items_restaurant_name "
+                    "ON menu_items (restaurant_id, name)"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_menu_items_veg_type ON menu_items (veg_type)"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_menu_items_jain_friendly "
+                    "ON menu_items (jain_friendly)"
+                )
+
+            fk_violations = cursor.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_violations:
+                raise RuntimeError(f"SQLite foreign key check failed after rebuild: {fk_violations}")
+
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        finally:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.close()
+    finally:
+        raw_conn.close()
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
         "Add official Round 2 restaurant and dish dataset columns and indexes",
         _apply_001_official_dataset_schema,
+    ),
+    (
+        MIGRATION_VERSION_002,
+        "Rebuild legacy Stage 6 SQLite tables to remove UNIQUE(restaurant_id, name) and relax nullable fields",
+        _apply_002_sqlite_remove_legacy_constraints,
     ),
 ]
 
