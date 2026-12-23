@@ -11,6 +11,7 @@ MIGRATION_VERSION_001 = "001_official_dataset_schema"
 MIGRATION_VERSION_002 = "002_sqlite_remove_legacy_constraints"
 MIGRATION_VERSION_003 = "003_user_auth_profiles"
 MIGRATION_VERSION_004 = "004_add_eggetarian_diet"
+MIGRATION_VERSION_005 = "005_m2_order_lifecycle_and_previews"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -433,6 +434,100 @@ def _apply_004_add_eggetarian_diet(engine: Engine) -> None:
         raw_conn.close()
 
 
+def _apply_005_m2_order_lifecycle_and_previews(engine: Engine) -> None:
+    """Safely add order status timestamps, history, previews, and map CONFIRMED -> ACCEPTED."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+
+    with engine.begin() as conn:
+        if "orders" in tables:
+            existing_order_cols = {c["name"] for c in inspector.get_columns("orders")}
+            if "status_updated_at" not in existing_order_cols:
+                conn.execute(text("ALTER TABLE orders ADD COLUMN status_updated_at TIMESTAMP"))
+                conn.execute(
+                    text(
+                        "UPDATE orders SET status_updated_at = created_at "
+                        "WHERE status_updated_at IS NULL"
+                    )
+                )
+            # Align legacy CONFIRMED rows with the official PLACED -> ACCEPTED lifecycle
+            conn.execute(
+                text("UPDATE orders SET order_status = 'ACCEPTED' WHERE order_status = 'CONFIRMED'")
+            )
+
+        if "order_status_history" not in tables:
+            conn.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS order_status_history ("
+                    "id INTEGER PRIMARY KEY, "
+                    "order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, "
+                    "status VARCHAR(32) NOT NULL, "
+                    "previous_status VARCHAR(32), "
+                    "note VARCHAR(255), "
+                    "transitioned_at TIMESTAMP NOT NULL"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_order_status_history_order_id "
+                    "ON order_status_history (order_id)"
+                )
+            )
+
+        if "order_previews" not in tables:
+            conn.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS order_previews ("
+                    "id INTEGER PRIMARY KEY, "
+                    "confirmation_id VARCHAR(100) NOT NULL UNIQUE, "
+                    "user_id VARCHAR(100) NOT NULL, "
+                    "restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE, "
+                    "cart_fingerprint VARCHAR(64) NOT NULL, "
+                    "cart_snapshot JSON NOT NULL, "
+                    "delivery_address VARCHAR(300) NOT NULL, "
+                    "total_amount NUMERIC(10, 2) NOT NULL, "
+                    "created_at TIMESTAMP NOT NULL, "
+                    "expires_at TIMESTAMP NOT NULL, "
+                    "used_at TIMESTAMP, "
+                    "order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL, "
+                    "CONSTRAINT ck_order_preview_total_non_negative CHECK (total_amount >= 0)"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_order_previews_confirmation_id "
+                    "ON order_previews (confirmation_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_order_previews_user_id "
+                    "ON order_previews (user_id)"
+                )
+            )
+
+        # Backfill initial status history entries for any pre-existing orders
+        if "orders" in tables:
+            existing_orders = conn.execute(
+                text("SELECT id, order_status, created_at FROM orders")
+            ).fetchall()
+            for oid, status_val, created_at_val in existing_orders:
+                has_hist = conn.execute(
+                    text("SELECT 1 FROM order_status_history WHERE order_id = :oid LIMIT 1"),
+                    {"oid": oid},
+                ).fetchone()
+                if has_hist is None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO order_status_history (order_id, status, previous_status, note, transitioned_at) "
+                            "VALUES (:oid, :status, NULL, 'Backfilled initial status', :ts)"
+                        ),
+                        {"oid": oid, "status": status_val, "ts": created_at_val},
+                    )
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -453,6 +548,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_004,
         "Update ck_user_diet CHECK constraint to support eggetarian",
         _apply_004_add_eggetarian_diet,
+    ),
+    (
+        MIGRATION_VERSION_005,
+        "Add order previews, status history, status_updated_at, and migrate CONFIRMED to ACCEPTED",
+        _apply_005_m2_order_lifecycle_and_previews,
     ),
 ]
 

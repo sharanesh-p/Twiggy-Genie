@@ -141,12 +141,35 @@ export const api = {
   },
 
   // Restaurants & Menus
-  listRestaurants({ cuisine = '', location = '', search = '', isAvailable = null } = {}) {
+  listRestaurants({
+    cuisine = '',
+    location = '',
+    city = '',
+    search = '',
+    isAvailable = null,
+    isVegetarian = null,
+    vegType = '',
+    minPrice = null,
+    maxPrice = null,
+    minRating = null,
+    maxEta = null,
+    limit = null,
+    offset = 0,
+  } = {}) {
     const params = new URLSearchParams();
     if (cuisine) params.set('cuisine', cuisine);
     if (location) params.set('location', location);
+    if (city) params.set('city', city);
     if (search) params.set('search', search);
     if (isAvailable !== null) params.set('is_available', String(isAvailable));
+    if (isVegetarian !== null) params.set('is_vegetarian', String(isVegetarian));
+    if (vegType) params.set('veg_type', vegType);
+    if (minPrice !== null && minPrice !== '') params.set('min_price', String(minPrice));
+    if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
+    if (minRating !== null && minRating !== '') params.set('min_rating', String(minRating));
+    if (maxEta !== null && maxEta !== '') params.set('max_eta', String(maxEta));
+    if (limit !== null) params.set('limit', String(limit));
+    if (offset > 0) params.set('offset', String(offset));
     const query = params.toString();
     return request(`/api/restaurants${query ? `?${query}` : ''}`);
   },
@@ -155,54 +178,106 @@ export const api = {
     return request(`/api/restaurants/${restaurantId}`);
   },
 
-  getRestaurantMenu(restaurantId, { isVegetarian = null } = {}) {
+  getRestaurantMenu(
+    restaurantId,
+    {
+      isVegetarian = null,
+      vegType = '',
+      jainFriendly = null,
+      minPrice = null,
+      maxPrice = null,
+      maxSpiceLevel = null,
+      isAvailable = null,
+    } = {}
+  ) {
     const params = new URLSearchParams();
     if (isVegetarian !== null) params.set('is_vegetarian', String(isVegetarian));
+    if (vegType) params.set('veg_type', vegType);
+    if (jainFriendly !== null) params.set('jain_friendly', String(jainFriendly));
+    if (minPrice !== null && minPrice !== '') params.set('min_price', String(minPrice));
+    if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
+    if (maxSpiceLevel !== null && maxSpiceLevel !== '') params.set('max_spice_level', String(maxSpiceLevel));
+    if (isAvailable !== null) params.set('is_available', String(isAvailable));
     const query = params.toString();
     return request(`/api/restaurants/${restaurantId}/menu${query ? `?${query}` : ''}`);
   },
 
-  // Cart
-  getCart(userId) {
-    return request(`/api/cart/${encodeURIComponent(userId)}`);
+  // Authenticated Cart (identity derived strictly from JWT Bearer token)
+  getCart() {
+    return request('/api/cart/me');
   },
 
-  addToCart({ userId, menuItemId, quantity }) {
+  clearCart() {
+    return request('/api/cart/me', { method: 'DELETE' });
+  },
+
+  addToCart({ menuItemId, quantity }) {
     return request('/api/cart/items', {
       method: 'POST',
       body: JSON.stringify({
-        user_id: userId,
         menu_item_id: menuItemId,
         quantity,
       }),
     });
   },
 
-  updateCartItem({ cartItemId, userId, quantity }) {
+  updateCartItem({ cartItemId, quantity }) {
     return request(`/api/cart/items/${cartItemId}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        user_id: userId,
         quantity,
       }),
     });
   },
 
-  removeCartItem({ cartItemId, userId }) {
-    const qs = new URLSearchParams({ user_id: userId });
-    return request(`/api/cart/items/${cartItemId}?${qs.toString()}`, {
+  removeCartItem({ cartItemId }) {
+    return request(`/api/cart/items/${cartItemId}`, {
       method: 'DELETE',
     });
   },
 
-  // Orders
-  getUserOrders(userId) {
-    return request(`/api/orders/user/${encodeURIComponent(userId)}`);
+  // Authenticated Orders, Preview-Confirmation & Lifecycle Simulator
+  previewOrder({ deliveryAddress, originLat = null, originLng = null }) {
+    const body = { delivery_address: deliveryAddress };
+    if (originLat !== null && originLng !== null) {
+      body.origin_lat = originLat;
+      body.origin_lng = originLng;
+    }
+    return request('/api/orders/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   },
 
-  getOrderDetails(orderId, userId) {
-    const qs = new URLSearchParams({ user_id: userId });
-    return request(`/api/orders/${orderId}?${qs.toString()}`);
+  placeOrder({ confirmationId, deliveryAddress = null }) {
+    const body = { confirmation_id: confirmationId };
+    if (deliveryAddress) body.delivery_address = deliveryAddress;
+    return request('/api/orders', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  getUserOrders() {
+    return request('/api/orders/me');
+  },
+
+  getOrderDetails(orderId) {
+    return request(`/api/orders/${orderId}`);
+  },
+
+  advanceOrderStatus(orderId, note = null) {
+    return request(`/api/orders/${orderId}/advance`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { note } : {}),
+    });
+  },
+
+  cancelOrder(orderId, note = null) {
+    return request(`/api/orders/${orderId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { note } : {}),
+    });
   },
 
   // Authentication & User Profiles (M1)

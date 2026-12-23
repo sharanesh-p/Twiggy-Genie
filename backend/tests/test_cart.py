@@ -1,6 +1,16 @@
-"""Tests for cart operations, validation rules, and ownership enforcement."""
+"""Tests for authenticated cart operations, validation rules, and ownership enforcement."""
 
 from fastapi.testclient import TestClient
+
+
+def _auth_headers(client: TestClient, email: str = "cartuser@example.com") -> tuple[str, dict[str, str]]:
+    resp = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "StrongPassword!123", "city": "Bengaluru", "diet": "veg"},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    return body["user"]["user_id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
 def _find_restaurant_and_items(client: TestClient, restaurant_name: str):
@@ -11,22 +21,27 @@ def _find_restaurant_and_items(client: TestClient, restaurant_name: str):
 
 
 def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
-    user_id = "session-cart-1"
+    user_id, headers = _auth_headers(client, "cart-life@example.com")
 
-    empty_resp = client.get(f"/api/cart/{user_id}")
+    # Unauthenticated cart access must be rejected with 401
+    assert client.get("/api/cart/me").status_code == 401
+
+    empty_resp = client.get("/api/cart/me", headers=headers)
     assert empty_resp.status_code == 200
     assert empty_resp.json()["items"] == []
     assert empty_resp.json()["total_amount"] == 0.0
+    assert empty_resp.json()["user_id"] == user_id
 
     rest, menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
     avail_items = [item for item in menu if item["is_available"]]
     item1 = avail_items[0]
     item2 = avail_items[1]
 
-    # Add first item
+    # Add first item using JWT identity
     add_1 = client.post(
         "/api/cart/items",
-        json={"user_id": user_id, "menu_item_id": item1["id"], "quantity": 2},
+        headers=headers,
+        json={"menu_item_id": item1["id"], "quantity": 2},
     )
     assert add_1.status_code == 201
     cart = add_1.json()
@@ -37,7 +52,8 @@ def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
     # Add second item from same restaurant
     add_2 = client.post(
         "/api/cart/items",
-        json={"user_id": user_id, "menu_item_id": item2["id"], "quantity": 1},
+        headers=headers,
+        json={"menu_item_id": item2["id"], "quantity": 1},
     )
     assert add_2.status_code == 201
     cart_2 = add_2.json()
@@ -49,18 +65,19 @@ def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
     cart_item_1_id = cart_2["items"][0]["id"]
     patch_resp = client.patch(
         f"/api/cart/items/{cart_item_1_id}",
-        json={"user_id": user_id, "quantity": 3},
+        headers=headers,
+        json={"quantity": 3},
     )
     assert patch_resp.status_code == 200
     assert patch_resp.json()["items"][0]["quantity"] == 3
     assert patch_resp.json()["total_amount"] == round(item1["price"] * 3 + item2["price"], 2)
 
     # Remove both items and verify restaurant lock clears
-    del_1 = client.delete(f"/api/cart/items/{cart_item_1_id}", params={"user_id": user_id})
+    del_1 = client.delete(f"/api/cart/items/{cart_item_1_id}", headers=headers)
     assert del_1.status_code == 200
     remaining_item_id = del_1.json()["items"][0]["id"]
 
-    del_2 = client.delete(f"/api/cart/items/{remaining_item_id}", params={"user_id": user_id})
+    del_2 = client.delete(f"/api/cart/items/{remaining_item_id}", headers=headers)
     assert del_2.status_code == 200
     assert del_2.json()["items"] == []
     assert del_2.json()["restaurant_id"] is None
@@ -68,24 +85,28 @@ def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
 
 
 def test_cart_rejects_invalid_quantities(client: TestClient) -> None:
+    _, headers = _auth_headers(client, "cart-qty@example.com")
     _, menu = _find_restaurant_and_items(client, "Dosa Darbar")
     avail_item = next(item for item in menu if item["is_available"])
 
-    for bad_qty in (0, -3):
+    for bad_qty in (0, -3, 51):
         resp = client.post(
             "/api/cart/items",
-            json={"user_id": "session-bad-qty", "menu_item_id": avail_item["id"], "quantity": bad_qty},
+            headers=headers,
+            json={"menu_item_id": avail_item["id"], "quantity": bad_qty},
         )
         assert resp.status_code == 422
 
 
 def test_cart_rejects_unavailable_item_and_unavailable_restaurant(client: TestClient) -> None:
+    _, headers = _auth_headers(client, "cart-unavail@example.com")
     _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
     unavailable_item = next(item for item in spice_menu if not item["is_available"])
 
     resp_item = client.post(
         "/api/cart/items",
-        json={"user_id": "session-unavail", "menu_item_id": unavailable_item["id"], "quantity": 1},
+        headers=headers,
+        json={"menu_item_id": unavailable_item["id"], "quantity": 1},
     )
     assert resp_item.status_code == 409
 
@@ -94,12 +115,16 @@ def test_cart_rejects_unavailable_item_and_unavailable_restaurant(client: TestCl
 
     resp_rest = client.post(
         "/api/cart/items",
-        json={"user_id": "session-unavail", "menu_item_id": closed_rest_item["id"], "quantity": 1},
+        headers=headers,
+        json={"menu_item_id": closed_rest_item["id"], "quantity": 1},
     )
     assert resp_rest.status_code == 409
 
 
 def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClient) -> None:
+    owner_id, owner_headers = _auth_headers(client, "cart-owner@example.com")
+    _, other_headers = _auth_headers(client, "cart-other@example.com")
+
     _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
     _, dosa_menu = _find_restaurant_and_items(client, "Dosa Darbar")
 
@@ -108,7 +133,8 @@ def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClien
 
     add_ok = client.post(
         "/api/cart/items",
-        json={"user_id": "owner-user", "menu_item_id": spice_item["id"], "quantity": 1},
+        headers=owner_headers,
+        json={"menu_item_id": spice_item["id"], "quantity": 1},
     )
     assert add_ok.status_code == 201
     cart_item_id = add_ok.json()["items"][0]["id"]
@@ -116,16 +142,25 @@ def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClien
     # Mixing items from another restaurant must fail
     mix_resp = client.post(
         "/api/cart/items",
-        json={"user_id": "owner-user", "menu_item_id": dosa_item["id"], "quantity": 1},
+        headers=owner_headers,
+        json={"menu_item_id": dosa_item["id"], "quantity": 1},
     )
     assert mix_resp.status_code == 409
 
-    # Another user cannot modify or delete owner-user's cart item
-    patch_other = client.patch(
-        f"/api/cart/items/{cart_item_id}",
-        json={"user_id": "other-user", "quantity": 2},
+    # Another authenticated user cannot read, modify, or delete owner's cart
+    assert client.get(f"/api/cart/{owner_id}", headers=other_headers).status_code == 403
+    assert (
+        client.patch(
+            f"/api/cart/items/{cart_item_id}",
+            headers=other_headers,
+            json={"quantity": 2},
+        ).status_code
+        == 403
     )
-    assert patch_other.status_code == 403
-
-    del_other = client.delete(f"/api/cart/items/{cart_item_id}", params={"user_id": "other-user"})
-    assert del_other.status_code == 403
+    assert (
+        client.delete(
+            f"/api/cart/items/{cart_item_id}",
+            headers=other_headers,
+        ).status_code
+        == 403
+    )

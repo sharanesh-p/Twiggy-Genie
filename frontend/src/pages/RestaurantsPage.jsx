@@ -15,11 +15,15 @@ export function RestaurantsPage() {
 
   const [search, setSearch] = useState('');
   const [cuisine, setCuisine] = useState('');
+  const [city, setCity] = useState('');
+  const [vegOnly, setVegOnly] = useState(false);
+  const [maxPrice, setMaxPrice] = useState('');
+  const [minRating, setMinRating] = useState('');
+  const [maxEta, setMaxEta] = useState('');
 
   const [selectedRestaurant, setSelectedRestaurant] = useState(null);
   const [menuItems, setMenuItems] = useState([]);
   const [menuLoading, setMenuLoading] = useState(false);
-  const [vegOnly, setVegOnly] = useState(false);
   const [addingItemId, setAddingItemId] = useState(null);
   const [addFeedback, setAddFeedback] = useState(null);
 
@@ -42,7 +46,15 @@ export function RestaurantsPage() {
 
   const handleFilterSubmit = (e) => {
     e.preventDefault();
-    loadRestaurants({ search: search.trim(), cuisine: cuisine.trim() });
+    loadRestaurants({
+      search: search.trim(),
+      cuisine: cuisine.trim(),
+      city: city.trim(),
+      isVegetarian: vegOnly ? true : null,
+      maxPrice: maxPrice !== '' ? Number(maxPrice) : null,
+      minRating: minRating !== '' ? Number(minRating) : null,
+      maxEta: maxEta !== '' ? Number(maxEta) : null,
+    });
   };
 
   const handleViewMenu = async (restaurant, restaurantId, vegFilter = vegOnly) => {
@@ -125,22 +137,76 @@ export function RestaurantsPage() {
             name="cuisine"
             type="text"
             className="text-input"
-            style={{ maxWidth: 220 }}
+            style={{ maxWidth: 180 }}
             placeholder="Cuisine (e.g. South Indian)"
             value={cuisine}
             onChange={(e) => setCuisine(e.target.value)}
             aria-label="Filter by cuisine"
           />
+          <input
+            id="restaurant-city-input"
+            name="city"
+            type="text"
+            className="text-input"
+            style={{ maxWidth: 145 }}
+            placeholder="City (e.g. Bengaluru)"
+            value={city}
+            onChange={(e) => setCity(e.target.value)}
+            aria-label="Filter by city"
+          />
+          <input
+            id="restaurant-max-price-input"
+            name="maxPrice"
+            type="number"
+            min="0"
+            className="text-input"
+            style={{ maxWidth: 120 }}
+            placeholder="Max ₹"
+            value={maxPrice}
+            onChange={(e) => setMaxPrice(e.target.value)}
+            aria-label="Maximum dish price"
+          />
+          <input
+            id="restaurant-min-rating-input"
+            name="minRating"
+            type="number"
+            min="0"
+            max="5"
+            step="0.1"
+            className="text-input"
+            style={{ maxWidth: 120 }}
+            placeholder="Min ★"
+            value={minRating}
+            onChange={(e) => setMinRating(e.target.value)}
+            aria-label="Minimum rating"
+          />
+          <input
+            id="restaurant-max-eta-input"
+            name="maxEta"
+            type="number"
+            min="1"
+            className="text-input"
+            style={{ maxWidth: 120 }}
+            placeholder="Max ETA (m)"
+            value={maxEta}
+            onChange={(e) => setMaxEta(e.target.value)}
+            aria-label="Maximum delivery ETA"
+          />
           <button type="submit" className="btn-primary">
             Search
           </button>
-          {(search || cuisine) && (
+          {(search || cuisine || city || maxPrice || minRating || maxEta || vegOnly) && (
             <button
               type="button"
               className="btn-secondary"
               onClick={() => {
                 setSearch('');
                 setCuisine('');
+                setCity('');
+                setMaxPrice('');
+                setMinRating('');
+                setMaxEta('');
+                setVegOnly(false);
                 loadRestaurants({});
               }}
             >

@@ -1,4 +1,4 @@
-"""Pydantic schemas for order creation, retrieval, and history."""
+"""Pydantic schemas for order preview, confirmation-gated placement, tracking, and lifecycle."""
 
 from datetime import datetime
 
@@ -7,19 +7,12 @@ from pydantic import BaseModel, Field, field_validator
 from app.models.entities import OrderStatus
 
 
-class CreateOrderRequest(BaseModel):
-    """Payload to place an order from a user's active cart."""
+class OrderPreviewRequest(BaseModel):
+    """Payload to generate a single-use expiring order confirmation preview."""
 
-    user_id: str = Field(..., min_length=1, max_length=100, description="User or session identifier")
     delivery_address: str = Field(..., min_length=5, max_length=300, description="Delivery street address")
-
-    @field_validator("user_id")
-    @classmethod
-    def check_user_id(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("user_id must not be empty or whitespace")
-        return cleaned
+    origin_lat: float | None = Field(default=None, ge=-90, le=90, description="Optional customer latitude")
+    origin_lng: float | None = Field(default=None, ge=-180, le=180, description="Optional customer longitude")
 
     @field_validator("delivery_address")
     @classmethod
@@ -28,6 +21,110 @@ class CreateOrderRequest(BaseModel):
         if len(cleaned) < 5:
             raise ValueError("delivery_address must contain at least 5 non-whitespace characters")
         return cleaned
+
+
+class OrderPreviewItemResponse(BaseModel):
+    """Item snapshot inside an order preview."""
+
+    menu_item_id: int
+    dataset_id: str | None = None
+    item_name: str
+    quantity: int
+    unit_price: float
+    subtotal: float
+
+
+class OrderPreviewResponse(BaseModel):
+    """Expiring confirmation payload returned by order preview."""
+
+    confirmation_id: str
+    user_id: str
+    restaurant_id: int
+    restaurant_name: str
+    items: list[OrderPreviewItemResponse]
+    item_count: int
+    total_amount: float
+    delivery_address: str
+    cart_fingerprint: str
+    created_at: datetime
+    expires_at: datetime
+    distance_km: float | None = None
+    prep_minutes: int | None = None
+    travel_minutes: int | None = None
+    estimated_eta_minutes: int | None = None
+    eta_source: str = "unavailable"
+    eta_is_approximate: bool = True
+
+
+class CreateOrderRequest(BaseModel):
+    """Payload to place an order using a valid single-use confirmation_id from preview_order."""
+
+    confirmation_id: str = Field(
+        ...,
+        min_length=8,
+        max_length=100,
+        description="Single-use confirmation ID obtained from POST /api/orders/preview",
+    )
+    user_id: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Deprecated optional field; must match authenticated JWT subject if provided",
+    )
+    delivery_address: str | None = Field(
+        default=None,
+        max_length=300,
+        description="Optional address confirmation (defaults to preview delivery_address)",
+    )
+
+    @field_validator("confirmation_id")
+    @classmethod
+    def check_confirmation_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 8:
+            raise ValueError("confirmation_id is required and must be valid.")
+        return cleaned
+
+    @field_validator("user_id")
+    @classmethod
+    def check_user_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("user_id must not be empty or whitespace")
+        return cleaned
+
+    @field_validator("delivery_address")
+    @classmethod
+    def check_delivery_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if len(cleaned) < 5:
+            raise ValueError("delivery_address must contain at least 5 non-whitespace characters")
+        return cleaned
+
+
+class OrderStatusEventResponse(BaseModel):
+    """Single timestamped transition in an order's lifecycle."""
+
+    status: OrderStatus
+    previous_status: OrderStatus | None = None
+    note: str | None = None
+    transitioned_at: datetime
+
+
+class AdvanceOrderStatusRequest(BaseModel):
+    """Optional target status or note for deterministic order-status simulation."""
+
+    target_status: OrderStatus | None = None
+    note: str | None = Field(default=None, max_length=255)
+
+
+class CancelOrderRequest(BaseModel):
+    """Optional reason when cancelling an eligible order."""
+
+    note: str | None = Field(default=None, max_length=255)
 
 
 class OrderItemResponse(BaseModel):
@@ -42,7 +139,7 @@ class OrderItemResponse(BaseModel):
 
 
 class OrderResponse(BaseModel):
-    """Serialized order details."""
+    """Serialized order details including lifecycle status history."""
 
     id: int
     user_id: str
@@ -52,4 +149,6 @@ class OrderResponse(BaseModel):
     order_status: OrderStatus
     delivery_address: str
     created_at: datetime
+    status_updated_at: datetime | None = None
     items: list[OrderItemResponse]
+    status_history: list[OrderStatusEventResponse] = []

@@ -46,6 +46,12 @@ class RestaurantResponse(BaseModel):
     price_band: int | None = None
     delivery_time: int | None = None
     is_available: bool
+    distance_km: float | None = None
+    prep_minutes: int | None = None
+    travel_minutes: int | None = None
+    estimated_eta_minutes: int | None = None
+    eta_source: str | None = None
+    eta_is_approximate: bool = True
 
 
 class RestaurantDetailResponse(RestaurantResponse):

@@ -1,16 +1,74 @@
-"""Service functions for order placement, snapshots, and order history."""
+"""Service functions for order previews, confirmation-gated placement, snapshots, and tracking."""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import json
+import secrets
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import get_settings
 from app.core.exceptions import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
     ValidationDomainError,
 )
-from app.models.entities import Cart, CartItem, Order, OrderItem, OrderStatus
-from app.schemas.order import CreateOrderRequest, OrderItemResponse, OrderResponse
+from app.models.entities import (
+    Cart,
+    CartItem,
+    Order,
+    OrderItem,
+    OrderPreview,
+    OrderStatus,
+    OrderStatusHistory,
+)
+from app.schemas.order import (
+    CreateOrderRequest,
+    OrderItemResponse,
+    OrderPreviewItemResponse,
+    OrderPreviewRequest,
+    OrderPreviewResponse,
+    OrderResponse,
+    OrderStatusEventResponse,
+)
+from app.services.eta_service import compute_city_centers, estimate_delivery_eta
+from app.services.order_simulator import OrderStatusSimulator
+
+
+def _to_money(value: Decimal | float | int | str) -> Decimal:
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _compute_cart_fingerprint(restaurant_id: int, items: list[dict]) -> str:
+    canonical = {
+        "restaurant_id": restaurant_id,
+        "items": sorted(
+            [
+                {
+                    "menu_item_id": i["menu_item_id"],
+                    "quantity": i["quantity"],
+                    "unit_price": f"{Decimal(str(i['unit_price'])):.2f}",
+                }
+                for i in items
+            ],
+            key=lambda x: x["menu_item_id"],
+        ),
+    }
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _build_order_response(order: Order) -> OrderResponse:
@@ -20,110 +78,280 @@ def _build_order_response(order: Order) -> OrderResponse:
             menu_item_id=item.menu_item_id,
             item_name=item.item_name,
             quantity=item.quantity,
-            unit_price=round(float(item.unit_price), 2),
-            subtotal=round(float(item.unit_price) * item.quantity, 2),
+            unit_price=float(_to_money(item.unit_price)),
+            subtotal=float(_to_money(_to_money(item.unit_price) * item.quantity)),
         )
         for item in order.items
+    ]
+    history_responses = [
+        OrderStatusEventResponse(
+            status=ev.status,
+            previous_status=ev.previous_status,
+            note=ev.note,
+            transitioned_at=ev.transitioned_at,
+        )
+        for ev in (order.status_history or [])
     ]
     return OrderResponse(
         id=order.id,
         user_id=order.user_id,
         restaurant_id=order.restaurant_id,
         restaurant_name=order.restaurant.name,
-        total_amount=round(float(order.total_amount), 2),
+        total_amount=float(_to_money(order.total_amount)),
         order_status=order.order_status,
         delivery_address=order.delivery_address,
         created_at=order.created_at,
+        status_updated_at=order.status_updated_at or order.created_at,
         items=item_responses,
+        status_history=history_responses,
     )
 
 
-def create_order(db: Session, payload: CreateOrderRequest) -> OrderResponse:
-    """Create an order from the user's cart, snapshot items/prices, and clear the cart."""
+def _validate_live_cart(db: Session, user_id: str) -> tuple[Cart, list[dict], Decimal, int]:
+    """Load and validate cart, enforcing open restaurant, item availability, and DB pricing."""
     cart = db.scalar(
         select(Cart)
         .options(
             selectinload(Cart.restaurant),
             selectinload(Cart.items).selectinload(CartItem.menu_item),
         )
-        .where(Cart.user_id == payload.user_id)
+        .where(Cart.user_id == user_id)
     )
     if cart is None or not cart.items:
-        raise ValidationDomainError("Cannot place an order because the cart is empty.")
-
-    if cart.user_id != payload.user_id:
-        raise ForbiddenError("Cart does not belong to the requesting user.")
-
+        raise ValidationDomainError("Cannot preview or place an order because the cart is empty.")
     if cart.restaurant is None:
         raise ValidationDomainError("Cart is missing an associated restaurant.")
-
-    if not cart.restaurant.is_available:
+    if not cart.restaurant.is_open or not cart.restaurant.is_available:
         raise ConflictError(
-            f"Restaurant '{cart.restaurant.name}' is currently unavailable."
+            f"Restaurant '{cart.restaurant.name}' is currently closed/unavailable."
         )
 
-    total_amount = 0.0
-    order_items_to_create: list[OrderItem] = []
+    total_dec = Decimal("0.00")
+    max_prep = 0
+    snapshot_items: list[dict] = []
 
     for cart_item in cart.items:
         menu_item = cart_item.menu_item
         if not menu_item.is_available:
-            raise ConflictError(
-                f"Menu item '{menu_item.name}' is currently unavailable."
-            )
+            raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
         if menu_item.restaurant_id != cart.restaurant_id:
             raise ConflictError("All order items must belong to the same restaurant.")
 
-        unit_price = round(float(menu_item.price), 2)
-        total_amount = round(total_amount + (unit_price * cart_item.quantity), 2)
-        order_items_to_create.append(
-            OrderItem(
-                menu_item_id=menu_item.id,
-                item_name=menu_item.name,
-                quantity=cart_item.quantity,
-                unit_price=unit_price,
-            )
+        unit_price_dec = _to_money(menu_item.price)
+        subtotal_dec = _to_money(unit_price_dec * cart_item.quantity)
+        total_dec = _to_money(total_dec + subtotal_dec)
+        if menu_item.prep_minutes is not None and menu_item.prep_minutes > max_prep:
+            max_prep = int(menu_item.prep_minutes)
+
+        snapshot_items.append(
+            {
+                "menu_item_id": menu_item.id,
+                "dataset_id": menu_item.dataset_id,
+                "item_name": menu_item.name,
+                "quantity": cart_item.quantity,
+                "unit_price": float(unit_price_dec),
+                "subtotal": float(subtotal_dec),
+            }
         )
 
-    order = Order(
-        user_id=payload.user_id,
+    return cart, snapshot_items, total_dec, max_prep
+
+
+def preview_order(
+    db: Session,
+    user_id: str,
+    payload: OrderPreviewRequest,
+    *,
+    now: datetime | None = None,
+) -> OrderPreviewResponse:
+    """Create a single-use expiring order confirmation preview bound to user and cart snapshot."""
+    cleaned_user_id = user_id.strip()
+    if not cleaned_user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+
+    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(db, cleaned_user_id)
+    assert cart.restaurant is not None
+
+    fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+    current_time = _ensure_utc(now or _utc_now())
+    expires_at = current_time + timedelta(
+        minutes=get_settings().order_confirmation_expire_minutes
+    )
+    confirmation_id = f"conf_{secrets.token_urlsafe(24)}"
+
+    city_centers = compute_city_centers(db)
+    prep_for_eta = (
+        max_prep
+        if max_prep > 0
+        else (cart.restaurant.delivery_time if cart.restaurant.delivery_time is not None else 0)
+    )
+    eta = estimate_delivery_eta(
+        cart.restaurant,
+        prep_minutes=prep_for_eta,
+        origin_lat=payload.origin_lat,
+        origin_lng=payload.origin_lng,
+        city_centers=city_centers,
+    )
+
+    item_count = sum(i["quantity"] for i in snapshot_items)
+    cart_snapshot = {
+        "restaurant_id": cart.restaurant_id,
+        "restaurant_name": cart.restaurant.name,
+        "items": snapshot_items,
+        "item_count": item_count,
+        "total_amount": float(total_dec),
+    }
+
+    preview = OrderPreview(
+        confirmation_id=confirmation_id,
+        user_id=cleaned_user_id,
         restaurant_id=cart.restaurant_id,
-        total_amount=total_amount,
-        order_status=OrderStatus.PLACED,
+        cart_fingerprint=fingerprint,
+        cart_snapshot=cart_snapshot,
         delivery_address=payload.delivery_address,
+        total_amount=float(total_dec),
+        created_at=current_time,
+        expires_at=expires_at,
+    )
+    db.add(preview)
+    db.commit()
+    db.refresh(preview)
+
+    return OrderPreviewResponse(
+        confirmation_id=preview.confirmation_id,
+        user_id=preview.user_id,
+        restaurant_id=preview.restaurant_id,
+        restaurant_name=cart.restaurant.name,
+        items=[OrderPreviewItemResponse(**i) for i in snapshot_items],
+        item_count=item_count,
+        total_amount=float(total_dec),
+        delivery_address=preview.delivery_address,
+        cart_fingerprint=fingerprint,
+        created_at=preview.created_at,
+        expires_at=preview.expires_at,
+        distance_km=eta.distance_km,
+        prep_minutes=eta.prep_minutes if max_prep > 0 else None,
+        travel_minutes=eta.travel_minutes,
+        estimated_eta_minutes=eta.estimated_eta_minutes,
+        eta_source=eta.eta_source,
+        eta_is_approximate=eta.is_approximate,
+    )
+
+
+def create_order_from_preview(
+    db: Session,
+    user_id: str,
+    payload: CreateOrderRequest,
+    *,
+    now: datetime | None = None,
+) -> OrderResponse:
+    """Place an order transactionally using a valid, single-use, unexpired confirmation_id."""
+    cleaned_user_id = user_id.strip()
+    if not cleaned_user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+    if payload.user_id is not None and payload.user_id.strip() != cleaned_user_id:
+        raise ForbiddenError("Supplied user_id does not match authenticated user.")
+
+    preview = db.scalar(
+        select(OrderPreview).where(OrderPreview.confirmation_id == payload.confirmation_id)
+    )
+    if preview is None:
+        raise NotFoundError("Invalid confirmation_id. Please run order preview first.")
+    if preview.user_id != cleaned_user_id:
+        raise ForbiddenError("This confirmation_id belongs to a different user.")
+    if preview.used_at is not None or preview.order_id is not None:
+        raise ConflictError("This confirmation_id has already been used to place an order.")
+
+    current_time = _ensure_utc(now or _utc_now())
+    if current_time > _ensure_utc(preview.expires_at):
+        raise ConflictError("This confirmation_id has expired. Please preview your order again.")
+
+    cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(db, cleaned_user_id)
+    live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+    if live_fingerprint != preview.cart_fingerprint:
+        raise ConflictError(
+            "Cart has changed since preview was generated. Please preview your order again."
+        )
+
+    delivery_address = payload.delivery_address or preview.delivery_address
+
+    order_items_to_create = [
+        OrderItem(
+            menu_item_id=item["menu_item_id"],
+            item_name=item["item_name"],
+            quantity=item["quantity"],
+            unit_price=item["unit_price"],
+        )
+        for item in snapshot_items
+    ]
+
+    order = Order(
+        user_id=cleaned_user_id,
+        restaurant_id=cart.restaurant_id,
+        total_amount=float(total_dec),
+        order_status=OrderStatus.PLACED,
+        delivery_address=delivery_address,
+        created_at=current_time,
+        status_updated_at=current_time,
         items=order_items_to_create,
+        status_history=[
+            OrderStatusHistory(
+                status=OrderStatus.PLACED,
+                previous_status=None,
+                note="Order placed with verified confirmation",
+                transitioned_at=current_time,
+            )
+        ],
     )
     db.add(order)
     db.flush()
 
-    # Clear the cart only after the order and its item snapshots are persisted
+    # Bind confirmation record atomically so retries cannot duplicate orders
+    preview.used_at = current_time
+    preview.order_id = order.id
+
+    # Clear cart only after order and snapshots succeed
     cart.items.clear()
     cart.restaurant_id = None
     db.commit()
 
     created_order = db.scalar(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.status_history),
+        )
         .where(Order.id == order.id)
     )
     assert created_order is not None
     return _build_order_response(created_order)
 
 
+def create_order(db: Session, payload: CreateOrderRequest) -> OrderResponse:
+    """Delegate order creation through the mandatory preview-confirmation path."""
+    if not payload.user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+    return create_order_from_preview(db=db, user_id=payload.user_id, payload=payload)
+
+
 def get_order(db: Session, order_id: int, user_id: str) -> OrderResponse:
-    """Retrieve details for a specific order after enforcing mandatory user ownership."""
+    """Retrieve details and status history for a specific order owned by user_id."""
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
 
     order = db.scalar(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.status_history),
+        )
         .where(Order.id == order_id)
     )
     if order is None:
         raise NotFoundError(f"Order with id {order_id} was not found.")
-
     if order.user_id != cleaned_user_id:
         raise ForbiddenError("Order does not belong to the requesting user.")
 
@@ -131,12 +359,49 @@ def get_order(db: Session, order_id: int, user_id: str) -> OrderResponse:
 
 
 def list_user_orders(db: Session, user_id: str) -> list[OrderResponse]:
-    """List all orders placed by a user/session ordered newest first."""
+    """List all orders placed by the authenticated user ordered newest first."""
     cleaned_user_id = user_id.strip()
     orders = db.scalars(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.status_history),
+        )
         .where(Order.user_id == cleaned_user_id)
         .order_by(Order.created_at.desc(), Order.id.desc())
     ).all()
     return [_build_order_response(order) for order in orders]
+
+
+def advance_order_status(
+    db: Session,
+    order_id: int,
+    user_id: str,
+    *,
+    target_status: OrderStatus | None = None,
+    note: str | None = None,
+    simulator: OrderStatusSimulator | None = None,
+) -> OrderResponse:
+    sim = simulator or OrderStatusSimulator()
+    updated = sim.advance_status(
+        db=db,
+        order_id=order_id,
+        user_id=user_id,
+        target_status=target_status,
+        note=note,
+    )
+    return _build_order_response(updated)
+
+
+def cancel_order(
+    db: Session,
+    order_id: int,
+    user_id: str,
+    *,
+    note: str | None = None,
+    simulator: OrderStatusSimulator | None = None,
+) -> OrderResponse:
+    sim = simulator or OrderStatusSimulator()
+    updated = sim.cancel(db=db, order_id=order_id, user_id=user_id, note=note)
+    return _build_order_response(updated)

@@ -316,7 +316,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
           total_amount: 0,
         });
       }
-      if (url.includes('/api/orders/user/')) {
+      if (url.includes('/api/orders/me')) {
         return jsonResponse([
           {
             id: 7,
@@ -324,7 +324,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
             restaurant_id: 1,
             restaurant_name: 'Spice Route Kitchen',
             total_amount: 320,
-            order_status: 'PLACED',
+            order_status: 'ACCEPTED',
             delivery_address: '10 Church Street, Bengaluru',
             created_at: '2026-12-22T09:00:00Z',
             items: [
@@ -336,6 +336,10 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
                 unit_price: 320,
                 subtotal: 320,
               },
+            ],
+            status_history: [
+              { status: 'PLACED', previous_status: null, transitioned_at: '2026-12-22T09:00:00Z' },
+              { status: 'ACCEPTED', previous_status: 'PLACED', transitioned_at: '2026-12-22T09:01:00Z' },
             ],
           },
         ]);

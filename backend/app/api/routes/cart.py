@@ -1,14 +1,45 @@
-"""Shopping cart REST endpoints."""
+"""Authenticated shopping cart REST endpoints."""
 
 from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.dependencies.auth import get_current_user
+from app.core.exceptions import ForbiddenError
 from app.database.session import get_db
+from app.models.entities import User
 from app.schemas.cart import AddCartItemRequest, CartResponse, UpdateCartItemRequest
 from app.schemas.common import ErrorResponse
 from app.services import cart_service
 
 router = APIRouter(prefix="/cart", tags=["Cart"])
+
+
+@router.get(
+    "/me",
+    response_model=CartResponse,
+    summary="View authenticated user's cart",
+    description="Retrieve the active shopping cart derived strictly from the verified JWT subject.",
+    responses={401: {"model": ErrorResponse, "description": "Unauthorized"}},
+)
+def get_my_cart(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartResponse:
+    return cart_service.get_cart(db=db, user_id=current_user.user_id)
+
+
+@router.delete(
+    "/me",
+    response_model=CartResponse,
+    summary="Clear authenticated user's cart",
+    description="Remove all items from the authenticated user's cart.",
+    responses={401: {"model": ErrorResponse, "description": "Unauthorized"}},
+)
+def clear_my_cart(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartResponse:
+    return cart_service.clear_cart(db=db, user_id=current_user.user_id)
 
 
 @router.post(
@@ -17,54 +48,71 @@ router = APIRouter(prefix="/cart", tags=["Cart"])
     status_code=status.HTTP_201_CREATED,
     summary="Add item to cart",
     description=(
-        "Add a menu item to a user's cart. Enforces single-restaurant carts, "
-        "positive quantities, item/restaurant availability, and backend price calculation."
+        "Add a menu item to the authenticated user's cart. Enforces single-restaurant carts, "
+        "positive quantities (1..50), open restaurant & item availability, and DB pricing."
     ),
     responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Supplied user_id does not match JWT subject"},
         404: {"model": ErrorResponse, "description": "Menu item not found"},
-        409: {"model": ErrorResponse, "description": "Unavailable item/restaurant or mixed-restaurant cart conflict"},
+        409: {"model": ErrorResponse, "description": "Closed restaurant, unavailable item, or mixed-restaurant conflict"},
     },
 )
 def add_cart_item(
     payload: AddCartItemRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
-    return cart_service.add_item_to_cart(db=db, payload=payload)
+    return cart_service.add_item_to_cart(
+        db=db,
+        payload=payload,
+        authenticated_user_id=current_user.user_id,
+    )
 
 
 @router.get(
     "/{user_id}",
     response_model=CartResponse,
-    summary="View user cart",
-    description="Retrieve the active shopping cart and backend-computed totals for a user/session.",
+    summary="View user cart (owner only)",
+    description="Retrieve the active cart for user_id after enforcing equality with the JWT subject.",
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Forbidden"},
+    },
 )
 def get_cart(
-    user_id: str = Path(..., min_length=1, max_length=100, description="User or session identifier"),
+    user_id: str = Path(..., min_length=1, max_length=100, description="User identifier (must match JWT)"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
-    return cart_service.get_cart(db=db, user_id=user_id)
+    if user_id.strip() != current_user.user_id:
+        raise ForbiddenError("You do not have permission to access another user's cart.")
+    return cart_service.get_cart(db=db, user_id=current_user.user_id)
 
 
 @router.patch(
     "/items/{cart_item_id}",
     response_model=CartResponse,
     summary="Update cart item quantity",
-    description="Update the quantity of a cart item after verifying cart ownership and availability.",
+    description="Update the quantity of a cart item owned by the authenticated user.",
     responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
         403: {"model": ErrorResponse, "description": "Cart item belongs to a different user"},
         404: {"model": ErrorResponse, "description": "Cart item not found"},
-        409: {"model": ErrorResponse, "description": "Item or restaurant is unavailable"},
+        409: {"model": ErrorResponse, "description": "Item or restaurant is closed/unavailable"},
     },
 )
 def update_cart_item(
     payload: UpdateCartItemRequest,
     cart_item_id: int = Path(..., gt=0, description="Cart item ID"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
     return cart_service.update_cart_item(
         db=db,
         cart_item_id=cart_item_id,
         payload=payload,
+        authenticated_user_id=current_user.user_id,
     )
 
 
@@ -72,19 +120,27 @@ def update_cart_item(
     "/items/{cart_item_id}",
     response_model=CartResponse,
     summary="Remove cart item",
-    description="Remove an item from the user's cart after verifying ownership.",
+    description="Remove an item from the authenticated user's cart after verifying ownership.",
     responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
         403: {"model": ErrorResponse, "description": "Cart item belongs to a different user"},
         404: {"model": ErrorResponse, "description": "Cart item not found"},
     },
 )
 def remove_cart_item(
     cart_item_id: int = Path(..., gt=0, description="Cart item ID"),
-    user_id: str = Query(..., min_length=1, max_length=100, description="Requesting user/session identifier"),
+    user_id: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Deprecated optional field; must match JWT subject if provided",
+    ),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
+    if user_id is not None and user_id.strip() != current_user.user_id:
+        raise ForbiddenError("Supplied user_id does not match authenticated user.")
     return cart_service.remove_cart_item(
         db=db,
         cart_item_id=cart_item_id,
-        user_id=user_id,
+        user_id=current_user.user_id,
     )

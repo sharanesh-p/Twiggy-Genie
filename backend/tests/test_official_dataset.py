@@ -20,7 +20,7 @@ from app.database.session import Base, init_db  # noqa: E402
 from app.core.exceptions import ConflictError  # noqa: E402
 from app.models.entities import MenuItem, OrderStatus, Restaurant  # noqa: E402
 from app.schemas.cart import AddCartItemRequest  # noqa: E402
-from app.schemas.order import CreateOrderRequest  # noqa: E402
+from app.schemas.order import CreateOrderRequest, OrderPreviewRequest  # noqa: E402
 from app.services import cart_service, order_service, restaurant_service  # noqa: E402
 from dataset.seed import (  # noqa: E402
     DEFAULT_DISHES_PATH,
@@ -182,10 +182,18 @@ def test_commerce_operations_work_with_official_dataset_records(test_db_engine) 
         assert cart.restaurant_id == r001.id
         assert cart.total_amount == round(float(d0001.price) * 2, 2)
 
-        order = order_service.create_order(
+        preview = order_service.preview_order(
             db=session,
+            user_id="official-test-user",
+            payload=OrderPreviewRequest(
+                delivery_address="12 Indiranagar 100ft Rd, Bengaluru",
+            ),
+        )
+        order = order_service.create_order_from_preview(
+            db=session,
+            user_id="official-test-user",
             payload=CreateOrderRequest(
-                user_id="official-test-user",
+                confirmation_id=preview.confirmation_id,
                 delivery_address="12 Indiranagar 100ft Rd, Bengaluru",
             ),
         )

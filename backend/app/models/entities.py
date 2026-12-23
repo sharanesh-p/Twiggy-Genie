@@ -30,10 +30,10 @@ def utc_now() -> datetime:
 
 
 class OrderStatus(str, Enum):
-    """Supported order lifecycle statuses."""
+    """Supported official order lifecycle statuses."""
 
     PLACED = "PLACED"
-    CONFIRMED = "CONFIRMED"
+    ACCEPTED = "ACCEPTED"
     PREPARING = "PREPARING"
     OUT_FOR_DELIVERY = "OUT_FOR_DELIVERY"
     DELIVERED = "DELIVERED"
@@ -201,12 +201,94 @@ class Order(Base):
         nullable=False,
         default=utc_now,
     )
+    status_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        default=utc_now,
+    )
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
         order_by="OrderItem.id",
+    )
+    status_history: Mapped[list["OrderStatusHistory"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderStatusHistory.id",
+    )
+
+
+class OrderStatusHistory(Base):
+    """Timestamped audit trail of order lifecycle status transitions."""
+
+    __tablename__ = "order_status_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    order_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[OrderStatus] = mapped_column(
+        SqlEnum(OrderStatus, native_enum=False),
+        nullable=False,
+    )
+    previous_status: Mapped[OrderStatus | None] = mapped_column(
+        SqlEnum(OrderStatus, native_enum=False),
+        nullable=True,
+    )
+    note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    transitioned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+    order: Mapped["Order"] = relationship(back_populates="status_history")
+
+
+class OrderPreview(Base):
+    """Single-use expiring order preview bound to a user and cart fingerprint."""
+
+    __tablename__ = "order_previews"
+    __table_args__ = (
+        CheckConstraint("total_amount >= 0", name="ck_order_preview_total_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    confirmation_id: Mapped[str] = mapped_column(
+        String(100), nullable=False, unique=True, index=True
+    )
+    user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    restaurant_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    cart_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    cart_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    delivery_address: Mapped[str] = mapped_column(String(300), nullable=False)
+    total_amount: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    order_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("orders.id", ondelete="SET NULL"),
+        nullable=True,
     )
 
 

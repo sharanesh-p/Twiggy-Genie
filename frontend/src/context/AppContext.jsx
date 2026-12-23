@@ -99,10 +99,22 @@ export function AppProvider({ children }) {
     setCartLoading(true);
     setCartError(null);
     try {
-      const data = await api.getCart(userId);
+      const data = await api.getCart();
       setCart(data);
     } catch (err) {
-      setCartError(err instanceof Error ? err.message : 'Failed to load cart.');
+      if (err instanceof ApiError && err.status === 401) {
+        setCart({
+          id: null,
+          user_id: userId,
+          restaurant_id: null,
+          restaurant_name: null,
+          items: [],
+          item_count: 0,
+          total_amount: 0,
+        });
+      } else {
+        setCartError(err instanceof Error ? err.message : 'Failed to load cart.');
+      }
     } finally {
       setCartLoading(false);
     }
@@ -112,14 +124,18 @@ export function AppProvider({ children }) {
     setOrdersLoading(true);
     setOrdersError(null);
     try {
-      const data = await api.getUserOrders(userId);
+      const data = await api.getUserOrders();
       setOrders(Array.isArray(data) ? data : []);
     } catch (err) {
-      setOrdersError(err instanceof Error ? err.message : 'Failed to load orders.');
+      if (err instanceof ApiError && err.status === 401) {
+        setOrders([]);
+      } else {
+        setOrdersError(err instanceof Error ? err.message : 'Failed to load orders.');
+      }
     } finally {
       setOrdersLoading(false);
     }
-  }, [userId]);
+  }, []);
 
   const loadSession = useCallback(
     async (targetSessionId) => {
@@ -389,7 +405,7 @@ export function AppProvider({ children }) {
     async (menuItemId, quantity = 1) => {
       setCartError(null);
       try {
-        const updatedCart = await api.addToCart({ userId, menuItemId, quantity });
+        const updatedCart = await api.addToCart({ menuItemId, quantity });
         setCart(updatedCart);
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
@@ -399,14 +415,14 @@ export function AppProvider({ children }) {
         return { ok: false, error: message };
       }
     },
-    [userId]
+    []
   );
 
   const updateCartQuantity = useCallback(
     async (cartItemId, quantity) => {
       setCartError(null);
       try {
-        const updatedCart = await api.updateCartItem({ cartItemId, userId, quantity });
+        const updatedCart = await api.updateCartItem({ cartItemId, quantity });
         setCart(updatedCart);
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
@@ -416,14 +432,14 @@ export function AppProvider({ children }) {
         return { ok: false, error: message };
       }
     },
-    [userId]
+    []
   );
 
   const removeCartItem = useCallback(
     async (cartItemId) => {
       setCartError(null);
       try {
-        const updatedCart = await api.removeCartItem({ cartItemId, userId });
+        const updatedCart = await api.removeCartItem({ cartItemId });
         setCart(updatedCart);
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
@@ -433,8 +449,63 @@ export function AppProvider({ children }) {
         return { ok: false, error: message };
       }
     },
-    [userId]
+    []
   );
+
+  const previewOrder = useCallback(async ({ deliveryAddress }) => {
+    setCartError(null);
+    try {
+      const preview = await api.previewOrder({ deliveryAddress });
+      return { ok: true, preview };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not preview order.';
+      setCartError(message);
+      return { ok: false, error: message };
+    }
+  }, []);
+
+  const placeOrderFromPreview = useCallback(
+    async ({ confirmationId, deliveryAddress = null }) => {
+      setCartError(null);
+      try {
+        const order = await api.placeOrder({ confirmationId, deliveryAddress });
+        await refreshCart();
+        await refreshOrders();
+        return { ok: true, order };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Could not place order.';
+        setCartError(message);
+        return { ok: false, error: message };
+      }
+    },
+    [refreshCart, refreshOrders]
+  );
+
+  const advanceOrderStatus = useCallback(async (orderId) => {
+    setOrdersError(null);
+    try {
+      const updated = await api.advanceOrderStatus(orderId);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      return { ok: true, order: updated };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not advance order status.';
+      setOrdersError(message);
+      return { ok: false, error: message };
+    }
+  }, []);
+
+  const cancelOrder = useCallback(async (orderId) => {
+    setOrdersError(null);
+    try {
+      const updated = await api.cancelOrder(orderId);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      return { ok: true, order: updated };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not cancel order.';
+      setOrdersError(message);
+      return { ok: false, error: message };
+    }
+  }, []);
 
   return (
     <AppContext.Provider
@@ -475,6 +546,10 @@ export function AppProvider({ children }) {
         addItemDirectly,
         updateCartQuantity,
         removeCartItem,
+        previewOrder,
+        placeOrderFromPreview,
+        advanceOrderStatus,
+        cancelOrder,
       }}
     >
       {children}

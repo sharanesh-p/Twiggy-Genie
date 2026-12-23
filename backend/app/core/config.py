@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 60
 
+    # M2 Commerce, ETA & Order Lifecycle
+    default_delivery_speed_kmh: float = 25.0
+    order_confirmation_expire_minutes: int = 10
+    order_status_interval_seconds: int = 60
+
     def resolved_jwt_secret(self) -> str:
         """Return configured JWT signing secret, or an ephemeral secret outside production."""
         cleaned = self.jwt_secret_key.strip()

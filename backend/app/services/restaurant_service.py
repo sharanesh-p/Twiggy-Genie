@@ -3,11 +3,12 @@
 import re
 from typing import NamedTuple
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, ValidationDomainError
 from app.models.entities import MenuItem, Restaurant
+from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 
 _STOP_WORDS = {
     "a",
@@ -254,6 +255,198 @@ def _score_menu_item(
     return score
 
 
+def list_restaurants_with_meta(
+    db: Session,
+    *,
+    cuisine: str | None = None,
+    location: str | None = None,
+    city: str | None = None,
+    is_available: bool | None = None,
+    search: str | None = None,
+    is_vegetarian: bool | None = None,
+    veg_type: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_rating: float | None = None,
+    max_eta: int | None = None,
+    origin_lat: float | None = None,
+    origin_lng: float | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """Filter restaurants using SQL + approximate ETA, sort open/highest-rated first, and paginate."""
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValidationDomainError("min_price must not exceed max_price.")
+    if offset < 0:
+        raise ValidationDomainError("offset must be non-negative.")
+
+    stmt = select(Restaurant)
+
+    if cuisine:
+        term_c = f"%{cuisine.strip()}%"
+        stmt = stmt.where(
+            or_(Restaurant.cuisine_type.ilike(term_c), Restaurant.cuisine.ilike(term_c))
+        )
+    effective_location = city or location
+    if effective_location:
+        term_l = f"%{effective_location.strip()}%"
+        stmt = stmt.where(
+            or_(Restaurant.location.ilike(term_l), Restaurant.city.ilike(term_l))
+        )
+    if is_available is not None:
+        stmt = stmt.where(Restaurant.is_available.is_(is_available))
+    if min_rating is not None:
+        stmt = stmt.where(Restaurant.rating >= min_rating)
+    if search:
+        term = f"%{search.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Restaurant.name.ilike(term),
+                Restaurant.description.ilike(term),
+                Restaurant.cuisine_type.ilike(term),
+                Restaurant.cuisine.ilike(term),
+            )
+        )
+
+    # SQL EXISTS filter for dish-level dietary/price requirements
+    dish_conditions = [MenuItem.restaurant_id == Restaurant.id]
+    has_dish_filter = False
+    if veg_type is not None:
+        vt = veg_type.strip().lower()
+        if vt == "eggetarian":
+            vt = "egg"
+        if vt not in {"veg", "egg", "nonveg"}:
+            raise ValidationDomainError("veg_type must be one of: veg, egg, eggetarian, nonveg.")
+        dish_conditions.append(MenuItem.veg_type == vt)
+        has_dish_filter = True
+    elif is_vegetarian is not None:
+        if is_vegetarian:
+            # Never misclassify egg/eggetarian as strict vegetarian
+            dish_conditions.append(MenuItem.veg_type == "veg")
+        else:
+            dish_conditions.append(MenuItem.veg_type != "veg")
+        has_dish_filter = True
+
+    if min_price is not None:
+        dish_conditions.append(MenuItem.price >= min_price)
+        has_dish_filter = True
+    if max_price is not None:
+        dish_conditions.append(MenuItem.price <= max_price)
+        has_dish_filter = True
+
+    if has_dish_filter:
+        stmt = stmt.where(exists(select(1).where(and_(*dish_conditions))))
+
+    stmt = stmt.order_by(
+        Restaurant.is_available.desc(),
+        Restaurant.rating.desc(),
+        Restaurant.id.asc(),
+    )
+
+    if max_eta is None:
+        total_count = int(
+            db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        )
+        paged_stmt = stmt.offset(offset)
+        if limit is not None:
+            paged_stmt = paged_stmt.limit(limit)
+        restaurants = list(db.scalars(paged_stmt).all())
+    else:
+        restaurants = list(db.scalars(stmt).all())
+        total_count = 0
+
+    city_centers = compute_city_centers(db)
+    rest_ids = [r.id for r in restaurants]
+    prep_by_rest: dict[int, int] = {}
+    if rest_ids:
+        prep_stmt = (
+            select(MenuItem.restaurant_id, func.min(MenuItem.prep_minutes))
+            .where(MenuItem.restaurant_id.in_(rest_ids), MenuItem.prep_minutes.is_not(None))
+        )
+        if has_dish_filter:
+            # Scope prep time to matching dishes when dietary/price filters apply
+            if veg_type is not None:
+                vt = "egg" if veg_type.strip().lower() == "eggetarian" else veg_type.strip().lower()
+                prep_stmt = prep_stmt.where(MenuItem.veg_type == vt)
+            elif is_vegetarian is not None:
+                prep_stmt = prep_stmt.where(
+                    MenuItem.veg_type == "veg" if is_vegetarian else MenuItem.veg_type != "veg"
+                )
+            if min_price is not None:
+                prep_stmt = prep_stmt.where(MenuItem.price >= min_price)
+            if max_price is not None:
+                prep_stmt = prep_stmt.where(MenuItem.price <= max_price)
+        for rid, min_prep in db.execute(prep_stmt.group_by(MenuItem.restaurant_id)).all():
+            if min_prep is not None:
+                prep_by_rest[int(rid)] = int(min_prep)
+
+    enriched: list[dict] = []
+    for r in restaurants:
+        prep_min = prep_by_rest.get(r.id)
+        if prep_min is None and r.delivery_time is not None:
+            # Legacy fixture restaurant without dish prep_minutes
+            eta_minutes = int(r.delivery_time)
+            eta_dict = {
+                "distance_km": None,
+                "prep_minutes": None,
+                "travel_minutes": None,
+                "estimated_eta_minutes": eta_minutes,
+                "eta_source": "legacy_delivery_time",
+                "eta_is_approximate": True,
+            }
+        else:
+            est = estimate_delivery_eta(
+                r,
+                prep_minutes=prep_min if prep_min is not None else 0,
+                origin_lat=origin_lat,
+                origin_lng=origin_lng,
+                city_centers=city_centers,
+            )
+            eta_minutes = est.estimated_eta_minutes
+            eta_dict = {
+                "distance_km": est.distance_km,
+                "prep_minutes": est.prep_minutes if prep_min is not None else None,
+                "travel_minutes": est.travel_minutes,
+                "estimated_eta_minutes": est.estimated_eta_minutes,
+                "eta_source": est.eta_source,
+                "eta_is_approximate": est.is_approximate,
+            }
+
+        if max_eta is not None and (eta_minutes is None or eta_minutes > max_eta):
+            continue
+
+        enriched.append(
+            {
+                "id": r.id,
+                "dataset_id": r.dataset_id,
+                "name": r.name,
+                "city": r.city,
+                "cuisine": r.cuisine,
+                "description": r.description,
+                "cuisine_type": r.cuisine_type,
+                "location": r.location,
+                "latitude": r.latitude,
+                "longitude": r.longitude,
+                "rating": r.rating,
+                "opening_hours": r.opening_hours,
+                "is_open": r.is_open,
+                "price_band": r.price_band,
+                "delivery_time": r.delivery_time,
+                "is_available": r.is_available,
+                **eta_dict,
+            }
+        )
+
+    if max_eta is not None:
+        total_count = len(enriched)
+        if limit is not None:
+            enriched = enriched[offset : offset + limit]
+        else:
+            enriched = enriched[offset:]
+
+    return enriched, total_count
+
+
 def list_restaurants(
     db: Session,
     cuisine: str | None = None,
@@ -382,9 +575,18 @@ def get_restaurant_menu(
     restaurant_id: int,
     category: str | None = None,
     is_vegetarian: bool | None = None,
+    veg_type: str | None = None,
+    jain_friendly: bool | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
     is_available: bool | None = None,
+    spice_level: int | None = None,
+    max_spice_level: int | None = None,
 ) -> list[MenuItem]:
-    """Return menu items for a restaurant, validating that the restaurant exists."""
+    """Return menu items for a restaurant with dietary, price, availability, and spice filters."""
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValidationDomainError("min_price must not exceed max_price.")
+
     restaurant_exists = db.scalar(select(Restaurant.id).where(Restaurant.id == restaurant_id))
     if restaurant_exists is None:
         raise NotFoundError(f"Restaurant with id {restaurant_id} was not found.")
@@ -393,10 +595,29 @@ def get_restaurant_menu(
 
     if category:
         stmt = stmt.where(MenuItem.category.ilike(f"%{category.strip()}%"))
-    if is_vegetarian is not None:
-        stmt = stmt.where(MenuItem.is_vegetarian.is_(is_vegetarian))
+    if veg_type is not None:
+        vt = veg_type.strip().lower()
+        if vt == "eggetarian":
+            vt = "egg"
+        if vt not in {"veg", "egg", "nonveg"}:
+            raise ValidationDomainError("veg_type must be one of: veg, egg, eggetarian, nonveg.")
+        stmt = stmt.where(MenuItem.veg_type == vt)
+    elif is_vegetarian is not None:
+        stmt = stmt.where(
+            MenuItem.veg_type == "veg" if is_vegetarian else MenuItem.veg_type != "veg"
+        )
+    if jain_friendly is not None:
+        stmt = stmt.where(MenuItem.jain_friendly.is_(jain_friendly))
+    if min_price is not None:
+        stmt = stmt.where(MenuItem.price >= min_price)
+    if max_price is not None:
+        stmt = stmt.where(MenuItem.price <= max_price)
     if is_available is not None:
         stmt = stmt.where(MenuItem.is_available.is_(is_available))
+    if spice_level is not None:
+        stmt = stmt.where(MenuItem.spice_level == spice_level)
+    if max_spice_level is not None:
+        stmt = stmt.where(MenuItem.spice_level <= max_spice_level)
 
     stmt = stmt.order_by(
         MenuItem.is_available.desc(),

@@ -19,7 +19,7 @@ export function formatDateTime(isoString) {
 export function formatOrderStatus(status) {
   const map = {
     PLACED: { label: 'Placed', tone: 'info' },
-    CONFIRMED: { label: 'Confirmed', tone: 'info' },
+    ACCEPTED: { label: 'Accepted', tone: 'info' },
     PREPARING: { label: 'Preparing', tone: 'warning' },
     OUT_FOR_DELIVERY: { label: 'Out for Delivery', tone: 'warning' },
     DELIVERED: { label: 'Delivered', tone: 'success' },
