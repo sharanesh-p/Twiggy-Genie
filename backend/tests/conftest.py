@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.database.session import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from dataset.seed import seed_database  # noqa: E402
+from tests.fixtures.legacy_seed import seed_legacy_database  # noqa: E402
 
 
 @pytest.fixture()
@@ -50,7 +50,7 @@ def db_session(test_db_engine) -> Generator[Session, None, None]:
         class_=Session,
     )
     with TestingSessionLocal() as session:
-        seed_database(session)
+        seed_legacy_database(session)
         yield session
 
 

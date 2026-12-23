@@ -1,5 +1,6 @@
 """Pytest fixtures connecting the MCP server to an isolated test backend & SQLite DB."""
 
+import importlib.util
 import sys
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
@@ -22,9 +23,17 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.database.session import Base, get_db  # noqa: E402
 from app.main import app as backend_app  # noqa: E402
-from dataset.seed import seed_database  # noqa: E402
 from src.backend_client import TwiggyBackendClient  # noqa: E402
 from src.server import create_mcp_server  # noqa: E402
+
+_legacy_seed_spec = importlib.util.spec_from_file_location(
+    "legacy_seed",
+    BACKEND_DIR / "tests" / "fixtures" / "legacy_seed.py",
+)
+assert _legacy_seed_spec is not None and _legacy_seed_spec.loader is not None
+_legacy_seed_mod = importlib.util.module_from_spec(_legacy_seed_spec)
+_legacy_seed_spec.loader.exec_module(_legacy_seed_mod)
+seed_legacy_database = _legacy_seed_mod.seed_legacy_database
 
 
 @pytest.fixture()
@@ -57,7 +66,7 @@ def isolated_backend_app(tmp_path: Path) -> Generator[object, None, None]:
         class_=Session,
     )
     with TestingSessionLocal() as session:
-        seed_database(session)
+        seed_legacy_database(session)
 
     def _override_get_db() -> Generator[Session, None, None]:
         with TestingSessionLocal() as session:

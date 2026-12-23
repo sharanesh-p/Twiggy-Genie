@@ -68,10 +68,13 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, clas
 
 
 def init_db(target_engine: Engine | None = None) -> None:
-    """Import ORM models and create all database tables."""
+    """Import ORM models, create missing tables, and apply safe schema migrations."""
     import app.models.entities  # noqa: F401
+    from app.database.migrations import apply_migrations
 
-    Base.metadata.create_all(bind=target_engine or engine)
+    resolved_engine = target_engine or engine
+    Base.metadata.create_all(bind=resolved_engine)
+    apply_migrations(resolved_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

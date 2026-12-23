@@ -194,8 +194,8 @@ def _score_menu_item(
 ) -> float:
     """Score a menu item's relevance to the food query; returns 0.0 if irrelevant."""
     name_tokens = set(_tokenize(item.name))
-    category_tokens = set(_tokenize(item.category))
-    desc_tokens = set(_tokenize(item.description))
+    category_tokens = set(_tokenize(item.category or ""))
+    desc_tokens = set(_tokenize(item.description or ""))
     all_item_tokens = name_tokens | category_tokens | desc_tokens
 
     # Every anchor dish/protein token in the query MUST match the item
@@ -342,8 +342,8 @@ def search_food_items(
                 _token_matches_pool(
                     t,
                     set(_tokenize(m.item.name))
-                    | set(_tokenize(m.item.category))
-                    | set(_tokenize(m.item.description)),
+                    | set(_tokenize(m.item.category or ""))
+                    | set(_tokenize(m.item.description or "")),
                 )
                 for t in query_tokens
             )

@@ -66,8 +66,13 @@ Twiggy-Genie/
 │   ├── package.json          # React, Vite, React Router, and Vitest dependencies
 │   └── vite.config.js        # Vite & Vitest configuration
 ├── dataset/
-│   ├── restaurants.json  # Sample catalog (6 restaurants, 8-9 menu items each)
-│   └── seed.py           # Idempotent database seed script
+│   ├── restaurants.json  # Official Round 2 dataset (120 restaurants, R001-R120, 6 cities)
+│   ├── restaurants.csv   # Official CSV export of restaurants
+│   ├── dishes.json       # Official Round 2 dataset (3,000 dishes, D0001-D3000, 25/restaurant)
+│   ├── dishes.csv        # Official CSV export of dishes
+│   ├── intents.json      # 40 official evaluation intents
+│   ├── README.md         # Official dataset notes & specification
+│   └── seed.py           # Idempotent database seed & validation script (JSON canonical)
 ├── documentation/        # Detailed specs, API contracts, and challenge notes
 ├── .env.example          # Environment variable template (no real secrets)
 ├── .gitignore            # Git ignore rules for Python, Node.js, DBs, and .env files
@@ -102,13 +107,28 @@ cp .env.example .env
 
 By default, `DATABASE_URL` points to a local SQLite database (`sqlite:///./backend/twiggy_genie.db`). Update `DATABASE_URL` in `.env` when migrating to PostgreSQL.
 
-### 3. Seed the Database
+### 3. Database Migration & Official Dataset Seeding
 
-Run the idempotent seed script from the repository root (safe to run multiple times without creating duplicate records):
+`init_db()` initializes tables and applies safe, versioned, non-destructive migrations via `backend/app/database/migrations.py` (`001_official_dataset_schema`, tracked in `schema_migrations`) using `ALTER TABLE ... ADD COLUMN` without dropping existing tables or deleting carts, orders, or chat sessions.
+
+Run the idempotent seed script from the repository root (reads `dataset/restaurants.json` and `dataset/dishes.json`, validates all 120 restaurants `R001`–`R120`, 3,000 dishes `D0001`–`D3000`, 6 cities, and 25 dishes per restaurant, and upserts safely via `dataset_id`):
 
 ```bash
 python dataset/seed.py
 ```
+
+**Dataset & ID Mapping Notes:**
+- Integer primary keys (`Restaurant.id`, `MenuItem.id`) remain intact so existing foreign keys (`carts`, `cart_items`, `orders`, `order_items`) stay compatible.
+- Official identifiers (`R001`–`R120`, `D0001`–`D3000`) are stored in unique indexed `dataset_id` columns on `restaurants` and `menu_items`.
+- `MenuItem` removes the legacy `(restaurant_id, name)` unique constraint (upgraded safely on PostgreSQL via `ALTER TABLE menu_items DROP CONSTRAINT IF EXISTS uq_menu_item_restaurant_name`) because the official dataset contains 739 duplicate dish names within restaurants, each distinguished by its unique `dataset_id`.
+- Missing dataset properties (`Restaurant.delivery_time`, `MenuItem.description`, `MenuItem.category`) remain `NULL` for official records rather than inventing values.
+
+**Migration Safety Note:** Upgrading an existing **PostgreSQL** database runs non-destructive `ALTER TABLE` statements cleanly without data loss. Review migrations and back up production data before applying schema updates or seeding to a live production database; this commit does not automatically modify production databases.
+
+**Seed Validation Results (Verified in Isolated SQLite Tests):**
+- `120` official restaurants (`R001`–`R120`) imported across `6` cities (`20` each in Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune).
+- `3,000` official dishes (`D0001`–`D3000`), verified `25` per restaurant, with `veg_type` (`veg`/`egg`/`nonveg`), `jain_friendly`, `spice_level`, `allergens` JSON array, `price`, `prep_minutes`, and `rating` matching source JSON.
+- Re-running `seed_database()` produces `0` new rows and `0` updates.
 
 ### 4. Start the FastAPI Server
 
@@ -335,3 +355,4 @@ npm run build
 - **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
 - **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests, `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`.
 - **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments (`31` backend tests, `4` MCP tests, `3` frontend tests).
+- **Official Round 2 Dataset & Database Foundation:** Integrated unmodified official `twiggy_genie_v1` dataset (`120` restaurants `R001`–`R120`, `3,000` dishes `D0001`–`D3000`, `40` intents), added `dataset_id` mapping and all dataset columns to `Restaurant` and `MenuItem`, added versioned non-destructive migrations (`backend/app/database/migrations.py`), and verified (`37` backend tests, `5` MCP tests, `4` frontend tests + production build).

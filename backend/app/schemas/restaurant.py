@@ -9,11 +9,18 @@ class MenuItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    dataset_id: str | None = None
     restaurant_id: int
     name: str
-    description: str
-    category: str
+    description: str | None = None
+    category: str | None = None
+    veg_type: str = "veg"
+    jain_friendly: bool = False
+    spice_level: int | None = None
+    allergens: list[str] = []
     price: float
+    prep_minutes: int | None = None
+    rating: float | None = None
     is_vegetarian: bool
     is_available: bool
 
@@ -24,12 +31,20 @@ class RestaurantResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    dataset_id: str | None = None
     name: str
+    city: str = ""
+    cuisine: str = ""
     description: str
     cuisine_type: str
     location: str
+    latitude: float | None = None
+    longitude: float | None = None
     rating: float
-    delivery_time: int
+    opening_hours: str | None = None
+    is_open: bool = True
+    price_band: int | None = None
+    delivery_time: int | None = None
     is_available: bool
 
 

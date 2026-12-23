@@ -46,7 +46,8 @@ flowchart LR
 - Translates backend 4xx domain errors into MCP `ToolError` (`is_error=True`) responses without leaking internal tracebacks or credentials.
 
 ### 2.4 Dataset (`dataset/`)
-- Stores structured seed data (restaurants, cuisines, menu items, dietary tags, pricing, preparation times) loaded during development and testing.
+- Houses the official AccioJob India AI Open Round 2 dataset (`restaurants.json`, `restaurants.csv`, `dishes.json`, `dishes.csv`, `intents.json`, `README.md`) unmodified, with JSON as the canonical database seed source (`120` restaurants `R001`–`R120` across `6` cities, `3,000` dishes `D0001`–`D3000` with `25` per restaurant, and `40` sample intents).
+- `dataset/seed.py` validates counts and `restaurant_id` referential integrity and idempotently upserts records via unique `dataset_id` keys.
 
 ### 2.5 Documentation (`documentation/`)
 - Houses supplementary technical documentation such as REST API contracts, MCP tool specifications, and evaluation/demo notes.
@@ -55,15 +56,20 @@ flowchart LR
 
 To ensure portability from SQLite to PostgreSQL:
 - Rely on standard SQLAlchemy 2.0 ORM types (`Numeric(10, 2, asdecimal=False)`, `DateTime(timezone=True)`, `SqlEnum(..., native_enum=False)`) and enable `PRAGMA foreign_keys=ON` for SQLite connections.
-- Implemented Stage 2 core entities (`backend/app/models/entities.py`):
-  - `restaurants`: `id`, `name` (unique), `description`, `cuisine_type`, `location`, `rating`, `delivery_time`, `is_available`
-  - `menu_items`: `id`, `restaurant_id` (FK), `name`, `description`, `category`, `price`, `is_vegetarian`, `is_available`
+- Implemented commerce, chat, and migration entities (`backend/app/models/entities.py`, `backend/app/database/migrations.py`):
+  - `restaurants`: `id` (integer surrogate PK), `dataset_id` (unique indexed `'R001'`..`'R120'`), `name` (unique), `city` (indexed), `cuisine` (indexed), `cuisine_type`, `description`, `location`, `latitude`, `longitude`, `rating`, `opening_hours`, `is_open` (indexed), `price_band`, `delivery_time` (nullable), `is_available`
+  - `menu_items`: `id` (integer surrogate PK), `dataset_id` (unique indexed `'D0001'`..`'D3000'`), `restaurant_id` (FK -> `restaurants.id`), `name` (indexed; non-unique `(restaurant_id, name)` index `ix_menu_items_restaurant_name`), `description` (nullable), `category` (nullable), `veg_type` (`'veg'` | `'egg'` | `'nonveg'`, indexed), `jain_friendly` (indexed), `spice_level`, `allergens` (JSON array), `price`, `prep_minutes`, `rating`, `is_vegetarian` (`veg_type == 'veg'`), `is_available`
   - `carts`: `id`, `user_id` (unique session/user identifier), `restaurant_id` (nullable FK), `created_at`
   - `cart_items`: `id`, `cart_id` (FK), `menu_item_id` (FK), `quantity` (`> 0`), `unit_price`
   - `orders`: `id`, `user_id`, `restaurant_id` (FK), `total_amount`, `order_status` (`PLACED`, `CONFIRMED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `CANCELLED`), `delivery_address`, `created_at`
   - `order_items`: `id`, `order_id` (FK), `menu_item_id` (FK), `item_name` (snapshot), `quantity` (`> 0`), `unit_price` (snapshot)
   - `chat_sessions`: `id`, `session_id` (unique), `user_id`, `created_at`, `updated_at`, `pending_confirmation_token`, `pending_cart_fingerprint`, `pending_cart_snapshot` (JSON), `pending_delivery_address`, `pending_created_at`
   - `chat_messages`: `id`, `chat_session_id` (FK -> `chat_sessions.id`), `role` (`'user'` or `'assistant'`), `content`, `created_at`
+  - `schema_migrations`: `version` (PK), `description`, `applied_at`
+
+### ID Preservation & Non-Destructive Schema Migration
+- **Surrogate PK + Stable Dataset ID Mapping:** Integer `id` primary keys remain unchanged so existing `Cart`, `CartItem`, `Order`, and `OrderItem` foreign keys are never disrupted, while `dataset_id` preserves exact external identifiers (`R001`–`R120`, `D0001`–`D3000`) with unique indexes.
+- **Versioned Migrations (`backend/app/database/migrations.py`):** `init_db()` runs `apply_migrations()` after `Base.metadata.create_all()`. Migration `001_official_dataset_schema` inspects existing columns, runs non-destructive `ALTER TABLE ... ADD COLUMN` statements, creates indexes, and on PostgreSQL drops the legacy `uq_menu_item_restaurant_name` unique constraint and `NOT NULL` requirements on `restaurants.delivery_time`, `menu_items.description`, and `menu_items.category`. Zero `DROP TABLE` operations are used, preserving existing production carts, orders, and chat sessions.
 
 ### Initial Scope & Known Limitations
 - **Session-based User Identity:** Stage 2 uses a lightweight `user_id` string (user/session identifier) without JWT/OAuth authentication. Ownership checks verify that `cart_item.cart.user_id` and `order.user_id` match the requesting `user_id`, which assumes trusted client/MCP session IDs until authentication is added if required later.

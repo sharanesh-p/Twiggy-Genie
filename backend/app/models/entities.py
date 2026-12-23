@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -45,12 +46,28 @@ class Restaurant(Base):
     __tablename__ = "restaurants"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    dataset_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, unique=True, index=True
+    )
     name: Mapped[str] = mapped_column(String(150), nullable=False, unique=True)
-    description: Mapped[str] = mapped_column(Text, nullable=False)
+    city: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="", server_default="", index=True
+    )
+    cuisine: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="", server_default="", index=True
+    )
     cuisine_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
     location: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     rating: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    delivery_time: Mapped[int] = mapped_column(Integer, nullable=False)
+    opening_hours: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    is_open: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true"), index=True
+    )
+    price_band: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    delivery_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     menu_items: Mapped[list["MenuItem"]] = relationship(
@@ -66,21 +83,34 @@ class MenuItem(Base):
 
     __tablename__ = "menu_items"
     __table_args__ = (
-        UniqueConstraint("restaurant_id", "name", name="uq_menu_item_restaurant_name"),
         CheckConstraint("price >= 0", name="ck_menu_item_price_non_negative"),
+        Index("ix_menu_items_restaurant_name", "restaurant_id", "name"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    dataset_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, unique=True, index=True
+    )
     restaurant_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("restaurants.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    name: Mapped[str] = mapped_column(String(150), nullable=False)
-    description: Mapped[str] = mapped_column(Text, nullable=False)
-    category: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    veg_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="veg", server_default="veg", index=True
+    )
+    jain_friendly: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"), index=True
+    )
+    spice_level: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     price: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
+    prep_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_vegetarian: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 

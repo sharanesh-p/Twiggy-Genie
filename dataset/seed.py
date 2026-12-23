@@ -1,12 +1,15 @@
-"""Idempotent database seed script for Twiggy Genie restaurant & menu catalog."""
+"""Idempotent database seed script for the official Round 2 Twiggy Genie dataset."""
 
+from collections import Counter
 import json
-import sys
 from pathlib import Path
+import sys
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+# Allow running directly as `python dataset/seed.py`
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -15,87 +18,200 @@ if str(BACKEND_DIR) not in sys.path:
 from app.database.session import SessionLocal, init_db  # noqa: E402
 from app.models.entities import MenuItem, Restaurant  # noqa: E402
 
-DEFAULT_DATASET_PATH = Path(__file__).resolve().parent / "restaurants.json"
+DATASET_DIR = Path(__file__).resolve().parent
+DEFAULT_RESTAURANTS_PATH = DATASET_DIR / "restaurants.json"
+DEFAULT_DISHES_PATH = DATASET_DIR / "dishes.json"
+DEFAULT_DATASET_PATH = DEFAULT_RESTAURANTS_PATH
 
 
-def seed_database(db: Session, dataset_path: Path | None = None) -> dict[str, int]:
-    """Load restaurants and menu items into the DB without creating duplicates."""
-    source_path = dataset_path or DEFAULT_DATASET_PATH
-    with source_path.open("r", encoding="utf-8") as f:
-        restaurants_data = json.load(f)
+def load_and_validate_dataset(
+    restaurants_path: Path | None = None,
+    dishes_path: Path | None = None,
+    *,
+    validate_official_counts: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load canonical JSON files and validate IDs and restaurant-to-dish integrity."""
+    r_path = restaurants_path or DEFAULT_RESTAURANTS_PATH
+    d_path = dishes_path or (
+        r_path.parent / "dishes.json" if restaurants_path else DEFAULT_DISHES_PATH
+    )
+
+    restaurants = json.loads(r_path.read_text(encoding="utf-8"))
+    dishes = json.loads(d_path.read_text(encoding="utf-8"))
+
+    if not isinstance(restaurants, list) or not isinstance(dishes, list):
+        raise ValueError("restaurants.json and dishes.json must contain JSON arrays.")
+
+    restaurant_ids = [r["id"] for r in restaurants]
+    if len(restaurant_ids) != len(set(restaurant_ids)):
+        raise ValueError("Duplicate restaurant dataset IDs detected.")
+    restaurant_id_set = set(restaurant_ids)
+
+    dish_ids = [d["id"] for d in dishes]
+    if len(dish_ids) != len(set(dish_ids)):
+        raise ValueError("Duplicate dish dataset IDs detected.")
+
+    per_restaurant_counts: Counter[str] = Counter()
+    for dish in dishes:
+        rid = dish.get("restaurant_id")
+        if rid not in restaurant_id_set:
+            raise ValueError(
+                f"Dish {dish.get('id')} references unknown restaurant_id '{rid}'."
+            )
+        per_restaurant_counts[rid] += 1
+
+    if validate_official_counts:
+        if len(restaurants) != 120:
+            raise ValueError(f"Expected 120 restaurants in official dataset, found {len(restaurants)}.")
+        if len(dishes) != 3000:
+            raise ValueError(f"Expected 3000 dishes in official dataset, found {len(dishes)}.")
+        bad_counts = {
+            rid: per_restaurant_counts[rid]
+            for rid in restaurant_ids
+            if per_restaurant_counts[rid] != 25
+        }
+        if bad_counts:
+            raise ValueError(f"Expected 25 dishes per restaurant, found mismatch: {bad_counts}")
+
+    return restaurants, dishes
+
+
+def seed_database(
+    db: Session,
+    dataset_path: Path | None = None,
+    dishes_path: Path | None = None,
+    *,
+    validate_official_counts: bool = True,
+) -> dict[str, int]:
+    """Idempotently seed restaurants and dishes keyed by official dataset_id."""
+    restaurants_data, dishes_data = load_and_validate_dataset(
+        restaurants_path=dataset_path,
+        dishes_path=dishes_path,
+        validate_official_counts=validate_official_counts,
+    )
 
     restaurants_created = 0
+    restaurants_updated = 0
     menu_items_created = 0
+    menu_items_updated = 0
 
-    for rest_payload in restaurants_data:
-        existing_rest = db.scalar(
-            select(Restaurant).where(Restaurant.name == rest_payload["name"])
-        )
-        if existing_rest is None:
-            restaurant = Restaurant(
-                name=rest_payload["name"],
-                description=rest_payload["description"],
-                cuisine_type=rest_payload["cuisine_type"],
-                location=rest_payload["location"],
-                rating=rest_payload["rating"],
-                delivery_time=rest_payload["delivery_time"],
-                is_available=rest_payload["is_available"],
-            )
-            db.add(restaurant)
-            db.flush()
+    existing_rests = list(db.scalars(select(Restaurant)).all())
+    by_rest_dataset_id: dict[str, Restaurant] = {
+        r.dataset_id: r for r in existing_rests if r.dataset_id
+    }
+    by_rest_name: dict[str, Restaurant] = {r.name: r for r in existing_rests}
+
+    dataset_id_to_restaurant: dict[str, Restaurant] = {}
+    new_restaurants: list[Restaurant] = []
+
+    for r in restaurants_data:
+        r_dataset_id = str(r["id"])
+        existing = by_rest_dataset_id.get(r_dataset_id) or by_rest_name.get(r["name"])
+
+        target_values = {
+            "dataset_id": r_dataset_id,
+            "name": r["name"],
+            "city": r["city"],
+            "cuisine": r["cuisine"],
+            "cuisine_type": r["cuisine"],
+            "description": r["description"],
+            "location": r["city"],
+            "latitude": float(r["lat"]),
+            "longitude": float(r["lng"]),
+            "rating": float(r["rating"]),
+            "opening_hours": r["open_hours"],
+            "is_open": bool(r["is_open"]),
+            "is_available": bool(r["is_open"]),
+            "price_band": int(r["price_band"]),
+        }
+
+        if existing is None:
+            rest_obj = Restaurant(**target_values, delivery_time=None)
+            new_restaurants.append(rest_obj)
+            dataset_id_to_restaurant[r_dataset_id] = rest_obj
             restaurants_created += 1
         else:
-            restaurant = existing_rest
-            restaurant.description = rest_payload["description"]
-            restaurant.cuisine_type = rest_payload["cuisine_type"]
-            restaurant.location = rest_payload["location"]
-            restaurant.rating = rest_payload["rating"]
-            restaurant.delivery_time = rest_payload["delivery_time"]
-            restaurant.is_available = rest_payload["is_available"]
+            changed = False
+            for field, value in target_values.items():
+                if getattr(existing, field) != value:
+                    setattr(existing, field, value)
+                    changed = True
+            if changed:
+                restaurants_updated += 1
+            dataset_id_to_restaurant[r_dataset_id] = existing
 
-        for item_payload in rest_payload.get("menu_items", []):
-            existing_item = db.scalar(
-                select(MenuItem).where(
-                    MenuItem.restaurant_id == restaurant.id,
-                    MenuItem.name == item_payload["name"],
-                )
+    if new_restaurants:
+        db.add_all(new_restaurants)
+    db.flush()
+
+    existing_items = list(db.scalars(select(MenuItem)).all())
+    by_item_dataset_id: dict[str, MenuItem] = {
+        item.dataset_id: item for item in existing_items if item.dataset_id
+    }
+
+    new_items: list[MenuItem] = []
+    for d in dishes_data:
+        d_dataset_id = str(d["id"])
+        parent_restaurant = dataset_id_to_restaurant[str(d["restaurant_id"])]
+        veg_type = str(d["veg_type"])
+        target_allergens = list(d["allergens"])
+
+        target_values = {
+            "dataset_id": d_dataset_id,
+            "restaurant_id": parent_restaurant.id,
+            "name": d["name"],
+            "veg_type": veg_type,
+            "is_vegetarian": veg_type == "veg",
+            "jain_friendly": bool(d["jain_friendly"]),
+            "spice_level": int(d["spice_level"]),
+            "allergens": target_allergens,
+            "price": float(d["price"]),
+            "prep_minutes": int(d["prep_minutes"]),
+            "rating": float(d["rating"]),
+        }
+
+        existing_item = by_item_dataset_id.get(d_dataset_id)
+        if existing_item is None:
+            item_obj = MenuItem(
+                **target_values,
+                description=None,
+                category=None,
+                is_available=True,
             )
-            if existing_item is None:
-                menu_item = MenuItem(
-                    restaurant_id=restaurant.id,
-                    name=item_payload["name"],
-                    description=item_payload["description"],
-                    category=item_payload["category"],
-                    price=item_payload["price"],
-                    is_vegetarian=item_payload["is_vegetarian"],
-                    is_available=item_payload["is_available"],
-                )
-                db.add(menu_item)
-                menu_items_created += 1
-            else:
-                existing_item.description = item_payload["description"]
-                existing_item.category = item_payload["category"]
-                existing_item.price = item_payload["price"]
-                existing_item.is_vegetarian = item_payload["is_vegetarian"]
-                existing_item.is_available = item_payload["is_available"]
+            new_items.append(item_obj)
+            menu_items_created += 1
+        else:
+            changed = False
+            for field, value in target_values.items():
+                current = getattr(existing_item, field)
+                if field == "price":
+                    if float(current) != float(value):
+                        setattr(existing_item, field, value)
+                        changed = True
+                elif current != value:
+                    setattr(existing_item, field, value)
+                    changed = True
+            if changed:
+                menu_items_updated += 1
+
+    if new_items:
+        db.add_all(new_items)
 
     db.commit()
     return {
         "restaurants_created": restaurants_created,
+        "restaurants_updated": restaurants_updated,
         "menu_items_created": menu_items_created,
+        "menu_items_updated": menu_items_updated,
     }
 
 
 def main() -> None:
-    """Initialize tables and run the idempotent seed script."""
+    """Initialize schema safely and run idempotent official dataset seeding."""
     init_db()
     with SessionLocal() as db:
         summary = seed_database(db)
-    print(
-        "Database seed complete: "
-        f"{summary['restaurants_created']} restaurants created, "
-        f"{summary['menu_items_created']} menu items created."
-    )
+    print(f"Seed complete: {summary}")
 
 
 if __name__ == "__main__":

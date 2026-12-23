@@ -29,10 +29,17 @@ export function RestaurantCard({ restaurant, onAskForMenu, onViewMenu, disabled 
             <StarIcon size={12} />
             {Number(restaurant.rating).toFixed(1)}
           </span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <ClockIcon size={13} />
-            {restaurant.delivery_time} mins
-          </span>
+          {restaurant.delivery_time != null ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <ClockIcon size={13} />
+              {restaurant.delivery_time} mins
+            </span>
+          ) : restaurant.opening_hours ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <ClockIcon size={13} />
+              {restaurant.opening_hours}
+            </span>
+          ) : null}
           <span>{restaurant.location}</span>
         </div>
 
