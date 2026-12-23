@@ -178,6 +178,32 @@ export const api = {
     return request(`/api/restaurants/${restaurantId}`);
   },
 
+  searchFoodItems({
+    query,
+    cuisine = '',
+    location = '',
+    city = '',
+    isVegetarian = null,
+    vegType = '',
+    minPrice = null,
+    maxPrice = null,
+    minRating = null,
+    maxEta = null,
+  } = {}) {
+    const params = new URLSearchParams();
+    params.set('query', query);
+    if (cuisine) params.set('cuisine', cuisine);
+    if (location) params.set('location', location);
+    if (city) params.set('city', city);
+    if (isVegetarian !== null) params.set('is_vegetarian', String(isVegetarian));
+    if (vegType) params.set('veg_type', vegType);
+    if (minPrice !== null && minPrice !== '') params.set('min_price', String(minPrice));
+    if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
+    if (minRating !== null && minRating !== '') params.set('min_rating', String(minRating));
+    if (maxEta !== null && maxEta !== '') params.set('max_eta', String(maxEta));
+    return request(`/api/restaurants/food-search?${params.toString()}`);
+  },
+
   getRestaurantMenu(
     restaurantId,
     {

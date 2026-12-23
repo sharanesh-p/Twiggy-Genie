@@ -19,10 +19,34 @@ function sortFoodItemsByAvailability(items) {
 
 function sortRestaurantsByAvailability(restaurants) {
   return [...restaurants].sort((a, b) => {
-    const availA = a.is_available ? 0 : 1;
-    const availB = b.is_available ? 0 : 1;
+    const availA = a.is_available && a.is_open !== false ? 0 : 1;
+    const availB = b.is_available && b.is_open !== false ? 0 : 1;
     return availA - availB;
   });
+}
+
+const CONTRADICTORY_EMPTY_REGEX =
+  /\b(no\s+restaurants?\s+(were\s+)?found|couldn['’]?t\s+find\s+any\s+restaurants?|no\s+matching\s+restaurants?|0\s+restaurants?\s+found|no\s+dishes?\s+(were\s+)?found|couldn['’]?t\s+find\s+any\s+dishes?)\b/i;
+
+function sanitizeContradictoryEmptyMessage(content, { hasMatchingItems, hasRestaurants }) {
+  if (!content || (!hasMatchingItems && !hasRestaurants)) {
+    return content;
+  }
+  const lines = String(content).split(/\n+/);
+  const kept = [];
+  for (const line of lines) {
+    // Split line into sentences so useful non-contradictory explanations are kept
+    const sentences = line.match(/[^.!?]+[.!?]*/g) || [line];
+    const filteredSentences = sentences.filter((s) => !CONTRADICTORY_EMPTY_REGEX.test(s.trim()));
+    const joined = filteredSentences.join(' ').trim();
+    if (joined) kept.push(joined);
+  }
+  if (kept.length > 0) {
+    return kept.join('\n\n');
+  }
+  return hasMatchingItems
+    ? 'Here are the matching dishes I found:'
+    : 'Here are the matching restaurants I found:';
 }
 
 export function ChatMessage({
@@ -70,6 +94,12 @@ export function ChatMessage({
     (item) => item.restaurant_is_available === false
   );
   const sortedRestaurants = sortRestaurantsByAvailability(restaurants);
+  const displayContent = isUser
+    ? message.content
+    : sanitizeContradictoryEmptyMessage(message.content, {
+        hasMatchingItems: sortedMatchingItems.length > 0,
+        hasRestaurants: sortedRestaurants.length > 0,
+      });
 
   const orderStatusInfo = message.order ? formatOrderStatus(message.order.order_status) : null;
 
@@ -78,7 +108,7 @@ export function ChatMessage({
       <span className="message-meta">{isUser ? 'You' : 'Twiggy Genie'}</span>
 
       <div className="message-bubble">
-        {isUser ? message.content : <MarkdownContent content={message.content} />}
+        {isUser ? displayContent : <MarkdownContent content={displayContent} />}
       </div>
 
       {!isUser && showToolDebug && toolCalls.length > 0 && (

@@ -1,17 +1,43 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { FoodResultCard } from '../components/FoodResultCard';
 import { MenuItemCard } from '../components/MenuItemCard';
 import { RestaurantCard } from '../components/RestaurantCard';
 import { useApp } from '../context/AppContext';
 import { api } from '../services/api';
+
+function mapFoodMatchToCardItem(match) {
+  const rest = match.restaurant || {};
+  const item = match.item || {};
+  return {
+    restaurant_id: rest.id,
+    restaurant_name: rest.name,
+    restaurant_is_open: rest.is_open,
+    restaurant_is_available: rest.is_available,
+    restaurant_rating: rest.rating,
+    restaurant_delivery_time: rest.delivery_time ?? rest.estimated_eta_minutes ?? null,
+    restaurant_location: rest.location || rest.city || '',
+    menu_item_id: item.id,
+    name: item.name,
+    description: item.description,
+    category: item.category,
+    price: item.price,
+    is_vegetarian: item.is_vegetarian,
+    veg_type: item.veg_type,
+    is_available: item.is_available,
+  };
+}
 
 export function RestaurantsPage() {
   const navigate = useNavigate();
   const { addItemDirectly, sendMessage, cartError, setCartError } = useApp();
 
   const [restaurants, setRestaurants] = useState([]);
+  const [dishResults, setDishResults] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [dishError, setDishError] = useState(null);
+  const [hasActiveDishQuery, setHasActiveDishQuery] = useState(false);
 
   const [search, setSearch] = useState('');
   const [cuisine, setCuisine] = useState('');
@@ -21,69 +47,198 @@ export function RestaurantsPage() {
   const [minRating, setMinRating] = useState('');
   const [maxEta, setMaxEta] = useState('');
 
+  // Dedicated restaurant menu view state
   const [selectedRestaurant, setSelectedRestaurant] = useState(null);
   const [menuItems, setMenuItems] = useState([]);
   const [menuLoading, setMenuLoading] = useState(false);
+  const [menuError, setMenuError] = useState(null);
+  const [menuVegType, setMenuVegType] = useState('');
+  const [menuJainOnly, setMenuJainOnly] = useState(false);
+  const [menuMaxPrice, setMenuMaxPrice] = useState('');
+  const [menuMaxSpice, setMenuMaxSpice] = useState('');
+  const [menuAvailableOnly, setMenuAvailableOnly] = useState(false);
   const [addingItemId, setAddingItemId] = useState(null);
   const [addFeedback, setAddFeedback] = useState(null);
 
-  const loadRestaurants = useCallback(async (filters = {}) => {
-    setLoading(true);
+  const searchRequestIdRef = useRef(0);
+  const menuRequestIdRef = useRef(0);
+
+  const runSearch = useCallback(async (filters = {}) => {
+    const reqId = ++searchRequestIdRef.current;
+    const trimmedQuery = (filters.search || '').trim();
+
+    // Clear stale results, menus, and errors immediately on new search
+    setSelectedRestaurant(null);
+    setMenuItems([]);
+    setMenuError(null);
+    setAddFeedback(null);
+    setCartError(null);
+    setRestaurants([]);
+    setDishResults([]);
     setError(null);
+    setDishError(null);
+    setLoading(true);
+    setHasActiveDishQuery(Boolean(trimmedQuery));
+
+    const commonParams = {
+      cuisine: (filters.cuisine || '').trim(),
+      city: (filters.city || '').trim(),
+      isVegetarian: filters.isVegetarian ?? null,
+      maxPrice:
+        filters.maxPrice !== '' && filters.maxPrice != null ? Number(filters.maxPrice) : null,
+      minRating:
+        filters.minRating !== '' && filters.minRating != null ? Number(filters.minRating) : null,
+      maxEta: filters.maxEta !== '' && filters.maxEta != null ? Number(filters.maxEta) : null,
+    };
+
     try {
-      const data = await api.listRestaurants(filters);
-      setRestaurants(Array.isArray(data) ? data : []);
+      if (!trimmedQuery) {
+        const restData = await api.listRestaurants(commonParams);
+        if (searchRequestIdRef.current !== reqId) return;
+        setRestaurants(Array.isArray(restData) ? restData : []);
+      } else {
+        const [restOutcome, dishOutcome] = await Promise.allSettled([
+          api.listRestaurants({ ...commonParams, search: trimmedQuery }),
+          api.searchFoodItems({ ...commonParams, query: trimmedQuery }),
+        ]);
+        if (searchRequestIdRef.current !== reqId) return;
+
+        if (restOutcome.status === 'fulfilled') {
+          setRestaurants(Array.isArray(restOutcome.value) ? restOutcome.value : []);
+        } else {
+          setError(
+            restOutcome.reason instanceof Error
+              ? restOutcome.reason.message
+              : 'Unable to load restaurants.'
+          );
+        }
+
+        if (dishOutcome.status === 'fulfilled') {
+          const rawMatches = dishOutcome.value?.results;
+          setDishResults(Array.isArray(rawMatches) ? rawMatches : []);
+        } else {
+          setDishError(
+            dishOutcome.reason instanceof Error
+              ? dishOutcome.reason.message
+              : 'Unable to search dishes.'
+          );
+        }
+      }
     } catch (err) {
+      if (searchRequestIdRef.current !== reqId) return;
       setError(err instanceof Error ? err.message : 'Unable to load restaurants.');
     } finally {
-      setLoading(false);
+      if (searchRequestIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [setCartError]);
 
   useEffect(() => {
-    loadRestaurants();
-  }, [loadRestaurants]);
+    runSearch({});
+  }, [runSearch]);
+
+  const loadSelectedMenu = useCallback(async (restaurantId, overrides = {}) => {
+    const reqId = ++menuRequestIdRef.current;
+    setMenuLoading(true);
+    setMenuError(null);
+    setAddFeedback(null);
+    setCartError(null);
+
+    const effVegType = overrides.vegType !== undefined ? overrides.vegType : menuVegType;
+    const effJain = overrides.jainOnly !== undefined ? overrides.jainOnly : menuJainOnly;
+    const effMaxPrice = overrides.maxPrice !== undefined ? overrides.maxPrice : menuMaxPrice;
+    const effMaxSpice = overrides.maxSpice !== undefined ? overrides.maxSpice : menuMaxSpice;
+    const effAvail = overrides.availableOnly !== undefined ? overrides.availableOnly : menuAvailableOnly;
+
+    try {
+      const items = await api.getRestaurantMenu(restaurantId, {
+        vegType: effVegType || '',
+        jainFriendly: effJain ? true : null,
+        maxPrice: effMaxPrice !== '' ? Number(effMaxPrice) : null,
+        maxSpiceLevel: effMaxSpice !== '' ? Number(effMaxSpice) : null,
+        isAvailable: effAvail ? true : null,
+      });
+      if (menuRequestIdRef.current !== reqId) return;
+      setMenuItems(Array.isArray(items) ? items : []);
+    } catch (err) {
+      if (menuRequestIdRef.current !== reqId) return;
+      setMenuError(err instanceof Error ? err.message : 'Failed to load restaurant menu.');
+      setMenuItems([]);
+    } finally {
+      if (menuRequestIdRef.current === reqId) {
+        setMenuLoading(false);
+      }
+    }
+  }, [menuAvailableOnly, menuJainOnly, menuMaxPrice, menuMaxSpice, menuVegType, setCartError]);
+
+  const openDedicatedMenu = useCallback(
+    async (restaurant) => {
+      const restId = restaurant.id ?? restaurant.restaurant_id;
+      if (!restId) return;
+      setSelectedRestaurant(restaurant);
+      setMenuVegType('');
+      setMenuJainOnly(false);
+      setMenuMaxPrice('');
+      setMenuMaxSpice('');
+      setMenuAvailableOnly(false);
+      await loadSelectedMenu(restId, {
+        vegType: '',
+        jainOnly: false,
+        maxPrice: '',
+        maxSpice: '',
+        availableOnly: false,
+      });
+    },
+    [loadSelectedMenu]
+  );
+
+  const handleOpenMenuById = useCallback(
+    async (restaurantId) => {
+      const known =
+        restaurants.find((r) => (r.id ?? r.restaurant_id) === restaurantId) ||
+        dishResults.find((m) => m.restaurant?.id === restaurantId)?.restaurant;
+      if (known) {
+        await openDedicatedMenu(known);
+        return;
+      }
+      try {
+        const detail = await api.getRestaurantDetails(restaurantId);
+        await openDedicatedMenu(detail);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to open restaurant menu.');
+      }
+    },
+    [dishResults, openDedicatedMenu, restaurants]
+  );
 
   const handleFilterSubmit = (e) => {
     e.preventDefault();
-    loadRestaurants({
-      search: search.trim(),
-      cuisine: cuisine.trim(),
-      city: city.trim(),
+    runSearch({
+      search,
+      cuisine,
+      city,
       isVegetarian: vegOnly ? true : null,
-      maxPrice: maxPrice !== '' ? Number(maxPrice) : null,
-      minRating: minRating !== '' ? Number(minRating) : null,
-      maxEta: maxEta !== '' ? Number(maxEta) : null,
+      maxPrice,
+      minRating,
+      maxEta,
     });
   };
 
-  const handleViewMenu = async (restaurant, restaurantId, vegFilter = vegOnly) => {
-    setSelectedRestaurant(restaurant);
-    setMenuLoading(true);
+  const handleReset = () => {
+    setSearch('');
+    setCuisine('');
+    setCity('');
+    setVegOnly(false);
+    setMaxPrice('');
+    setMinRating('');
+    setMaxEta('');
+    setSelectedRestaurant(null);
+    setMenuItems([]);
+    setMenuError(null);
     setAddFeedback(null);
     setCartError(null);
-    try {
-      const items = await api.getRestaurantMenu(restaurantId, {
-        isVegetarian: vegFilter ? true : null,
-      });
-      setMenuItems(Array.isArray(items) ? items : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load restaurant menu.');
-    } finally {
-      setMenuLoading(false);
-    }
-  };
-
-  const handleVegToggle = () => {
-    const nextVeg = !vegOnly;
-    setVegOnly(nextVeg);
-    if (selectedRestaurant) {
-      handleViewMenu(
-        selectedRestaurant,
-        selectedRestaurant.id ?? selectedRestaurant.restaurant_id,
-        nextVeg
-      );
-    }
+    runSearch({});
   };
 
   const handleAskForMenu = async (restaurant) => {
@@ -91,22 +246,198 @@ export function RestaurantsPage() {
     await sendMessage(`Show me the menu of ${restaurant.name}`);
   };
 
-  const handleDirectAdd = async (menuItemId) => {
+  const handleDirectAdd = async (menuItemId, quantity = 1) => {
     setAddingItemId(menuItemId);
     setAddFeedback(null);
-    const res = await addItemDirectly(menuItemId, 1);
+    const res = await addItemDirectly(menuItemId, quantity);
     setAddingItemId(null);
-    if (res.ok) {
+    if (res?.ok) {
       setAddFeedback({ type: 'success', text: 'Added item to cart.' });
-    } else {
+    } else if (res?.error) {
       setAddFeedback({ type: 'error', text: res.error });
     }
+    return res;
   };
 
   const handleAskGenieAdd = async (item, restaurantName) => {
     navigate('/');
     await sendMessage(`Add 1 ${item.name} from ${restaurantName} to my cart`);
   };
+
+  const hasAnyFilter = Boolean(search || cuisine || city || maxPrice || minRating || maxEta || vegOnly);
+  const selectedRestOpen =
+    selectedRestaurant &&
+    selectedRestaurant.is_open !== false &&
+    selectedRestaurant.is_available !== false;
+  const bothEmpty =
+    !loading && !error && !dishError && restaurants.length === 0 && dishResults.length === 0;
+
+  // Dedicated Restaurant Menu View (replaces discovery grid at top of page)
+  if (selectedRestaurant) {
+    const selectedId = selectedRestaurant.id ?? selectedRestaurant.restaurant_id;
+    return (
+      <div className="page-scroll">
+        <div className="page-container">
+          <div style={{ marginBottom: 14 }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                menuRequestIdRef.current += 1;
+                setSelectedRestaurant(null);
+                setMenuItems([]);
+                setMenuError(null);
+                setAddFeedback(null);
+              }}
+            >
+              ← Back to Restaurants
+            </button>
+          </div>
+
+          <section aria-label="Selected restaurant menu">
+            <div className="card card-body" style={{ marginBottom: 16 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div>
+                  <h1 className="page-title" style={{ marginBottom: 4 }}>
+                    {selectedRestaurant.name}
+                  </h1>
+                  <p className="page-subtitle" style={{ margin: 0 }}>
+                    {selectedRestaurant.cuisine_type || selectedRestaurant.cuisine} ·{' '}
+                    {selectedRestaurant.city || selectedRestaurant.location}
+                    {selectedRestaurant.rating != null
+                      ? ` · ★ ${Number(selectedRestaurant.rating).toFixed(1)}`
+                      : ''}
+                  </p>
+                </div>
+                <span className={`avail-badge ${selectedRestOpen ? 'open' : 'closed'}`}>
+                  {selectedRestOpen ? 'Open' : 'Unavailable'}
+                </span>
+              </div>
+              {selectedRestaurant.description && (
+                <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+                  {selectedRestaurant.description}
+                </p>
+              )}
+            </div>
+
+            <form
+              className="filter-bar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                loadSelectedMenu(selectedId);
+              }}
+            >
+              <select
+                aria-label="Filter menu by dietary type"
+                className="text-input"
+                style={{ maxWidth: 160 }}
+                value={menuVegType}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setMenuVegType(val);
+                  loadSelectedMenu(selectedId, { vegType: val });
+                }}
+              >
+                <option value="">All Dietary Types</option>
+                <option value="veg">Veg Only</option>
+                <option value="egg">Eggetarian</option>
+                <option value="nonveg">Non-Veg</option>
+              </select>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+                <input
+                  type="checkbox"
+                  checked={menuJainOnly}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setMenuJainOnly(checked);
+                    loadSelectedMenu(selectedId, { jainOnly: checked });
+                  }}
+                />
+                Jain-friendly
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+                <input
+                  type="checkbox"
+                  checked={menuAvailableOnly}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setMenuAvailableOnly(checked);
+                    loadSelectedMenu(selectedId, { availableOnly: checked });
+                  }}
+                />
+                Available only
+              </label>
+              <input
+                type="number"
+                min="0"
+                className="text-input"
+                style={{ maxWidth: 120 }}
+                placeholder="Max ₹"
+                aria-label="Menu maximum price"
+                value={menuMaxPrice}
+                onChange={(e) => setMenuMaxPrice(e.target.value)}
+              />
+              <input
+                type="number"
+                min="0"
+                max="5"
+                className="text-input"
+                style={{ maxWidth: 125 }}
+                placeholder="Max spice (0-5)"
+                aria-label="Menu maximum spice level"
+                value={menuMaxSpice}
+                onChange={(e) => setMenuMaxSpice(e.target.value)}
+              />
+              <button type="submit" className="btn-primary">
+                Apply
+              </button>
+            </form>
+
+            {(menuError || addFeedback || cartError) && (
+              <div
+                className={`alert ${addFeedback?.type === 'success' ? 'success' : 'error'}`}
+                role="alert"
+                style={{ marginBottom: 14 }}
+              >
+                {menuError || addFeedback?.text || cartError}
+              </div>
+            )}
+
+            {menuLoading ? (
+              <div className="card card-body">Loading menu items...</div>
+            ) : menuItems.length === 0 ? (
+              <div className="empty-state">
+                <h3>No matching menu items</h3>
+                <p style={{ margin: '6px 0 0' }}>Try adjusting your menu filters.</p>
+              </div>
+            ) : (
+              <div className="grid-cards">
+                {menuItems.map((item) => (
+                  <MenuItemCard
+                    key={item.id}
+                    item={item}
+                    restaurantName={selectedRestaurant.name}
+                    disabled={!selectedRestOpen}
+                    adding={addingItemId === item.id}
+                    onDirectAdd={(id) => handleDirectAdd(id, 1)}
+                    onAskGenieAdd={handleAskGenieAdd}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="page-scroll">
@@ -115,7 +446,7 @@ export function RestaurantsPage() {
           <div>
             <h1 className="page-title">Discover Restaurants</h1>
             <p className="page-subtitle">
-              Live restaurant catalog from Twiggy Commerce Backend
+              Search restaurants and individual dishes from the Twiggy catalog
             </p>
           </div>
         </div>
@@ -126,18 +457,18 @@ export function RestaurantsPage() {
             name="search"
             type="text"
             className="text-input"
-            style={{ maxWidth: 260 }}
-            placeholder="Search name or dishes..."
+            style={{ maxWidth: 250 }}
+            placeholder="Search restaurants or dishes..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            aria-label="Search restaurants"
+            aria-label="Search restaurants or dishes"
           />
           <input
             id="restaurant-cuisine-input"
             name="cuisine"
             type="text"
             className="text-input"
-            style={{ maxWidth: 180 }}
+            style={{ maxWidth: 170 }}
             placeholder="Cuisine (e.g. South Indian)"
             value={cuisine}
             onChange={(e) => setCuisine(e.target.value)}
@@ -148,19 +479,28 @@ export function RestaurantsPage() {
             name="city"
             type="text"
             className="text-input"
-            style={{ maxWidth: 145 }}
+            style={{ maxWidth: 140 }}
             placeholder="City (e.g. Bengaluru)"
             value={city}
             onChange={(e) => setCity(e.target.value)}
             aria-label="Filter by city"
           />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+            <input
+              type="checkbox"
+              checked={vegOnly}
+              onChange={(e) => setVegOnly(e.target.checked)}
+              aria-label="Vegetarian only"
+            />
+            Veg only
+          </label>
           <input
             id="restaurant-max-price-input"
             name="maxPrice"
             type="number"
             min="0"
             className="text-input"
-            style={{ maxWidth: 120 }}
+            style={{ maxWidth: 110 }}
             placeholder="Max ₹"
             value={maxPrice}
             onChange={(e) => setMaxPrice(e.target.value)}
@@ -174,7 +514,7 @@ export function RestaurantsPage() {
             max="5"
             step="0.1"
             className="text-input"
-            style={{ maxWidth: 120 }}
+            style={{ maxWidth: 110 }}
             placeholder="Min ★"
             value={minRating}
             onChange={(e) => setMinRating(e.target.value)}
@@ -195,111 +535,87 @@ export function RestaurantsPage() {
           <button type="submit" className="btn-primary">
             Search
           </button>
-          {(search || cuisine || city || maxPrice || minRating || maxEta || vegOnly) && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => {
-                setSearch('');
-                setCuisine('');
-                setCity('');
-                setMaxPrice('');
-                setMinRating('');
-                setMaxEta('');
-                setVegOnly(false);
-                loadRestaurants({});
-              }}
-            >
+          {hasAnyFilter && (
+            <button type="button" className="btn-secondary" onClick={handleReset}>
               Reset
             </button>
           )}
         </form>
 
         {error && (
-          <div className="alert error" style={{ marginBottom: 16 }}>
-            {error}
+          <div className="alert error" role="alert" style={{ marginBottom: 14 }}>
+            Restaurant search error: {error}
+          </div>
+        )}
+        {dishError && (
+          <div className="alert error" role="alert" style={{ marginBottom: 14 }}>
+            Dish search error: {dishError}
+          </div>
+        )}
+        {addFeedback && (
+          <div
+            className={`alert ${addFeedback.type === 'success' ? 'success' : 'error'}`}
+            role="status"
+            style={{ marginBottom: 14 }}
+          >
+            {addFeedback.text}
           </div>
         )}
 
         {loading ? (
-          <div className="card card-body">Loading restaurants...</div>
-        ) : restaurants.length === 0 ? (
+          <div className="card card-body">Searching restaurants and dishes...</div>
+        ) : bothEmpty ? (
           <div className="empty-state">
-            <h3>No restaurants found</h3>
+            <h3>
+              {hasActiveDishQuery
+                ? 'No matching restaurants or dishes found'
+                : 'No restaurants found'}
+            </h3>
             <p style={{ margin: '6px 0 0' }}>Try clearing or broadening your search filters.</p>
           </div>
         ) : (
-          <div className="grid-cards">
-            {restaurants.map((rest) => (
-              <RestaurantCard
-                key={rest.id}
-                restaurant={rest}
-                onViewMenu={(r, id) => handleViewMenu(r, id)}
-                onAskForMenu={(r) => handleAskForMenu(r)}
-              />
-            ))}
-          </div>
-        )}
-
-        {selectedRestaurant && (
-          <section style={{ marginTop: 28 }} aria-label="Selected restaurant menu">
-            <div className="page-header" style={{ marginBottom: 12 }}>
-              <div>
-                <h2 className="page-title" style={{ fontSize: '1.25rem' }}>
-                  {selectedRestaurant.name} — Menu
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 26 }}>
+            {dishResults.length > 0 && (
+              <section aria-label="Matching dishes">
+                <h2 className="page-title" style={{ fontSize: '1.15rem', marginBottom: 12 }}>
+                  Matching Dishes ({dishResults.length})
                 </h2>
-                <p className="page-subtitle">
-                  {selectedRestaurant.cuisine_type} · {selectedRestaurant.location}
-                </p>
-              </div>
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button
-                  type="button"
-                  className={vegOnly ? 'btn-primary' : 'btn-secondary'}
-                  onClick={handleVegToggle}
-                >
-                  {vegOnly ? 'Showing Veg Only' : 'Filter Vegetarian'}
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setSelectedRestaurant(null)}
-                >
-                  Close Menu
-                </button>
-              </div>
-            </div>
-
-            {(addFeedback || cartError) && (
-              <div
-                className={`alert ${addFeedback?.type === 'success' ? 'success' : 'error'}`}
-                style={{ marginBottom: 14 }}
-              >
-                {addFeedback?.text || cartError}
-              </div>
+                <div className="grid-cards">
+                  {dishResults.map((match) => {
+                    const cardItem = mapFoodMatchToCardItem(match);
+                    return (
+                      <FoodResultCard
+                        key={`${cardItem.restaurant_id}-${cardItem.menu_item_id}`}
+                        item={cardItem}
+                        onDirectAdd={handleDirectAdd}
+                        onOpenRestaurantMenu={handleOpenMenuById}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
             )}
 
-            {menuLoading ? (
-              <div className="card card-body">Loading menu items...</div>
-            ) : menuItems.length === 0 ? (
-              <div className="empty-state">
-                <h3>No matching menu items</h3>
-              </div>
-            ) : (
-              <div className="grid-cards">
-                {menuItems.map((item) => (
-                  <MenuItemCard
-                    key={item.id}
-                    item={item}
-                    restaurantName={selectedRestaurant.name}
-                    adding={addingItemId === item.id}
-                    onDirectAdd={handleDirectAdd}
-                    onAskGenieAdd={handleAskGenieAdd}
-                  />
-                ))}
-              </div>
+            {restaurants.length > 0 && (
+              <section aria-label="Matching restaurants">
+                {hasActiveDishQuery && (
+                  <h2 className="page-title" style={{ fontSize: '1.15rem', marginBottom: 12 }}>
+                    Restaurants ({restaurants.length})
+                  </h2>
+                )}
+                <div className="grid-cards">
+                  {restaurants.map((rest) => (
+                    <RestaurantCard
+                      key={rest.id}
+                      restaurant={rest}
+                      onViewMenu={(r) => openDedicatedMenu(r)}
+                      onAskForMenu={(r) => handleAskForMenu(r)}
+                    />
+                  ))}
+                </div>
+              </section>
             )}
-          </section>
+          </div>
         )}
       </div>
     </div>

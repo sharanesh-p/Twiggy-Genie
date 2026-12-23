@@ -2,13 +2,28 @@ import React, { useState } from 'react';
 import { formatINR } from '../utils/formatters';
 import { ClockIcon, DietaryDot, StarIcon } from './Icons';
 
-export function FoodResultCard({ item, onDirectAdd, disabled = false }) {
+export function FoodResultCard({
+  item,
+  onDirectAdd,
+  onOpenRestaurantMenu,
+  disabled = false,
+}) {
   const [adding, setAdding] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
-  const restaurantAvailable = item.restaurant_is_available !== false;
+  const restaurantOpen = item.restaurant_is_open !== false;
+  const restaurantAvailable = item.restaurant_is_available !== false && restaurantOpen;
   const itemAvailable = Boolean(item.is_available);
   const canOrder = restaurantAvailable && itemAvailable && !disabled;
+
+  const vegTypeLabel =
+    item.veg_type === 'egg'
+      ? 'Egg'
+      : item.veg_type === 'nonveg'
+        ? 'Non-Veg'
+        : item.is_vegetarian
+          ? 'Veg'
+          : null;
 
   const handleAddClick = async () => {
     if (!canOrder || !onDirectAdd) return;
@@ -60,18 +75,27 @@ export function FoodResultCard({ item, onDirectAdd, disabled = false }) {
       <div className="food-card-body">
         <div className="menu-card-top">
           <div className="menu-card-title-row">
-            <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} />
+            <DietaryDot isVegetarian={item.veg_type ? item.veg_type === 'veg' : Boolean(item.is_vegetarian)} />
             <div>
               <h4 className="card-title food-item-title">{item.name}</h4>
-              {item.category && (
-                <span className="food-item-category">{item.category}</span>
-              )}
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {item.category && (
+                  <span className="food-item-category">{item.category}</span>
+                )}
+                {vegTypeLabel && (
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {vegTypeLabel}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
           <span className="price-tag">{formatINR(item.price)}</span>
         </div>
 
-        <p className="card-desc food-item-desc">{item.description}</p>
+        {item.description && (
+          <p className="card-desc food-item-desc">{item.description}</p>
+        )}
 
         {feedback && (
           <div
@@ -82,19 +106,31 @@ export function FoodResultCard({ item, onDirectAdd, disabled = false }) {
           </div>
         )}
 
-        <div className="food-card-footer">
+        <div className="food-card-footer" style={{ flexWrap: 'wrap', gap: 8 }}>
           <span className={`avail-badge ${itemAvailable ? 'open' : 'closed'}`}>
             {itemAvailable ? 'In Stock' : 'Out of Stock'}
           </span>
 
-          <button
-            type="button"
-            className="btn-primary food-add-btn"
-            disabled={!canOrder || adding}
-            onClick={handleAddClick}
-          >
-            {buttonLabel}
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {onOpenRestaurantMenu && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '6px 10px', fontSize: '0.78rem' }}
+                onClick={() => onOpenRestaurantMenu(item.restaurant_id)}
+              >
+                View Menu
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-primary food-add-btn"
+              disabled={!canOrder || adding}
+              onClick={handleAddClick}
+            >
+              {buttonLabel}
+            </button>
+          </div>
         </div>
       </div>
     </article>

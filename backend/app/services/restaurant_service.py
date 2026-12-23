@@ -502,13 +502,24 @@ def search_food_items(
     query: str,
     cuisine: str | None = None,
     location: str | None = None,
+    city: str | None = None,
     is_vegetarian: bool | None = None,
+    veg_type: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_rating: float | None = None,
+    max_eta: int | None = None,
+    origin_lat: float | None = None,
+    origin_lng: float | None = None,
 ) -> list[FoodMatch]:
-    """Search menu items relevant to a natural-language food query and sort by availability."""
+    """Search menu items relevant to a food query with full restaurant/dish filtering and ETA."""
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValidationDomainError("min_price must not exceed max_price.")
+
     dietary_from_query, query_tokens = _extract_dietary_and_tokens(query)
     effective_veg = is_vegetarian if is_vegetarian is not None else dietary_from_query
 
-    if not query_tokens and effective_veg is None:
+    if not query_tokens and effective_veg is None and veg_type is None:
         return []
 
     stmt = (
@@ -516,11 +527,33 @@ def search_food_items(
         .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
     )
     if cuisine:
-        stmt = stmt.where(Restaurant.cuisine_type.ilike(f"%{cuisine.strip()}%"))
-    if location:
-        stmt = stmt.where(Restaurant.location.ilike(f"%{location.strip()}%"))
-    if effective_veg is not None:
-        stmt = stmt.where(MenuItem.is_vegetarian.is_(effective_veg))
+        term_c = f"%{cuisine.strip()}%"
+        stmt = stmt.where(
+            or_(Restaurant.cuisine_type.ilike(term_c), Restaurant.cuisine.ilike(term_c))
+        )
+    effective_location = city or location
+    if effective_location:
+        term_l = f"%{effective_location.strip()}%"
+        stmt = stmt.where(
+            or_(Restaurant.location.ilike(term_l), Restaurant.city.ilike(term_l))
+        )
+    if veg_type is not None:
+        vt = veg_type.strip().lower()
+        if vt == "eggetarian":
+            vt = "egg"
+        if vt not in {"veg", "egg", "nonveg"}:
+            raise ValidationDomainError("veg_type must be one of: veg, egg, eggetarian, nonveg.")
+        stmt = stmt.where(MenuItem.veg_type == vt)
+    elif effective_veg is not None:
+        stmt = stmt.where(
+            MenuItem.veg_type == "veg" if effective_veg else MenuItem.veg_type != "veg"
+        )
+    if min_price is not None:
+        stmt = stmt.where(MenuItem.price >= min_price)
+    if max_price is not None:
+        stmt = stmt.where(MenuItem.price <= max_price)
+    if min_rating is not None:
+        stmt = stmt.where(Restaurant.rating >= min_rating)
 
     rows = db.execute(stmt).all()
 
@@ -533,7 +566,6 @@ def search_food_items(
     matches: list[FoodMatch] = []
     for item, restaurant in rows:
         if not query_tokens:
-            # Pure dietary query like "vegetarian"
             matches.append(FoodMatch(restaurant=restaurant, item=item, relevance_score=1.0))
             continue
 
@@ -541,8 +573,7 @@ def search_food_items(
         if score > 0:
             matches.append(FoodMatch(restaurant=restaurant, item=item, relevance_score=score))
 
-    # If some items matched ALL query tokens (e.g. "fried rice" -> "Burnt Garlic Fried Rice"),
-    # drop weaker partial matches (like "Subz Dum Biryani" that only matched "rice")
+    # If some items matched ALL query tokens, drop weaker partial matches
     if len(query_tokens) >= 2 and matches:
         full_matches = [
             m
@@ -560,9 +591,30 @@ def search_food_items(
         if full_matches:
             matches = full_matches
 
-    # Sort: available restaurants first -> in-stock items first -> relevance -> rating -> item id
+    if max_eta is not None and matches:
+        city_centers = compute_city_centers(db)
+        eta_filtered: list[FoodMatch] = []
+        for m in matches:
+            if m.item.prep_minutes is None and m.restaurant.delivery_time is not None:
+                eta_min = int(m.restaurant.delivery_time)
+            else:
+                est = estimate_delivery_eta(
+                    m.restaurant,
+                    prep_minutes=m.item.prep_minutes if m.item.prep_minutes is not None else 0,
+                    origin_lat=origin_lat,
+                    origin_lng=origin_lng,
+                    city_centers=city_centers,
+                )
+                eta_min = est.estimated_eta_minutes
+            if eta_min is not None and eta_min <= max_eta:
+                eta_filtered.append(m)
+        matches = eta_filtered
+
+    # Sort: genuinely open & available restaurants first -> in-stock items first -> relevance -> rating -> item id
     matches.sort(
         key=lambda m: (
+            not (m.restaurant.is_open and m.restaurant.is_available),
+            not m.restaurant.is_open,
             not m.restaurant.is_available,
             not m.item.is_available,
             -m.relevance_score,

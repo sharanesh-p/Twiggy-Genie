@@ -118,3 +118,42 @@ def test_food_search_sorts_available_restaurants_and_in_stock_items_first(
     all_rests = client.get("/api/restaurants").json()
     avail_flags = [r["is_available"] for r in all_rests]
     assert avail_flags == sorted(avail_flags, reverse=True)
+
+
+def test_food_search_extended_filters_exclude_egg_from_strict_veg(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    open_rest = db_session.query(Restaurant).filter_by(name="Wok & Dragon").one()
+    db_session.add(
+        MenuItem(
+            restaurant_id=open_rest.id,
+            name="Egg Hakka Noodles",
+            description="Stir-fried egg noodles.",
+            category="Noodles",
+            veg_type="egg",
+            is_vegetarian=False,
+            price=230.0,
+            prep_minutes=14,
+            is_available=True,
+        )
+    )
+    db_session.commit()
+
+    # Strict vegetarian MUST exclude egg noodles
+    veg_resp = client.get(
+        "/api/restaurants/food-search",
+        params={"query": "hakka noodles", "is_vegetarian": True, "max_price": 260},
+    )
+    assert veg_resp.status_code == 200
+    veg_items = [r["item"] for r in veg_resp.json()["results"]]
+    assert len(veg_items) >= 1
+    assert all(i["veg_type"] == "veg" and i["price"] <= 260 for i in veg_items)
+
+    # Eggetarian/egg filter returns ONLY Egg Hakka Noodles
+    egg_resp = client.get(
+        "/api/restaurants/food-search",
+        params={"query": "hakka noodles", "veg_type": "eggetarian"},
+    )
+    assert egg_resp.status_code == 200
+    assert [r["item"]["name"] for r in egg_resp.json()["results"]] == ["Egg Hakka Noodles"]

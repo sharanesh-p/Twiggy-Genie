@@ -82,8 +82,16 @@ def list_restaurants(
 def search_food_items(
     query: str = Query(..., min_length=1, max_length=150, description="Dish or food item search query"),
     cuisine: str | None = Query(default=None, description="Optional cuisine filter"),
-    location: str | None = Query(default=None, description="Optional location filter"),
-    is_vegetarian: bool | None = Query(default=None, description="Optional vegetarian filter"),
+    location: str | None = Query(default=None, description="Optional location/city filter"),
+    city: str | None = Query(default=None, description="Optional city filter (alias for location)"),
+    is_vegetarian: bool | None = Query(default=None, description="Strict vegetarian filter (excludes egg/nonveg)"),
+    veg_type: str | None = Query(default=None, description="Dietary type: veg, egg/eggetarian, nonveg"),
+    min_price: float | None = Query(default=None, ge=0, description="Minimum dish price (INR)"),
+    max_price: float | None = Query(default=None, ge=0, description="Maximum dish price (INR)"),
+    min_rating: float | None = Query(default=None, ge=0, le=5, description="Minimum restaurant rating"),
+    max_eta: int | None = Query(default=None, gt=0, description="Maximum approximate ETA in minutes"),
+    origin_lat: float | None = Query(default=None, ge=-90, le=90, description="Optional customer latitude"),
+    origin_lng: float | None = Query(default=None, ge=-180, le=180, description="Optional customer longitude"),
     db: Session = Depends(get_db),
 ) -> FoodSearchResponse:
     matches = restaurant_service.search_food_items(
@@ -91,7 +99,15 @@ def search_food_items(
         query=query,
         cuisine=cuisine,
         location=location,
+        city=city,
         is_vegetarian=is_vegetarian,
+        veg_type=veg_type,
+        min_price=min_price,
+        max_price=max_price,
+        min_rating=min_rating,
+        max_eta=max_eta,
+        origin_lat=origin_lat,
+        origin_lng=origin_lng,
     )
     results = [
         FoodSearchMatchResponse(
