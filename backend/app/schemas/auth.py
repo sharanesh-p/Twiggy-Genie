@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-DietType = Literal["veg", "nonveg", "jain"]
+DietType = Literal["veg", "nonveg", "jain", "eggetarian"]
 
 _EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -164,3 +164,9 @@ class AuthTokenResponse(BaseModel):
     access_token: str
     token_type: str = "Bearer"
     user: UserProfileResponse
+
+
+class EvalTokenResponse(BaseModel):
+    """Exact competition evaluation-token response contract."""
+
+    token: str

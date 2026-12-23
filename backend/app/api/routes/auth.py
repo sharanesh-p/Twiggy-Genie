@@ -9,6 +9,7 @@ from app.models.entities import User
 from app.schemas.auth import (
     AuthTokenResponse,
     EvalTokenRequest,
+    EvalTokenResponse,
     LoginRequest,
     RegisterRequest,
     UpdateProfileRequest,
@@ -129,20 +130,17 @@ def update_user_profile_by_id(
 
 @router.post(
     "/eval/token",
-    response_model=AuthTokenResponse,
+    response_model=EvalTokenResponse,
     summary="Issue a fresh evaluation user and Bearer token",
     description=(
         "Competition evaluation endpoint that creates a brand-new user with the supplied "
-        "diet, allergen, city, and budget profile and returns a verifiable Bearer JWT."
+        "diet, allergen, city, and budget profile and returns a verifiable Bearer JWT "
+        "under the exact key `token`."
     ),
 )
 def issue_eval_token(
     payload: EvalTokenRequest,
     db: Session = Depends(get_db),
-) -> AuthTokenResponse:
-    user, token = auth_service.create_eval_user_and_token(db, payload)
-    return AuthTokenResponse(
-        access_token=token,
-        token_type="Bearer",
-        user=UserProfileResponse.model_validate(user),
-    )
+) -> EvalTokenResponse:
+    _user, token = auth_service.create_eval_user_and_token(db, payload)
+    return EvalTokenResponse(token=token)

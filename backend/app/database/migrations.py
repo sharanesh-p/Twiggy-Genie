@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 MIGRATION_VERSION_001 = "001_official_dataset_schema"
 MIGRATION_VERSION_002 = "002_sqlite_remove_legacy_constraints"
 MIGRATION_VERSION_003 = "003_user_auth_profiles"
+MIGRATION_VERSION_004 = "004_add_eggetarian_diet"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -338,6 +339,100 @@ def _apply_003_user_auth_profiles(engine: Engine) -> None:
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_city ON users (city)"))
 
 
+def _apply_004_add_eggetarian_diet(engine: Engine) -> None:
+    """Safely update ck_user_diet to allow veg, nonveg, jain, and eggetarian."""
+    inspector = inspect(engine)
+    if "users" not in set(inspector.get_table_names()):
+        return
+
+    dialect = engine.dialect.name
+    if dialect == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE users DROP CONSTRAINT IF EXISTS ck_user_diet"))
+            conn.execute(
+                text(
+                    "ALTER TABLE users ADD CONSTRAINT ck_user_diet "
+                    "CHECK (diet IN ('veg', 'nonveg', 'jain', 'eggetarian'))"
+                )
+            )
+        return
+
+    if dialect != "sqlite":
+        return
+
+    with engine.connect() as probe_conn:
+        table_sql = probe_conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+        ).scalar()
+    if table_sql and "eggetarian" in table_sql.lower():
+        return
+
+    raw_conn = engine.raw_connection()
+    try:
+        cursor = raw_conn.cursor()
+        # Must be toggled outside an active transaction in SQLite
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute("BEGIN")
+        try:
+            cursor.execute(
+                """
+                CREATE TABLE users_new (
+                    id INTEGER NOT NULL PRIMARY KEY,
+                    user_id VARCHAR(100) NOT NULL UNIQUE,
+                    email VARCHAR(255) UNIQUE,
+                    password_hash VARCHAR(255),
+                    delivery_address VARCHAR(300),
+                    city VARCHAR(100) NOT NULL DEFAULT '',
+                    diet VARCHAR(20) NOT NULL DEFAULT 'veg',
+                    allergens JSON NOT NULL DEFAULT '[]',
+                    default_budget NUMERIC(10, 2),
+                    is_eval BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMP NOT NULL,
+                    updated_at TIMESTAMP NOT NULL,
+                    CONSTRAINT ck_user_diet CHECK (diet IN ('veg', 'nonveg', 'jain', 'eggetarian')),
+                    CONSTRAINT ck_user_default_budget_positive
+                        CHECK (default_budget IS NULL OR default_budget > 0)
+                )
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO users_new (
+                    id, user_id, email, password_hash, delivery_address,
+                    city, diet, allergens, default_budget, is_eval,
+                    created_at, updated_at
+                )
+                SELECT
+                    id, user_id, email, password_hash, delivery_address,
+                    city, diet, allergens, default_budget, is_eval,
+                    created_at, updated_at
+                FROM users
+                """
+            )
+            cursor.execute("DROP TABLE users")
+            cursor.execute("ALTER TABLE users_new RENAME TO users")
+            cursor.execute("CREATE INDEX IF NOT EXISTS ix_users_id ON users (id)")
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_user_id ON users (user_id)"
+            )
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS ix_users_city ON users (city)")
+
+            fk_violations = cursor.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_violations:
+                raise RuntimeError(f"SQLite foreign key check failed after users rebuild: {fk_violations}")
+
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        finally:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.close()
+    finally:
+        raw_conn.close()
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -353,6 +448,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_003,
         "Create users table for authentication and customer profiles",
         _apply_003_user_auth_profiles,
+    ),
+    (
+        MIGRATION_VERSION_004,
+        "Update ck_user_diet CHECK constraint to support eggetarian",
+        _apply_004_add_eggetarian_diet,
     ),
 ]
 

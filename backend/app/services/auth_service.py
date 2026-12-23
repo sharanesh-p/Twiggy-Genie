@@ -72,7 +72,10 @@ def decode_and_verify_token(
     *,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Verify a JWT bearer token signature and expiration; reusable by FastAPI and MCP."""
+    """Verify a JWT access bearer token signature, expiration, subject, and token_type.
+
+    Reusable by both FastAPI dependencies and future MCP bearer-token authentication.
+    """
     cfg = settings or get_settings()
     cleaned = token.strip()
     if not cleaned:
@@ -82,7 +85,7 @@ def decode_and_verify_token(
             cleaned,
             cfg.resolved_jwt_secret(),
             algorithms=[cfg.jwt_algorithm],
-            options={"require": ["sub", "exp"]},
+            options={"require": ["sub", "exp", "token_type"]},
         )
     except ExpiredSignatureError as exc:
         raise UnauthorizedError("Authentication token has expired.") from exc
@@ -92,6 +95,10 @@ def decode_and_verify_token(
     sub = claims.get("sub")
     if not isinstance(sub, str) or not sub.strip():
         raise UnauthorizedError("Authentication token is missing a valid subject.")
+
+    token_type = claims.get("token_type")
+    if not isinstance(token_type, str) or token_type != "access":
+        raise UnauthorizedError("Invalid authentication token type.")
     return claims
 
 

@@ -307,7 +307,10 @@ class User(Base):
 
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("diet IN ('veg', 'nonveg', 'jain')", name="ck_user_diet"),
+        CheckConstraint(
+            "diet IN ('veg', 'nonveg', 'jain', 'eggetarian')",
+            name="ck_user_diet",
+        ),
         CheckConstraint(
             "default_budget IS NULL OR default_budget > 0",
             name="ck_user_default_budget_positive",

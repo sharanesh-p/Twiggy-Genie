@@ -1,18 +1,27 @@
-"""Automated tests for M1 authentication, Argon2id hashing, JWT validation, user profiles, and /api/eval/token."""
+"""Automated tests for M1 authentication, Argon2id hashing, JWT hardening, user profiles, and /api/eval/token."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import sys
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import jwt
+import pytest
 from sqlalchemy import create_engine, event, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app.database.migrations import MIGRATION_VERSION_003, apply_migrations  # noqa: E402
+from app.core.config import get_settings  # noqa: E402
+from app.core.exceptions import UnauthorizedError  # noqa: E402
+from app.database.migrations import (  # noqa: E402
+    MIGRATION_VERSION_003,
+    MIGRATION_VERSION_004,
+    apply_migrations,
+)
 from app.database.session import init_db  # noqa: E402
 from app.models.entities import MenuItem, Restaurant, User  # noqa: E402
 from app.services.auth_service import create_access_token, decode_and_verify_token  # noqa: E402
@@ -87,23 +96,90 @@ def test_login_success_and_invalid_password_rejection(client: TestClient) -> Non
     assert unknown_email.status_code == 401
 
 
-def test_jwt_verification_expired_and_invalid_tokens(client: TestClient) -> None:
+def test_jwt_verification_expired_invalid_signature_missing_sub_and_bad_token_type(
+    client: TestClient,
+) -> None:
+    cfg = get_settings()
     reg = client.post("/api/auth/register", json=_register_payload())
     token = reg.json()["access_token"]
     user_id = reg.json()["user"]["user_id"]
 
     claims = decode_and_verify_token(token)
     assert claims["sub"] == user_id
+    assert claims["token_type"] == "access"
     assert "exp" in claims
 
     # Missing token -> 401
     assert client.get("/api/users/me").status_code == 401
 
-    # Tampered / invalid token -> 401
+    # Malformed token -> 401
     assert (
         client.get(
             "/api/users/me",
             headers={"Authorization": "Bearer invalid.jwt.token"},
+        ).status_code
+        == 401
+    )
+
+    # Wrong signature -> 401
+    now = datetime.now(timezone.utc)
+    wrong_sig = jwt.encode(
+        {"sub": user_id, "exp": now + timedelta(minutes=15), "token_type": "access"},
+        "completely-different-signing-secret",
+        algorithm=cfg.jwt_algorithm,
+    )
+    assert (
+        client.get(
+            "/api/users/me",
+            headers={"Authorization": f"Bearer {wrong_sig}"},
+        ).status_code
+        == 401
+    )
+
+    # Missing token_type -> rejected
+    missing_type = jwt.encode(
+        {"sub": user_id, "exp": now + timedelta(minutes=15)},
+        cfg.resolved_jwt_secret(),
+        algorithm=cfg.jwt_algorithm,
+    )
+    with pytest.raises(UnauthorizedError):
+        decode_and_verify_token(missing_type)
+    assert (
+        client.get(
+            "/api/users/me",
+            headers={"Authorization": f"Bearer {missing_type}"},
+        ).status_code
+        == 401
+    )
+
+    # Wrong token_type (e.g. refresh) -> rejected
+    wrong_type = jwt.encode(
+        {"sub": user_id, "exp": now + timedelta(minutes=15), "token_type": "refresh"},
+        cfg.resolved_jwt_secret(),
+        algorithm=cfg.jwt_algorithm,
+    )
+    with pytest.raises(UnauthorizedError):
+        decode_and_verify_token(wrong_type)
+    assert (
+        client.get(
+            "/api/users/me",
+            headers={"Authorization": f"Bearer {wrong_type}"},
+        ).status_code
+        == 401
+    )
+
+    # Missing subject -> rejected
+    missing_sub = jwt.encode(
+        {"exp": now + timedelta(minutes=15), "token_type": "access"},
+        cfg.resolved_jwt_secret(),
+        algorithm=cfg.jwt_algorithm,
+    )
+    with pytest.raises(UnauthorizedError):
+        decode_and_verify_token(missing_sub)
+    assert (
+        client.get(
+            "/api/users/me",
+            headers={"Authorization": f"Bearer {missing_sub}"},
         ).status_code
         == 401
     )
@@ -130,7 +206,15 @@ def test_profile_retrieval_update_and_cross_user_prevention(client: TestClient) 
     assert me_resp.status_code == 200
     assert me_resp.json()["email"] == "alice@example.com"
 
-    # Update own profile
+    # Update own profile including eggetarian and jain
+    patch_egg = client.patch(
+        "/api/users/me",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"diet": "eggetarian"},
+    )
+    assert patch_egg.status_code == 200
+    assert patch_egg.json()["diet"] == "eggetarian"
+
     patch_resp = client.patch(
         "/api/users/me",
         headers={"Authorization": f"Bearer {token_a}"},
@@ -165,7 +249,7 @@ def test_profile_retrieval_update_and_cross_user_prevention(client: TestClient) 
     assert cross_patch.status_code == 403
 
 
-def test_eval_token_creates_fresh_user_every_time_and_works_as_bearer(client: TestClient) -> None:
+def test_eval_token_exact_contract_fresh_user_and_bearer_auth(client: TestClient) -> None:
     payload = {
         "diet": "veg",
         "allergens": ["Peanut"],
@@ -179,31 +263,68 @@ def test_eval_token_creates_fresh_user_every_time_and_works_as_bearer(client: Te
 
     body1 = resp1.json()
     body2 = resp2.json()
-    assert body1["token_type"] == "Bearer"
-    assert body1["user"]["user_id"] != body2["user"]["user_id"]
-    assert body1["access_token"] != body2["access_token"]
-    assert body1["user"]["diet"] == "veg"
-    assert body1["user"]["allergens"] == ["peanut"]
-    assert body1["user"]["city"] == "Bengaluru"
-    assert body1["user"]["default_budget"] == 500.0
-    assert body1["user"]["is_eval"] is True
 
-    # Token works as a normal Bearer token on /api/auth/me and /api/users/me
+    # Exact response contract: {"token": "..."} only
+    assert set(body1.keys()) == {"token"}
+    assert set(body2.keys()) == {"token"}
+    assert isinstance(body1["token"], str) and body1["token"]
+    assert body1["token"] != body2["token"]
+
+    claims1 = decode_and_verify_token(body1["token"])
+    claims2 = decode_and_verify_token(body2["token"])
+    assert claims1["token_type"] == "access"
+    assert claims2["token_type"] == "access"
+    assert claims1["sub"] != claims2["sub"]
+
+    # Token works as a normal Bearer token on /api/users/me
     me_resp = client.get(
         "/api/users/me",
-        headers={"Authorization": f"Bearer {body1['access_token']}"},
+        headers={"Authorization": f"Bearer {body1['token']}"},
     )
     assert me_resp.status_code == 200
-    assert me_resp.json()["user_id"] == body1["user"]["user_id"]
+    profile = me_resp.json()
+    assert profile["user_id"] == claims1["sub"]
+    assert profile["diet"] == "veg"
+    assert profile["allergens"] == ["peanut"]
+    assert profile["city"] == "Bengaluru"
+    assert profile["default_budget"] == 500.0
+    assert profile["is_eval"] is True
 
     # Address can be completed later via profile update
     addr_resp = client.patch(
         "/api/users/me",
-        headers={"Authorization": f"Bearer {body1['access_token']}"},
+        headers={"Authorization": f"Bearer {body1['token']}"},
         json={"delivery_address": "100 Feet Road, Indiranagar, Bengaluru"},
     )
     assert addr_resp.status_code == 200
     assert addr_resp.json()["delivery_address"] == "100 Feet Road, Indiranagar, Bengaluru"
+
+
+@pytest.mark.parametrize("diet", ["veg", "nonveg", "jain", "eggetarian"])
+def test_all_four_supported_diets_preserved_in_register_eval_and_profile(
+    client: TestClient,
+    diet: str,
+) -> None:
+    reg_resp = client.post(
+        "/api/auth/register",
+        json=_register_payload(email=f"{diet}@example.com", diet=diet),
+    )
+    assert reg_resp.status_code == 201
+    assert reg_resp.json()["user"]["diet"] == diet
+
+    eval_resp = client.post(
+        "/api/eval/token",
+        json={"diet": diet, "allergens": [], "city": "Mumbai", "budget": 450},
+    )
+    assert eval_resp.status_code == 200
+    token = eval_resp.json()["token"]
+
+    me_resp = client.get(
+        "/api/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert me_resp.status_code == 200
+    assert me_resp.json()["diet"] == diet
 
 
 def test_invalid_diet_and_budget_rejected(client: TestClient) -> None:
@@ -232,9 +353,17 @@ def test_invalid_diet_and_budget_rejected(client: TestClient) -> None:
     assert bad_budget_eval.status_code == 422
 
 
-def test_user_migration_preserves_official_dataset_carts_orders_and_chats(tmp_path: Path) -> None:
-    """Verify migration 003 adds users cleanly without disturbing 120 restaurants, 3000 dishes, carts, orders, or chats."""
-    db_file = tmp_path / "m1_migration_check.db"
+def test_user_migration_003_and_004_upgrade_preserves_existing_users_and_dataset(
+    tmp_path: Path,
+) -> None:
+    """Verify upgrading a migration-003 DB with existing users to migration 004:
+    - preserves existing user rows, IDs, and values
+    - allows inserting 'eggetarian' users
+    - keeps rejecting invalid diet values (e.g. 'keto') at the DB CHECK level
+    - preserves all 120 official restaurants and 3,000 dishes
+    - is idempotent on repeated calls
+    """
+    db_file = tmp_path / "m1_migration_003_to_004.db"
     engine = create_engine(
         f"sqlite:///{db_file.as_posix()}",
         connect_args={"check_same_thread": False},
@@ -246,23 +375,107 @@ def test_user_migration_preserves_official_dataset_carts_orders_and_chats(tmp_pa
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-    # Initialize full pre-M1 schema & seed official 120 restaurants + 3,000 dishes
+    # Initialize schema & seed official 120 restaurants + 3,000 dishes
     init_db(engine)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=Session)
     with TestingSessionLocal() as session:
         seed_database(session)
 
-    # Simulate an existing DB that had 001 & 002 applied but NOT 003 and no users table yet
+    # Simulate an existing DB stuck at migration 003 (old ck_user_diet without 'eggetarian')
     with engine.begin() as conn:
         conn.execute(text("DROP TABLE users"))
-        conn.execute(text("DELETE FROM schema_migrations WHERE version = :v"), {"v": MIGRATION_VERSION_003})
+        conn.execute(
+            text(
+                "DELETE FROM schema_migrations WHERE version IN (:v3, :v4)"
+            ),
+            {"v3": MIGRATION_VERSION_003, "v4": MIGRATION_VERSION_004},
+        )
 
-    applied = apply_migrations(engine)
-    assert applied == [MIGRATION_VERSION_003]
-    assert "users" in set(inspect(engine).get_table_names())
+    assert apply_migrations(engine) == [MIGRATION_VERSION_003, MIGRATION_VERSION_004]
 
+    # Reset explicitly to ONLY migration 003 table definition + existing user rows
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE users"))
+        conn.execute(
+            text("DELETE FROM schema_migrations WHERE version = :v4"),
+            {"v4": MIGRATION_VERSION_004},
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE users ("
+                "id INTEGER PRIMARY KEY, "
+                "user_id VARCHAR(100) NOT NULL UNIQUE, "
+                "email VARCHAR(255) UNIQUE, "
+                "password_hash VARCHAR(255), "
+                "delivery_address VARCHAR(300), "
+                "city VARCHAR(100) NOT NULL DEFAULT '', "
+                "diet VARCHAR(20) NOT NULL DEFAULT 'veg', "
+                "allergens JSON NOT NULL DEFAULT '[]', "
+                "default_budget NUMERIC(10, 2), "
+                "is_eval BOOLEAN NOT NULL DEFAULT FALSE, "
+                "created_at TIMESTAMP NOT NULL, "
+                "updated_at TIMESTAMP NOT NULL, "
+                "CONSTRAINT ck_user_diet CHECK (diet IN ('veg', 'nonveg', 'jain')), "
+                "CONSTRAINT ck_user_default_budget_positive "
+                "CHECK (default_budget IS NULL OR default_budget > 0)"
+                ")"
+            )
+        )
+        conn.execute(text("CREATE UNIQUE INDEX ix_users_user_id ON users (user_id)"))
+        conn.execute(text("CREATE UNIQUE INDEX ix_users_email ON users (email)"))
+        conn.execute(text("CREATE INDEX ix_users_city ON users (city)"))
+        conn.execute(
+            text(
+                "INSERT INTO users (id, user_id, email, password_hash, delivery_address, city, diet, allergens, default_budget, is_eval, created_at, updated_at) "
+                "VALUES (42, 'usr_existing_42', 'existing@example.com', '$argon2id$stub', '10 MG Road, Bengaluru', 'Bengaluru', 'jain', '[\"peanut\"]', 600, 0, '2026-12-23T10:00:00Z', '2026-12-23T10:00:00Z')"
+            )
+        )
+
+    # Confirm migration 003 DB rejects 'eggetarian' BEFORE migration 004
+    with pytest.raises(IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, user_id, email, password_hash, city, diet, allergens, is_eval, created_at, updated_at) "
+                    "VALUES (99, 'usr_egg_fail', 'egg@example.com', '$argon2id$stub', 'Pune', 'eggetarian', '[]', 0, '2026-12-23T10:00:00Z', '2026-12-23T10:00:00Z')"
+                )
+            )
+
+    # Apply migration 004
+    assert apply_migrations(engine) == [MIGRATION_VERSION_004]
+    assert apply_migrations(engine) == []  # Idempotent
+
+    with engine.connect() as conn:
+        assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+        row = conn.execute(
+            text("SELECT id, user_id, email, city, diet, default_budget FROM users WHERE id = 42")
+        ).fetchone()
+        assert row == (42, "usr_existing_42", "existing@example.com", "Bengaluru", "jain", 600)
+
+    # Inserting 'eggetarian' now succeeds
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, user_id, email, password_hash, city, diet, allergens, is_eval, created_at, updated_at) "
+                "VALUES (43, 'usr_egg_ok', 'egg@example.com', '$argon2id$stub', 'Pune', 'eggetarian', '[]', 0, '2026-12-23T10:00:00Z', '2026-12-23T10:00:00Z')"
+            )
+        )
+
+    # Invalid diet ('keto') is still rejected by DB CHECK constraint
+    with pytest.raises(IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, user_id, email, password_hash, city, diet, allergens, is_eval, created_at, updated_at) "
+                    "VALUES (44, 'usr_keto_fail', 'keto@example.com', '$argon2id$stub', 'Pune', 'keto', '[]', 0, '2026-12-23T10:00:00Z', '2026-12-23T10:00:00Z')"
+                )
+            )
+
+    # Confirm all 120 official restaurants & 3,000 dishes are intact
     with TestingSessionLocal() as session:
         assert session.scalar(select(func.count(Restaurant.id))) == 120
         assert session.scalar(select(func.count(MenuItem.id))) == 3000
 
+    assert "users" in set(inspect(engine).get_table_names())
     engine.dispose()

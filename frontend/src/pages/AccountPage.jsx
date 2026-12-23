@@ -287,6 +287,7 @@ export function AccountPage() {
                         <option value="veg">Veg</option>
                         <option value="nonveg">Non-Veg</option>
                         <option value="jain">Jain</option>
+                        <option value="eggetarian">Eggetarian</option>
                       </select>
                     </div>
                   </div>
@@ -414,6 +415,7 @@ export function AccountPage() {
                         <option value="veg">Veg</option>
                         <option value="nonveg">Non-Veg</option>
                         <option value="jain">Jain</option>
+                        <option value="eggetarian">Eggetarian</option>
                       </select>
                     </div>
                   </div>
