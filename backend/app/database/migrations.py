@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 MIGRATION_VERSION_001 = "001_official_dataset_schema"
 MIGRATION_VERSION_002 = "002_sqlite_remove_legacy_constraints"
+MIGRATION_VERSION_003 = "003_user_auth_profiles"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -303,6 +304,40 @@ def _apply_002_sqlite_remove_legacy_constraints(engine: Engine) -> None:
         raw_conn.close()
 
 
+def _apply_003_user_auth_profiles(engine: Engine) -> None:
+    """Create the users table non-destructively if upgrading an existing database."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "users" in tables:
+        return
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS users ("
+                "id INTEGER PRIMARY KEY, "
+                "user_id VARCHAR(100) NOT NULL UNIQUE, "
+                "email VARCHAR(255) UNIQUE, "
+                "password_hash VARCHAR(255), "
+                "delivery_address VARCHAR(300), "
+                "city VARCHAR(100) NOT NULL DEFAULT '', "
+                "diet VARCHAR(20) NOT NULL DEFAULT 'veg', "
+                "allergens JSON NOT NULL DEFAULT '[]', "
+                "default_budget NUMERIC(10, 2), "
+                "is_eval BOOLEAN NOT NULL DEFAULT FALSE, "
+                "created_at TIMESTAMP NOT NULL, "
+                "updated_at TIMESTAMP NOT NULL, "
+                "CONSTRAINT ck_user_diet CHECK (diet IN ('veg', 'nonveg', 'jain')), "
+                "CONSTRAINT ck_user_default_budget_positive "
+                "CHECK (default_budget IS NULL OR default_budget > 0)"
+                ")"
+            )
+        )
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_user_id ON users (user_id)"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_city ON users (city)"))
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -313,6 +348,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_002,
         "Rebuild legacy Stage 6 SQLite tables to remove UNIQUE(restaurant_id, name) and relax nullable fields",
         _apply_002_sqlite_remove_legacy_constraints,
+    ),
+    (
+        MIGRATION_VERSION_003,
+        "Create users table for authentication and customer profiles",
+        _apply_003_user_auth_profiles,
     ),
 ]
 

@@ -1,5 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { api, ApiError } from '../services/api';
+import {
+  api,
+  ApiError,
+  getStoredAccessToken,
+  setStoredAccessToken,
+} from '../services/api';
 import {
   getOrCreatePrototypeUserId,
   getStoredActiveSessionId,
@@ -15,7 +20,11 @@ function makeMsgId() {
 }
 
 export function AppProvider({ children }) {
-  const [userId] = useState(() => getOrCreatePrototypeUserId());
+  const [prototypeUserId] = useState(() => getOrCreatePrototypeUserId());
+  const [authUser, setAuthUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState(null);
+  const userId = authUser?.user_id || prototypeUserId;
   const [sessionId, setSessionIdState] = useState(() => getStoredActiveSessionId());
   const [recentSessions, setRecentSessions] = useState(() => getStoredRecentSessions(userId));
   const [messages, setMessages] = useState([]);
@@ -146,6 +155,96 @@ export function AppProvider({ children }) {
     },
     [setSessionId, userId]
   );
+
+  const refreshProfile = useCallback(async () => {
+    if (!getStoredAccessToken()) {
+      setAuthUser(null);
+      return null;
+    }
+    try {
+      const profile = await api.getMyProfile();
+      setAuthUser(profile);
+      return profile;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setStoredAccessToken(null);
+        setAuthUser(null);
+      }
+      return null;
+    }
+  }, []);
+
+  const login = useCallback(async ({ email, password }) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const res = await api.login({ email, password });
+      setStoredAccessToken(res.access_token);
+      setAuthUser(res.user);
+      setSessionId(null);
+      setMessages([]);
+      setPendingConfirmation(null);
+      setRecentSessions(getStoredRecentSessions(res.user.user_id));
+      return { ok: true, user: res.user };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Login failed.';
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [setSessionId]);
+
+  const register = useCallback(async (payload) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const res = await api.register(payload);
+      setStoredAccessToken(res.access_token);
+      setAuthUser(res.user);
+      setSessionId(null);
+      setMessages([]);
+      setPendingConfirmation(null);
+      setRecentSessions(getStoredRecentSessions(res.user.user_id));
+      return { ok: true, user: res.user };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Registration failed.';
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [setSessionId]);
+
+  const updateProfile = useCallback(async (payload) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const updated = await api.updateMyProfile(payload);
+      setAuthUser(updated);
+      return { ok: true, user: updated };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Profile update failed.';
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const logout = useCallback(() => {
+    setStoredAccessToken(null);
+    setAuthUser(null);
+    setAuthError(null);
+    setSessionId(null);
+    setMessages([]);
+    setPendingConfirmation(null);
+    setRecentSessions(getStoredRecentSessions(prototypeUserId));
+  }, [prototypeUserId, setSessionId]);
+
+  useEffect(() => {
+    refreshProfile();
+  }, [refreshProfile]);
 
   useEffect(() => {
     refreshHealth();
@@ -341,6 +440,15 @@ export function AppProvider({ children }) {
     <AppContext.Provider
       value={{
         userId,
+        authUser,
+        authLoading,
+        authError,
+        setAuthError,
+        login,
+        register,
+        logout,
+        refreshProfile,
+        updateProfile,
         sessionId,
         recentSessions,
         messages,

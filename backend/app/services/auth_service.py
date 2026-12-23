@@ -1,0 +1,191 @@
+"""Authentication, Argon2id password hashing, JWT utilities, and user profile service."""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+import uuid
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+import jwt
+from jwt import ExpiredSignatureError, InvalidTokenError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.exceptions import ConflictError, ForbiddenError, UnauthorizedError
+from app.models.entities import User
+from app.schemas.auth import (
+    EvalTokenRequest,
+    LoginRequest,
+    RegisterRequest,
+    UpdateProfileRequest,
+)
+
+_password_hasher = PasswordHasher()
+
+
+def hash_password(plain_password: str) -> str:
+    """Hash a plaintext password using Argon2id."""
+    return _password_hasher.hash(plain_password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Verify a plaintext password against a stored Argon2id hash."""
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except (VerifyMismatchError, InvalidHashError):
+        return False
+
+
+def create_access_token(
+    user_id: str,
+    *,
+    is_eval: bool = False,
+    expires_delta: timedelta | None = None,
+    settings: Settings | None = None,
+) -> str:
+    """Create a signed JWT access token with stable subject and expiration claims."""
+    cfg = settings or get_settings()
+    now = datetime.now(timezone.utc)
+    expire = now + (
+        expires_delta
+        if expires_delta is not None
+        else timedelta(minutes=cfg.jwt_access_token_expire_minutes)
+    )
+    payload: dict[str, Any] = {
+        "sub": user_id,
+        "iat": now,
+        "exp": expire,
+        "jti": uuid.uuid4().hex,
+        "token_type": "access",
+        "is_eval": is_eval,
+    }
+    return jwt.encode(
+        payload,
+        cfg.resolved_jwt_secret(),
+        algorithm=cfg.jwt_algorithm,
+    )
+
+
+def decode_and_verify_token(
+    token: str,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Verify a JWT bearer token signature and expiration; reusable by FastAPI and MCP."""
+    cfg = settings or get_settings()
+    cleaned = token.strip()
+    if not cleaned:
+        raise UnauthorizedError("Missing authentication token.")
+    try:
+        claims = jwt.decode(
+            cleaned,
+            cfg.resolved_jwt_secret(),
+            algorithms=[cfg.jwt_algorithm],
+            options={"require": ["sub", "exp"]},
+        )
+    except ExpiredSignatureError as exc:
+        raise UnauthorizedError("Authentication token has expired.") from exc
+    except InvalidTokenError as exc:
+        raise UnauthorizedError("Invalid authentication token.") from exc
+
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise UnauthorizedError("Authentication token is missing a valid subject.")
+    return claims
+
+
+def register_user(db: Session, payload: RegisterRequest) -> tuple[User, str]:
+    """Register a new user with unique email and Argon2id password hash."""
+    existing = db.scalar(select(User).where(User.email == payload.email))
+    if existing is not None:
+        raise ConflictError("An account with this email already exists.")
+
+    user = User(
+        user_id=f"usr_{uuid.uuid4().hex[:16]}",
+        email=payload.email,
+        password_hash=hash_password(payload.password),
+        delivery_address=payload.delivery_address,
+        city=payload.city,
+        diet=payload.diet,
+        allergens=list(payload.allergens),
+        default_budget=payload.default_budget,
+        is_eval=False,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(user.user_id, is_eval=False)
+    return user, token
+
+
+def authenticate_user(db: Session, payload: LoginRequest) -> tuple[User, str]:
+    """Verify email + Argon2id password and return user with a fresh JWT."""
+    user = db.scalar(select(User).where(User.email == payload.email))
+    if user is None or not user.password_hash:
+        raise UnauthorizedError("Invalid email or password.")
+    if not verify_password(payload.password, user.password_hash):
+        raise UnauthorizedError("Invalid email or password.")
+
+    token = create_access_token(user.user_id, is_eval=user.is_eval)
+    return user, token
+
+
+def create_eval_user_and_token(
+    db: Session,
+    payload: EvalTokenRequest,
+) -> tuple[User, str]:
+    """Create a brand-new evaluation user and return a verifiable bearer token."""
+    user = User(
+        user_id=f"eval_{uuid.uuid4().hex[:16]}",
+        email=None,
+        password_hash=None,
+        delivery_address=payload.delivery_address,
+        city=payload.city,
+        diet=payload.diet,
+        allergens=list(payload.allergens),
+        default_budget=payload.budget,
+        is_eval=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(user.user_id, is_eval=True)
+    return user, token
+
+
+def get_user_by_user_id(db: Session, user_id: str) -> User | None:
+    """Lookup user record by stable external user_id."""
+    return db.scalar(select(User).where(User.user_id == user_id))
+
+
+def ensure_profile_owner(current_user: User, target_user_id: str) -> User:
+    """Enforce that only the authenticated owner may access or modify a profile."""
+    if current_user.user_id != target_user_id.strip():
+        raise ForbiddenError("You do not have permission to access another user's profile.")
+    return current_user
+
+
+def update_user_profile(
+    db: Session,
+    user: User,
+    payload: UpdateProfileRequest,
+) -> User:
+    """Update editable dining and delivery preferences on the authenticated user's profile."""
+    fields_set = payload.model_fields_set
+    if "delivery_address" in fields_set:
+        user.delivery_address = payload.delivery_address
+    if "city" in fields_set and payload.city is not None:
+        user.city = payload.city
+    if "diet" in fields_set and payload.diet is not None:
+        user.diet = payload.diet
+    if "allergens" in fields_set and payload.allergens is not None:
+        user.allergens = list(payload.allergens)
+    if "default_budget" in fields_set:
+        user.default_budget = payload.default_budget
+
+    user.updated_at = datetime.now(timezone.utc)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user

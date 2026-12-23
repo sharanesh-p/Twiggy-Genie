@@ -342,8 +342,9 @@ npm run build
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
-- **Prototype Identity Limitation:**
-  - `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent cross-user access across carts, orders, and chat sessions, and the orchestrator overwrites any LLM-supplied `user_id` with the session's `user_id`, though persistent session storage does not make caller-supplied `user_id` authenticated.
+- **Prototype Identity Limitation & M1 Authentication Status:**
+  - M1 adds Argon2id password hashing, JWT Bearer authentication (`JWT_SECRET_KEY`, `JWT_ALGORITHM`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`), `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/users/me`, `/api/users/{user_id}` (owner-only), and `/api/eval/token` (issues a fresh evaluation user + Bearer JWT per request), along with the React Account & Profile page (`/account`).
+  - Existing commerce/chat endpoints (`/api/cart/*`, `/api/orders/*`, `/api/chat/*`) and the 9 MCP tools still accept `user_id` directly for backward compatibility and await M2/M3 Bearer-token enforcement.
   - Conversation sessions, messages (up to `CHAT_HISTORY_LIMIT` per session), and pending order confirmation metadata are persisted in SQLite (development) or PostgreSQL (production) via `DatabaseConversationStore` (`chat_sessions` and `chat_messages` tables), surviving server restarts without storing API keys or Gemini thought signatures.
 
 ## Current Project Status

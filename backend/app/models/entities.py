@@ -300,3 +300,50 @@ class ChatMessage(Base):
     )
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")
+
+
+class User(Base):
+    """Authenticated customer or evaluation user with dining profile preferences."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("diet IN ('veg', 'nonveg', 'jain')", name="ck_user_diet"),
+        CheckConstraint(
+            "default_budget IS NULL OR default_budget > 0",
+            name="ck_user_default_budget_positive",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[str] = mapped_column(
+        String(100), nullable=False, unique=True, index=True
+    )
+    email: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, unique=True, index=True
+    )
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    delivery_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    city: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="", server_default="", index=True
+    )
+    diet: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="veg", server_default="veg"
+    )
+    allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    default_budget: Mapped[float | None] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=True
+    )
+    is_eval: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )

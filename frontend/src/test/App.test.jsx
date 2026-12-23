@@ -509,4 +509,91 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
 
     expect(await screen.findByText(/Added to cart/i)).toBeInTheDocument();
   });
+
+  it('supports registration, profile display/editing, validation, and logout on Account page', async () => {
+    let currentProfile = {
+      user_id: 'usr_m1_test',
+      email: 'meera@example.com',
+      delivery_address: '12 Church St, Bengaluru',
+      city: 'Bengaluru',
+      diet: 'veg',
+      allergens: ['peanut'],
+      default_budget: 500,
+      is_eval: false,
+      created_at: '2026-12-23T10:00:00Z',
+      updated_at: '2026-12-23T10:00:00Z',
+    };
+
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (url.endsWith('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      if (url.includes('/api/cart/') || url.includes('/api/orders/user/')) {
+        return url.includes('/api/cart/')
+          ? jsonResponse({ id: null, user_id: 'usr', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 })
+          : jsonResponse([]);
+      }
+      if (url.endsWith('/api/auth/register') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        expect(body.email).toBe('meera@example.com');
+        expect(body.diet).toBe('veg');
+        return jsonResponse(
+          {
+            access_token: 'jwt_m1_token_123',
+            token_type: 'Bearer',
+            user: currentProfile,
+          },
+          201
+        );
+      }
+      if (url.endsWith('/api/users/me') && options.method === 'PATCH') {
+        expect(options.headers.Authorization).toBe('Bearer jwt_m1_token_123');
+        const body = JSON.parse(options.body);
+        currentProfile = {
+          ...currentProfile,
+          city: body.city,
+          diet: body.diet,
+          allergens: body.allergens,
+          default_budget: body.default_budget,
+        };
+        return jsonResponse(currentProfile);
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<App />);
+
+    // Navigate to Account page
+    fireEvent.click(await screen.findByRole('link', { name: /Account/i }));
+    expect(await screen.findByRole('heading', { name: /Sign In or Create Account/i })).toBeInTheDocument();
+
+    // Switch to Create Account tab & verify short password validation
+    fireEvent.click(screen.getByRole('button', { name: /Create Account/i }));
+    fireEvent.change(screen.getByLabelText(/^Email$/i), { target: { value: 'meera@example.com' } });
+    fireEvent.change(screen.getByLabelText(/Password \(min 8 characters\)/i), { target: { value: 'short' } });
+    fireEvent.click(screen.getAllByRole('button', { name: /^Create Account$/i })[1]);
+    expect(await screen.findByText(/at least 8 characters/i)).toBeInTheDocument();
+
+    // Submit valid registration
+    fireEvent.change(screen.getByLabelText(/Password \(min 8 characters\)/i), {
+      target: { value: 'StrongPass!123' },
+    });
+    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Bengaluru' } });
+    fireEvent.click(screen.getAllByRole('button', { name: /^Create Account$/i })[1]);
+
+    expect(await screen.findByRole('heading', { name: /My Account & Profile/i })).toBeInTheDocument();
+    expect(screen.getAllByText('meera@example.com').length).toBeGreaterThanOrEqual(1);
+
+    // Edit profile
+    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Chennai' } });
+    fireEvent.change(screen.getByLabelText(/Dietary Preference/i), { target: { value: 'jain' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Profile/i }));
+    expect(await screen.findByText(/Profile updated successfully/i)).toBeInTheDocument();
+
+    // Sign out returns to Sign In view and clears token
+    fireEvent.click(screen.getByRole('button', { name: /Sign Out/i }));
+    expect(await screen.findByRole('heading', { name: /Sign In or Create Account/i })).toBeInTheDocument();
+    expect(window.localStorage.getItem('twiggy_genie_access_token')).toBeNull();
+  });
 });

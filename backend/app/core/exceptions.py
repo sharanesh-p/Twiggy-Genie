@@ -31,6 +31,13 @@ class ForbiddenError(DomainError):
         super().__init__(message, status_code=403)
 
 
+class UnauthorizedError(DomainError):
+    """Raised when authentication credentials or bearer tokens are missing, invalid, or expired."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=401)
+
+
 class ValidationDomainError(DomainError):
     """Raised when business-level input or state validation fails."""
 

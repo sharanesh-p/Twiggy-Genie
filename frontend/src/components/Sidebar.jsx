@@ -8,12 +8,14 @@ import {
   PlusIcon,
   ReceiptIcon,
   StoreIcon,
+  UserIcon,
 } from './Icons';
 
 export function Sidebar({ isOpen, onClose }) {
   const navigate = useNavigate();
   const {
     userId,
+    authUser,
     sessionId,
     recentSessions,
     cart,
@@ -127,6 +129,17 @@ export function Sidebar({ isOpen, onClose }) {
                   <span className="nav-badge">{orders.length}</span>
                 )}
               </NavLink>
+
+              <NavLink
+                to="/account"
+                className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                onClick={onClose}
+              >
+                <span className="nav-item-left">
+                  <UserIcon size={17} />
+                  {authUser ? 'Profile' : 'Account'}
+                </span>
+              </NavLink>
             </div>
           </nav>
 
@@ -172,8 +185,12 @@ export function Sidebar({ isOpen, onClose }) {
             <div>
               MCP: {health.mcpConnected ? `Connected (${health.discoveredTools.length} tools)` : 'Disconnected'}
             </div>
-            <div style={{ marginTop: 4, opacity: 0.85 }} title="Prototype browser session ID (no auth)">
-              Session User: <code>{userId}</code>
+            <div style={{ marginTop: 4, opacity: 0.85 }} title={authUser ? 'Authenticated user' : 'Prototype browser session ID'}>
+              {authUser ? (
+                <>Signed in: <code>{authUser.email || authUser.user_id}</code></>
+              ) : (
+                <>Session User: <code>{userId}</code></>
+              )}
             </div>
           </div>
         </div>

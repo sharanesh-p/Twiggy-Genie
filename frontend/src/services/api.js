@@ -7,6 +7,28 @@ const RAW_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '');
 export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
 
+const ACCESS_TOKEN_KEY = 'twiggy_genie_access_token';
+
+export function getStoredAccessToken() {
+  try {
+    return window.localStorage.getItem(ACCESS_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAccessToken(token) {
+  try {
+    if (token) {
+      window.localStorage.setItem(ACCESS_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 export class ApiError extends Error {
   constructor(message, status = 0, kind = 'api') {
     super(message);
@@ -25,13 +47,16 @@ async function request(path, options = {}) {
     );
   }
   const url = `${API_BASE_URL}${path}`;
+  const token = options.token ?? getStoredAccessToken();
   const config = {
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
   };
+  delete config.token;
 
   let response;
   try {
@@ -66,6 +91,8 @@ async function request(path, options = {}) {
   let kind = 'api';
   if (response.status === 503) {
     kind = 'config';
+  } else if (response.status === 401) {
+    kind = 'auth';
   } else if (response.status === 403 || response.status === 404) {
     kind = 'session';
   } else if (response.status === 400 || response.status === 422) {
@@ -176,5 +203,48 @@ export const api = {
   getOrderDetails(orderId, userId) {
     const qs = new URLSearchParams({ user_id: userId });
     return request(`/api/orders/${orderId}?${qs.toString()}`);
+  },
+
+  // Authentication & User Profiles (M1)
+  register({ email, password, city = '', deliveryAddress = null, diet = 'veg', allergens = [], defaultBudget = null }) {
+    const body = {
+      email,
+      password,
+      city,
+      diet,
+      allergens,
+    };
+    if (deliveryAddress) body.delivery_address = deliveryAddress;
+    if (defaultBudget !== null && defaultBudget !== '') body.default_budget = Number(defaultBudget);
+    return request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  login({ email, password }) {
+    return request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+  },
+
+  getMyProfile() {
+    return request('/api/users/me');
+  },
+
+  updateMyProfile({ city, deliveryAddress, diet, allergens, defaultBudget }) {
+    const body = {};
+    if (city !== undefined) body.city = city;
+    if (deliveryAddress !== undefined) body.delivery_address = deliveryAddress || null;
+    if (diet !== undefined) body.diet = diet;
+    if (allergens !== undefined) body.allergens = allergens;
+    if (defaultBudget !== undefined) {
+      body.default_budget = defaultBudget === '' || defaultBudget === null ? null : Number(defaultBudget);
+    }
+    return request('/api/users/me', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
   },
 };

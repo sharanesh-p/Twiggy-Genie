@@ -2,11 +2,13 @@
 
 from functools import lru_cache
 from pathlib import Path
+import secrets
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repository root (.env lives at repo root if created locally)
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SQLITE_PATH = (REPO_ROOT / "backend" / "twiggy_genie.db").as_posix()
+_EPHEMERAL_DEV_JWT_SECRET = secrets.token_urlsafe(32)
 
 
 class Settings(BaseSettings):
@@ -36,6 +38,20 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     llm_timeout: float = 30.0
     chat_history_limit: int = 20
+
+    # JWT Authentication (Server-side only)
+    jwt_secret_key: str = ""
+    jwt_algorithm: str = "HS256"
+    jwt_access_token_expire_minutes: int = 60
+
+    def resolved_jwt_secret(self) -> str:
+        """Return configured JWT signing secret, or an ephemeral secret outside production."""
+        cleaned = self.jwt_secret_key.strip()
+        if cleaned and cleaned != "change_me_to_a_long_random_secret":
+            return cleaned
+        if self.app_env.strip().lower() == "production":
+            raise ValueError("JWT_SECRET_KEY must be configured in production.")
+        return _EPHEMERAL_DEV_JWT_SECRET
 
     model_config = SettingsConfigDict(
         env_file=(str(REPO_ROOT / ".env"), ".env"),
