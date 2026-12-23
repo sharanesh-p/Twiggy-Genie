@@ -1,20 +1,20 @@
 # Twiggy Genie — Full-Application QA Test Matrix
 
 **Date:** 2026-12-23  
-**Base Commit:** `e72eaf0a805a57a8e3097e460379683b7efe4a50`  
-**Scope:** Full-application QA audit, bug discovery & fixing, standalone `/login` page, E2E customer journeys, responsive visual checks. M3–M6 and bonus features are **out of scope** and were not implemented.  
-**Isolation:** All automated tests and live browser QA ran against isolated SQLite databases seeded with the official 120-restaurant, 3,000-dish dataset. No Render deployments or live PostgreSQL changes were performed.
+**Base Commit:** `363559b8235462db057efc9d85ab0e2d39811dc0`  
+**Scope:** Standalone `/login` and `/signup` pages, refactored `/account` profile page, safe auth redirect utility, repeatable PostgreSQL migration/concurrency/API test suite, regression tests, and 5-viewport browser verification. M3–M6 and bonus features are **out of scope** and were not implemented.  
+**Isolation:** All executed tests and live browser QA ran against isolated SQLite databases seeded with the official 120-restaurant, 3,000-dish dataset. No Render deployments or live PostgreSQL changes were performed.
 
 ## Test Execution Summary
 
 | Suite / Check | Exact Result | Notes |
 | --- | --- | --- |
-| Backend `pytest -v` (`backend/`) | **53 passed, 7 failed** (26.00s) | All 3 new `test_qa_journeys.py` tests passed; all 7 failures are expected M3 Bearer-token forwarding gaps in AI chat/MCP tests. |
-| MCP `pytest -v` (`mcp_server/`) | **3 passed, 2 failed** (1.51s) | Both failures return `Authentication required. Provide a Bearer token.` (expected M3 dependency). |
-| Frontend `npm test` (`frontend/`) | **12 passed, 0 failed** (3 test files, 4.28s) | Re-run after all UI/CSS/context fixes, including 4 tests in `LoginAndQAFlows.test.jsx`. |
-| Frontend `npm run build` (`frontend/`) | **Passed** (`exit 0`, 60 modules, 1.08s) | `dist/assets/index-DE1jxp15.css` (18.42 kB), `dist/assets/index-CJeBhfBw.js` (348.54 kB). |
-| Live Browser QA (`127.0.0.1:4173` → `127.0.0.1:8010`) | **Passed** across initial pass + 2 targeted re-verifications | Isolated browser contexts; `qa_browser@example.com` & Order `#1` created only in temp DB (`twiggy_qa_browser.db`, deleted after QA). |
-| Isolated PostgreSQL Integration | **Not Executed / Unverified** | `psql` / local PostgreSQL server not installed in this Windows environment; live PostgreSQL was intentionally untouched. |
+| Backend `pytest -v` (`backend/`) | **53 passed, 7 failed, 4 skipped** (51.08s) | All 7 failures are expected M3 Bearer-token forwarding gaps; 4 skipped are `@pytest.mark.postgres` tests awaiting an isolated `TEST_POSTGRES_URL`. |
+| MCP `pytest -v` (`mcp_server/`) | **3 passed, 2 failed** (1.69s) | Both failures return `Authentication required. Provide a Bearer token.` (expected M3 dependency). |
+| Frontend `npm test` (`frontend/`) | **15 passed, 0 failed** (3 test files, 4.69s) | Includes 7 tests in `LoginAndQAFlows.test.jsx` covering `/login`, `/signup`, `/account`, redirect safety, logout isolation, and mobile drawer. |
+| Frontend `npm run build` (`frontend/`) | **Passed** (`exit 0`, 62 modules, 1.67s) | `dist/assets/index-CUvcovCC.css` (18.56 kB), `dist/assets/index-2Pw31f9p.js` (352.75 kB). |
+| Live Browser QA (`127.0.0.1:4173` → `127.0.0.1:8010`) | **Passed** across `1440×900`, `1366×768`, `768×1024`, `390×844`, `360×740` | Zero console errors; temp DB `twiggy_qa_auth.db` deleted after QA. |
+| Isolated PostgreSQL Suite (`test_postgres_integration.py`) | **BLOCKED / SKIPPED (`4 skipped`)** | Docker, `podman`, WSL distros, local `psql`/`postgres`/`initdb`/`pg_ctl`, and `TEST_POSTGRES_URL` are unavailable on this Windows host. Live Render PG was untouched. |
 
 ## Detailed Scenario Matrix
 
@@ -42,4 +42,5 @@
 | QA-20 | AI chat + MCP tool calls (automated suites) | Existing M1/M2 auth active, M3 pending | Run `test_ai_chat.py`, `test_chat_persistence.py`, `test_e2e_integration.py`, `test_gemini_provider.py`, `test_mcp_tools.py` | End-to-end tool calls fail until M3 forwards Bearer tokens | 7 backend tests & 2 MCP tests failed due to `Authentication required. Provide a Bearer token.` (known M3 dependency) | BLOCKED (M3) |
 | QA-21 | Responsive viewports (`1440×900`, `1366×768`, `768×1024`, `390×844`, `360×740`) | Live QA browser (`deviceScaleFactor: 1.25`) | Check `/login`, `/account?mode=register`, `/restaurants` (search + menu), `/cart`, `/orders`, `/` | No horizontal overflow, no topbar clipping, no composer scrollbar, drawer `X` only on mobile + `Escape` close | Initial pass caught 3 mobile issues + polish items; after CSS/UX fixes, re-verification passed (`360×740` & `390×844` topbar & composer clean, drawer `X` + `Escape` work, desktop `X` hidden, placeholders unclipped). Note: JS `scrollWidth / innerWidth` could not be evaluated because `evaluate_script` is blocked by a tool policy; verified visually. | PASS (visual) |
 | QA-22 | Database migrations (SQLite legacy & M1→M2) | Isolated SQLite DBs | Run `test_official_dataset.py` & `test_m2_commerce.py` migration tests | All existing rows, IDs, FKs, and dataset records preserved | `test_non_destructive_schema_migration_preserves_existing_data`, `test_legacy_stage6_sqlite_migration_and_official_dataset_import`, `test_migration_005_and_006_upgrade_m1_db_and_map_confirmed_to_accepted` passed | PASS |
-| QA-23 | Live PostgreSQL migration & integration | Production Render PostgreSQL | Not run | Verify PostgreSQL migrations & concurrency | Local PostgreSQL unavailable; production Render DB intentionally untouched | UNVERIFIED |
+| QA-23 | Real PostgreSQL migration, 6-way concurrent checkout, 6-way concurrent cart & API tests | Isolated `TEST_POSTGRES_URL` (`postgres` marker) | Run `backend/scripts/run_postgres_tests.py` against disposable PostgreSQL database | M1→current preserves all records & `SERIAL` sequences; 1/6 checkout wins; 6×2 cart = 1 row qty 12; API E2E passes | **Suite implemented & cleanly skipped (`4 skipped`)** — no Docker daemon, local PostgreSQL binary, WSL distro, or `TEST_POSTGRES_URL` exists on this Windows host; live Render PG intentionally untouched | BLOCKED (ENV) |
+| QA-24 | Standalone `/signup` page, password toggles, validation, auto-auth, `/login`↔`/signup`, signed-out `/account` & redirect safety | Isolated SQLite DB + live browser (`1440×900`–`360×740`) | Open `/login` ↔ `/signup`, toggle Password & Confirm Password, submit mismatched passwords, register `qa_signup@example.com` (`eggetarian`), reload, test `/login` & `/signup` while signed in, sign out, inspect `/account`, `/cart`, `/orders` | Standalone screens (no sidebar/topbar), zero embedded forms on `/account`, auto-auth without second login, `?mode=register` removed, external/protocol-relative redirects rejected | Live browser passed all checks & all 5 viewports (`360×740` `/signup` top unclipped and scrollable); Vitest passed `15/15` including `resolveAuthRedirectTarget` unit tests | PASS |

@@ -91,6 +91,18 @@
 - **`/login` focus outline touching `?`:** Added `.auth-footer-links .auth-link { margin-left: 4px; }` and padding in `global.css`. Re-verified in live browser (`steps/642`).
 - **`select` font inheritance:** Added `select` to `button, input, select, textarea { font-family: inherit; }` in `global.css`.
 
+#### BUG-12 — Client-side allergen input did not deduplicate entries before registration/profile save
+- **Description:** Entering `" Peanut , dairy , peanut "` in `SignupPage` / `AccountPage` sent duplicate `"peanut"` entries to `/api/auth/register`.
+- **Reproduction:** Submit `/signup` with duplicate allergens in `LoginAndQAFlows.test.jsx`.
+- **Root Cause:** `parseAllergensInput()` split, trimmed, and lowercased strings without deduplicating.
+- **Fix:** Updated `parseAllergensInput()` in `frontend/src/utils/authRedirect.js` to deduplicate via a `Set`, matching backend `_normalize_allergens`.
+- **Verification:** `frontend/src/test/LoginAndQAFlows.test.jsx` (`supports standalone /signup with full validation...`) passed.
+
+#### BUG-13 — Potential top-clipping on tall standalone auth cards (`/signup`) inside flex container
+- **Description:** Using `align-items: center` on `.auth-standalone-shell` could clip the top of taller auth cards (`/signup`) above `scrollTop = 0` on shorter viewports (`360×740`, `1366×768`).
+- **Fix:** Switched `.auth-standalone-shell` to `flex-direction: column; overflow-y: auto;` and used `margin: auto;` on `.auth-standalone-card` (with `.wide` `max-width: 560px` for `/signup`).
+- **Verification:** Live browser check confirmed `/signup` top is unclipped and scrolls cleanly to submit/footer links at `360×740` and `1366×768`.
+
 ---
 
 ## Unresolved Issues & Dependencies
@@ -98,7 +110,8 @@
 | ID | Severity | Description | Why Unresolved / Next Stage |
 | --- | --- | --- | --- |
 | UNR-01 | **High (Known M3 Dependency)** | 7 backend AI/chat tests (`test_ai_chat.py` ×3, `test_chat_persistence.py` ×1, `test_e2e_integration.py` ×1, `test_gemini_provider.py` ×2) and 2 MCP tests (`test_full_cart_and_order_flow_via_mcp`, `test_mcp_error_handling_invalid_unavailable_and_ownership`) fail because MCP tool calls do not yet forward a Bearer JWT to the M2-authenticated commerce backend (`Authentication required. Provide a Bearer token.`). | Explicitly deferred to **M3** (authenticated MCP server & `preview_order` tool). Do not weaken REST authentication to bypass. |
-| UNR-02 | **Medium (Environment)** | Live PostgreSQL migration and row-level concurrency (`FOR UPDATE`) behavior could not be executed locally because PostgreSQL (`psql`) is not installed on this Windows machine. | Intentionally left untouched; must be verified on an isolated staging PostgreSQL instance before production migration. |
+| UNR-02 | **Medium (Environment Blocker)** | Real PostgreSQL migration, 6-way concurrent checkout, 6-way concurrent cart, and API integration tests (`backend/tests/test_postgres_integration.py`) could **not** execute locally because Docker, `podman`, WSL distros, local `psql`/`postgres`/`initdb`/`pg_ctl`, and `TEST_POSTGRES_URL` are unavailable on this Windows host. | Repeatable `@pytest.mark.postgres` suite + `scripts/run_postgres_tests.py` are ready (`4 skipped`). Run against a disposable local Docker PostgreSQL or isolated staging DB before production migration; never point at Render production PostgreSQL. |
+| UNR-07 | **Low (Polish)** | Minor visual alignment differences noticed on live browser sweep: `Dietary Preference` `<select>` renders slightly taller than adjacent `City` `<input>` on `/signup` and `/account`; `Sign Out` aligns to right edge of wider header container; mismatched password error copy renders both in top `role="alert"` banner and inline under Confirm Password. | Non-blocking cosmetic polish items. |
 | UNR-03 | **Low (Polish)** | Brief initial flash of `"MCP: Disconnected"` in the sidebar while `/api/chat/health` is still in flight on first page load. | Minor cosmetic loading state; could show `"Checking..."` in a future UI polish pass. |
 | UNR-04 | **Low (Polish)** | Status casing differs slightly between cart toast (`"Order #1 placed (PLACED)."`) and `/orders` pill (`"Placed"`), and checkout button text is `"Confirm & Place Order"`. | Non-blocking cosmetic inconsistency. |
 | UNR-05 | **Low (Security / Scope)** | Prototype browser `user_id` (`genie_user_...`) for unauthenticated chat sessions is still unauthenticated; `3` official dataset restaurant descriptions (`id=58, 23, 118`) contain prompt-injection-like text (safe in React plain text, not yet guarded by M5 AI safety policies). | Out of scope for this QA task; addressed in M3 (chat/MCP auth) and M5 (AI safety guardrails). |

@@ -9,6 +9,7 @@ import { ChatPage } from './pages/ChatPage';
 import { LoginPage } from './pages/LoginPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { RestaurantsPage } from './pages/RestaurantsPage';
+import { SignupPage } from './pages/SignupPage';
 
 function MainAppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -51,6 +52,7 @@ export function AppShell() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/signup" element={<SignupPage />} />
       <Route path="/*" element={<MainAppLayout />} />
     </Routes>
   );

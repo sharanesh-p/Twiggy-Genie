@@ -572,23 +572,31 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
 
     render(<App />);
 
-    // Navigate to Account page (standalone registration flow; sign-in lives at /login)
-    fireEvent.click(await screen.findByRole('link', { name: /Account/i }));
-    expect(await screen.findByRole('heading', { name: /^Create Account$/i })).toBeInTheDocument();
+    // Navigate to standalone /signup page (registration no longer lives inside AccountPage)
+    fireEvent.click(await screen.findByRole('link', { name: /Create Account/i }));
+    expect(await screen.findByRole('heading', { name: /Create your Twiggy Genie account/i })).toBeInTheDocument();
 
     // Verify short password validation
-    fireEvent.change(screen.getByLabelText(/^Email$/i), { target: { value: 'meera@example.com' } });
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'meera@example.com' } });
     fireEvent.change(screen.getByLabelText(/Password \(min 8 characters\)/i), { target: { value: 'short' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm Password$/i), { target: { value: 'short' } });
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
-    expect(await screen.findByText(/at least 8 characters/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/at least 8 characters/i)).length).toBeGreaterThanOrEqual(1);
 
-    // Submit valid registration
+    // Submit valid registration -> auto-authenticates and navigates to /restaurants
     fireEvent.change(screen.getByLabelText(/Password \(min 8 characters\)/i), {
+      target: { value: 'StrongPass!123' },
+    });
+    fireEvent.change(screen.getByLabelText(/^Confirm Password$/i), {
       target: { value: 'StrongPass!123' },
     });
     fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Bengaluru' } });
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
 
+    expect(await screen.findByRole('heading', { name: /Discover Restaurants/i })).toBeInTheDocument();
+
+    // Open Profile (/account) to view and edit profile
+    fireEvent.click(screen.getByRole('link', { name: /^Profile$/i }));
     expect(await screen.findByRole('heading', { name: /My Account & Profile/i })).toBeInTheDocument();
     expect(screen.getAllByText('meera@example.com').length).toBeGreaterThanOrEqual(1);
 
@@ -598,9 +606,10 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Save Profile/i }));
     expect(await screen.findByText(/Profile updated successfully/i)).toBeInTheDocument();
 
-    // Sign out clears token and returns to signed-out registration view with Sign In link
+    // Sign out clears token and shows signed-out Account prompt with links to /login and /signup
     fireEvent.click(screen.getByRole('button', { name: /Sign Out/i }));
-    expect(await screen.findByRole('heading', { name: /^Create Account$/i })).toBeInTheDocument();
+    expect(await screen.findByText(/Sign in to manage your account/i)).toBeInTheDocument();
     expect(window.localStorage.getItem('twiggy_genie_access_token')).toBeNull();
+    expect(screen.queryByLabelText(/^Password$/i)).not.toBeInTheDocument();
   });
 });

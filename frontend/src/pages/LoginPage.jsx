@@ -2,21 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { EyeIcon, EyeOffIcon, GenieLogoIcon } from '../components/Icons';
 import { useApp } from '../context/AppContext';
-
-const EMAIL_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
-
-function resolveRedirectTarget(locationState) {
-  const from = locationState?.from;
-  if (!from) return '/restaurants';
-  if (typeof from === 'string') {
-    return from.startsWith('/') && !from.startsWith('//') && from !== '/login' ? from : '/restaurants';
-  }
-  const pathname = from.pathname || '/restaurants';
-  const search = from.search || '';
-  return pathname.startsWith('/') && !pathname.startsWith('//') && pathname !== '/login'
-    ? `${pathname}${search}`
-    : '/restaurants';
-}
+import {
+  buildSafeFromState,
+  EMAIL_PATTERN,
+  resolveAuthRedirectTarget,
+} from '../utils/authRedirect';
 
 export function LoginPage() {
   const navigate = useNavigate();
@@ -28,7 +18,8 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [localError, setLocalError] = useState(null);
 
-  const redirectTarget = resolveRedirectTarget(location.state);
+  const redirectTarget = resolveAuthRedirectTarget(location.state);
+  const safeFromState = buildSafeFromState(location.state);
 
   useEffect(() => {
     setAuthError(null);
@@ -160,11 +151,7 @@ export function LoginPage() {
         <div className="auth-footer-links">
           <div>
             New to Twiggy Genie?{' '}
-            <Link
-              to="/account?mode=register"
-              state={{ from: location.state?.from }}
-              className="auth-link"
-            >
+            <Link to="/signup" state={safeFromState} className="auth-link">
               Create an account
             </Link>
           </div>

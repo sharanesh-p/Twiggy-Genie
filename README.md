@@ -343,7 +343,12 @@ npm run build
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
 - **Prototype Identity Limitation & M1 Authentication Status:**
-  - M1 adds Argon2id password hashing, JWT Bearer authentication (`JWT_SECRET_KEY`, `JWT_ALGORITHM`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`), `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/users/me`, `/api/users/{user_id}` (owner-only), and the exact competition evaluation endpoint `POST /api/eval/token`, along with the React Account & Profile page (`/account`).
+  - M1 adds Argon2id password hashing, JWT Bearer authentication (`JWT_SECRET_KEY`, `JWT_ALGORITHM`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`), `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/users/me`, `/api/users/{user_id}` (owner-only), and the exact competition evaluation endpoint `POST /api/eval/token`.
+  - **Standalone Authentication & Profile Pages:**
+    - `/login` (`frontend/src/pages/LoginPage.jsx`): standalone Sign In card (no sidebar or mobile topbar) with validation, password visibility toggle, loading/duplicate-submit guards, and links to `/signup` and `/restaurants`.
+    - `/signup` (`frontend/src/pages/SignupPage.jsx`): standalone Create Account card (no sidebar or mobile topbar) with email, password, confirm password (both with visibility toggles), city, delivery address, dietary preference (`veg`/`nonveg`/`jain`/`eggetarian`), allergens (deduplicated client & server-side), and default budget. Auto-authenticates via `AppContext.register()` without requiring a second login.
+    - `/account` (`frontend/src/pages/AccountPage.jsx`): authenticated profile management only (edit city, delivery address, diet, allergens, budget, and Sign Out). Embedded auth forms and `?mode=register` have been removed; signed-out visitors see links to `/login`, `/signup`, and `/restaurants`.
+    - **Redirect Safety (`frontend/src/utils/authRedirect.js`):** post-login/signup redirects return to the originally requested internal route or `/restaurants`, rejecting external URLs, protocol-relative (`//`), backslash paths, and auth routes (`/login`, `/signup`). Already-authenticated visitors opening `/login` or `/signup` redirect away immediately.
   - **Supported diet values:** `veg`, `nonveg`, `jain`, and `eggetarian` (enforced by Pydantic `DietType` and DB `ck_user_diet` via migration `004_add_eggetarian_diet`).
   - **Evaluation-token contract (`POST /api/eval/token`):** accepts `{"diet": "veg", "allergens": ["Peanut"], "city": "Bengaluru", "budget": 500}` (optional `delivery_address`), creates a fresh evaluation user on every call, and returns `{"token": "<jwt>"}`. The returned JWT includes `sub`, `exp`, `iat`, `jti`, `token_type: "access"`, and `is_eval`, and `decode_and_verify_token()` strictly validates signature, expiration, `sub`, and `token_type == "access"`. Normal `/api/auth/register` and `/api/auth/login` continue returning `{"access_token", "token_type": "Bearer", "user"}`.
   - Existing `/api/chat/*` and the 9 MCP tools still use caller-supplied `user_id` and do not yet forward JWT Bearer tokens or call `preview_order` — **explicit M3 integration dependency**. All customer-facing REST cart (`/api/cart/*`) and order (`/api/orders/*`) endpoints now strictly require verified Bearer JWT authentication (`get_current_user`) with zero unauthenticated bypasses.
@@ -365,6 +370,21 @@ npm run build
   - Official sequence: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (plus `CANCELLED` only from `PLACED` or `ACCEPTED`).
   - Unrestricted customer-facing manual advance endpoint has been removed; `GET /api/orders/{order_id}`, `GET /api/orders/me`, `GET /api/orders`, and `GET /api/orders/user/{user_id}` automatically run `OrderStatusSimulator.sync_order_by_elapsed_time()` and persist every intermediate transition with deterministic timestamps in `order_status_history`. `POST /api/orders/{order_id}/cancel` remains restricted to `PLACED`/`ACCEPTED`.
 - **Database Migrations:** `005_m2_order_lifecycle_and_previews` (using `SERIAL PRIMARY KEY` on PostgreSQL / `INTEGER PRIMARY KEY` on SQLite) adds `order_previews`, `order_status_history`, `orders.status_updated_at`, and maps legacy `CONFIRMED` rows to `ACCEPTED`. `006_m2_hardening_constraints` ensures unique indexes on `order_previews.order_id`, `carts.user_id`, and `cart_items(cart_id, menu_item_id)`.
+- **Repeatable PostgreSQL Integration Tests (`backend/tests/test_postgres_integration.py`):** Marked `@pytest.mark.postgres` (skipped automatically when `TEST_POSTGRES_URL` is unset). Tests genuine M1-to-current schema migration preservation (120 restaurants, 3,000 dishes, users, carts, orders, `CONFIRMED → ACCEPTED`, `order_status_history` backfill, `SERIAL` sequences), 6-way concurrent checkout, 6-way concurrent cart increments + initial creation + cross-restaurant races, and full FastAPI integration against an isolated temporary PostgreSQL database. **Never pass a production Render `DATABASE_URL`.**
+  - **Windows (PowerShell):**
+    ```powershell
+    docker run --rm --name twiggy-pg-qa -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:16
+    $env:TEST_POSTGRES_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"
+    cd backend
+    ..\.venv\Scripts\python.exe scripts/run_postgres_tests.py
+    ```
+  - **Linux / macOS:**
+    ```bash
+    docker run --rm --name twiggy-pg-qa -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:16
+    export TEST_POSTGRES_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"
+    cd backend && python scripts/run_postgres_tests.py
+    ```
+  - *Verification Status:* Prepared and skipped locally (`4 skipped`) because Docker and PostgreSQL server binaries are not installed in the current Windows environment; live Render PostgreSQL was intentionally left untouched.
 
 ## Current Project Status
 

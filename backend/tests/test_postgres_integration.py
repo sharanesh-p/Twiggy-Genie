@@ -1,0 +1,700 @@
+"""Real PostgreSQL migration, concurrency, and API integration tests.
+
+Requires an isolated, NON-PRODUCTION PostgreSQL URL in TEST_POSTGRES_URL.
+Never point TEST_POSTGRES_URL at the live Render production database.
+
+Usage (PowerShell):
+    $env:TEST_POSTGRES_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"
+    cd backend
+    ..\\.venv\\Scripts\\python.exe scripts/run_postgres_tests.py
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import sys
+import threading
+from urllib.parse import urlparse
+import uuid
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app.core.exceptions import ConflictError, ForbiddenError  # noqa: E402
+from app.database.migrations import (  # noqa: E402
+    MIGRATION_VERSION_005,
+    MIGRATION_VERSION_006,
+    apply_migrations,
+)
+from app.database.session import Base, get_db, normalize_database_url  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models.entities import (  # noqa: E402
+    Cart,
+    CartItem,
+    MenuItem,
+    Order,
+    OrderItem,
+    OrderPreview,
+    OrderStatus,
+    OrderStatusHistory,
+    Restaurant,
+    User,
+)
+from app.schemas.cart import AddCartItemRequest  # noqa: E402
+from app.schemas.order import CreateOrderRequest, OrderPreviewRequest  # noqa: E402
+from app.services import cart_service, order_service  # noqa: E402
+from dataset.seed import seed_database  # noqa: E402
+
+pytestmark = pytest.mark.postgres
+
+_BLOCKED_HOST_TOKENS = (
+    "render.com",
+    "onrender.com",
+    "neon.tech",
+    "supabase",
+    "amazonaws.com",
+    "azure.com",
+    "googleapis.com",
+)
+_SAFE_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "postgres", "db"}
+
+
+def _get_validated_test_postgres_url() -> str:
+    raw = os.environ.get("TEST_POSTGRES_URL", "").strip()
+    if not raw:
+        pytest.skip("TEST_POSTGRES_URL is not set; skipping real PostgreSQL integration tests.")
+    normalized = normalize_database_url(raw)
+    if not normalized.startswith("postgresql"):
+        raise RuntimeError("TEST_POSTGRES_URL must be a PostgreSQL connection URL.")
+
+    parsed = urlparse(normalized.replace("postgresql+psycopg://", "postgresql://"))
+    host = (parsed.hostname or "").lower()
+    db_name = (parsed.path or "").lstrip("/").lower()
+
+    if any(tok in host for tok in _BLOCKED_HOST_TOKENS) or "prod" in db_name:
+        raise RuntimeError(
+            "Refusing to run destructive PostgreSQL integration tests against a suspected "
+            "production/managed host or database name."
+        )
+    if host not in _SAFE_LOCAL_HOSTS and os.environ.get("ALLOW_ISOLATED_STAGING_POSTGRES") != "1":
+        raise RuntimeError(
+            f"Refusing non-local PostgreSQL host '{host}' without "
+            "ALLOW_ISOLATED_STAGING_POSTGRES=1."
+        )
+    return normalized
+
+
+def _create_temp_pg_database(admin_url: str) -> tuple[str, Engine, sessionmaker]:
+    """Create a fresh isolated database on the test PostgreSQL server and return (db_name, engine, SM)."""
+    db_name = f"twiggy_qa_{uuid.uuid4().hex[:12]}"
+    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+    finally:
+        admin_engine.dispose()
+
+    parsed = urlparse(admin_url.replace("postgresql+psycopg://", "postgresql://"))
+    base_no_path = admin_url.rsplit("/", 1)[0]
+    test_url = f"{base_no_path}/{db_name}"
+    if parsed.query:
+        test_url = f"{base_no_path}/{db_name}?{parsed.query}"
+
+    engine = create_engine(test_url, pool_size=12, max_overflow=8, pool_pre_ping=True)
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=Session)
+    return db_name, engine, session_factory
+
+
+def _drop_temp_pg_database(admin_url: str, db_name: str, engine: Engine) -> None:
+    engine.dispose()
+    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
+                ),
+                {"db_name": db_name},
+            )
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+    finally:
+        admin_engine.dispose()
+
+
+@pytest.fixture()
+def isolated_pg():
+    admin_url = _get_validated_test_postgres_url()
+    db_name, engine, session_factory = _create_temp_pg_database(admin_url)
+    try:
+        yield engine, session_factory, db_name
+    finally:
+        _drop_temp_pg_database(admin_url, db_name, engine)
+
+
+def _create_m1_schema_on_postgres(engine: Engine) -> None:
+    """Create the exact historical M1 (7401072) PostgreSQL schema prior to migrations 005 & 006."""
+    ddl_statements = [
+        """
+        CREATE TABLE restaurants (
+            id SERIAL PRIMARY KEY,
+            dataset_id VARCHAR(32) UNIQUE,
+            name VARCHAR(150) NOT NULL UNIQUE,
+            city VARCHAR(100) NOT NULL DEFAULT '',
+            cuisine VARCHAR(100) NOT NULL DEFAULT '',
+            cuisine_type VARCHAR(100) NOT NULL,
+            description TEXT NOT NULL,
+            location VARCHAR(150) NOT NULL,
+            latitude DOUBLE PRECISION,
+            longitude DOUBLE PRECISION,
+            rating DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            opening_hours VARCHAR(50),
+            is_open BOOLEAN NOT NULL DEFAULT TRUE,
+            price_band INTEGER,
+            delivery_time INTEGER,
+            is_available BOOLEAN NOT NULL DEFAULT TRUE
+        )
+        """,
+        """
+        CREATE TABLE menu_items (
+            id SERIAL PRIMARY KEY,
+            dataset_id VARCHAR(32) UNIQUE,
+            restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+            name VARCHAR(150) NOT NULL,
+            description TEXT,
+            category VARCHAR(100),
+            veg_type VARCHAR(20) NOT NULL DEFAULT 'veg',
+            jain_friendly BOOLEAN NOT NULL DEFAULT FALSE,
+            spice_level INTEGER,
+            allergens JSON NOT NULL DEFAULT '[]',
+            price NUMERIC(10, 2) NOT NULL,
+            prep_minutes INTEGER,
+            rating DOUBLE PRECISION,
+            is_vegetarian BOOLEAN NOT NULL DEFAULT TRUE,
+            is_available BOOLEAN NOT NULL DEFAULT TRUE,
+            CONSTRAINT ck_menu_item_price_non_negative CHECK (price >= 0)
+        )
+        """,
+        """
+        CREATE TABLE users (
+            id SERIAL PRIMARY KEY,
+            user_id VARCHAR(100) NOT NULL UNIQUE,
+            email VARCHAR(255) UNIQUE,
+            password_hash VARCHAR(255),
+            delivery_address VARCHAR(300),
+            city VARCHAR(100) NOT NULL DEFAULT '',
+            diet VARCHAR(20) NOT NULL DEFAULT 'veg',
+            allergens JSON NOT NULL DEFAULT '[]',
+            default_budget NUMERIC(10, 2),
+            is_eval BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            CONSTRAINT ck_user_diet CHECK (diet IN ('veg', 'nonveg', 'jain', 'eggetarian')),
+            CONSTRAINT ck_user_default_budget_positive CHECK (default_budget IS NULL OR default_budget > 0)
+        )
+        """,
+        """
+        CREATE TABLE carts (
+            id SERIAL PRIMARY KEY,
+            user_id VARCHAR(100) NOT NULL UNIQUE,
+            restaurant_id INTEGER REFERENCES restaurants(id) ON DELETE SET NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE cart_items (
+            id SERIAL PRIMARY KEY,
+            cart_id INTEGER NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
+            menu_item_id INTEGER NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
+            quantity INTEGER NOT NULL,
+            unit_price NUMERIC(10, 2) NOT NULL,
+            CONSTRAINT uq_cart_menu_item UNIQUE (cart_id, menu_item_id),
+            CONSTRAINT ck_cart_item_quantity_positive CHECK (quantity > 0),
+            CONSTRAINT ck_cart_item_price_non_negative CHECK (unit_price >= 0)
+        )
+        """,
+        """
+        CREATE TABLE orders (
+            id SERIAL PRIMARY KEY,
+            user_id VARCHAR(100) NOT NULL,
+            restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE RESTRICT,
+            total_amount NUMERIC(10, 2) NOT NULL,
+            order_status VARCHAR(16) NOT NULL,
+            delivery_address VARCHAR(300) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            CONSTRAINT ck_order_total_non_negative CHECK (total_amount >= 0)
+        )
+        """,
+        """
+        CREATE TABLE order_items (
+            id SERIAL PRIMARY KEY,
+            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            menu_item_id INTEGER NOT NULL REFERENCES menu_items(id) ON DELETE RESTRICT,
+            item_name VARCHAR(150) NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price NUMERIC(10, 2) NOT NULL,
+            CONSTRAINT ck_order_item_quantity_positive CHECK (quantity > 0),
+            CONSTRAINT ck_order_item_price_non_negative CHECK (unit_price >= 0)
+        )
+        """,
+        """
+        CREATE TABLE chat_sessions (
+            id SERIAL PRIMARY KEY,
+            session_id VARCHAR(100) NOT NULL UNIQUE,
+            user_id VARCHAR(100) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            pending_confirmation_token VARCHAR(100),
+            pending_cart_fingerprint VARCHAR(64),
+            pending_cart_snapshot JSON,
+            pending_delivery_address VARCHAR(300),
+            pending_created_at TIMESTAMP WITH TIME ZONE
+        )
+        """,
+        """
+        CREATE TABLE chat_messages (
+            id SERIAL PRIMARY KEY,
+            chat_session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+            role VARCHAR(20) NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            CONSTRAINT ck_chat_message_role CHECK (role IN ('user', 'assistant'))
+        )
+        """,
+        """
+        CREATE TABLE schema_migrations (
+            version VARCHAR(64) PRIMARY KEY,
+            description VARCHAR(255) NOT NULL,
+            applied_at VARCHAR(64) NOT NULL
+        )
+        """,
+    ]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        for ddl in ddl_statements:
+            conn.execute(text(ddl))
+        for ver in (
+            "001_official_dataset_schema",
+            "002_sqlite_remove_legacy_constraints",
+            "003_user_auth_profiles",
+            "004_add_eggetarian_diet",
+        ):
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, description, applied_at) "
+                    "VALUES (:v, :d, :t)"
+                ),
+                {"v": ver, "d": f"Historical M1 migration {ver}", "t": now_iso},
+            )
+
+
+def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
+    engine, session_factory, _db_name = isolated_pg
+    _create_m1_schema_on_postgres(engine)
+
+    with session_factory() as s:
+        pg_version = s.execute(text("SELECT version()")).scalar()
+        assert pg_version and "PostgreSQL" in pg_version
+        seed_database(s)
+        r001 = s.scalar(select(Restaurant).where(Restaurant.dataset_id == "R001"))
+        d001 = s.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
+        assert r001 is not None and d001 is not None
+        r001_id, d001_id, d001_price = r001.id, d001.id, float(d001.price)
+
+    now = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (user_id, email, password_hash, delivery_address, city, diet, allergens, default_budget, is_eval, created_at, updated_at) "
+                "VALUES ('usr_m1_pg', 'm1pg@example.com', 'hash_placeholder', '12 MG Road, Bengaluru', 'Bengaluru', 'eggetarian', '[\"peanut\"]', 500, FALSE, :ts, :ts)"
+            ),
+            {"ts": now},
+        )
+        cart_id = conn.execute(
+            text(
+                "INSERT INTO carts (user_id, restaurant_id, created_at) "
+                "VALUES ('usr_m1_pg', :rid, :ts) RETURNING id"
+            ),
+            {"rid": r001_id, "ts": now},
+        ).scalar()
+        conn.execute(
+            text(
+                "INSERT INTO cart_items (cart_id, menu_item_id, quantity, unit_price) "
+                "VALUES (:cid, :did, 2, :price)"
+            ),
+            {"cid": cart_id, "did": d001_id, "price": d001_price},
+        )
+        order_id = conn.execute(
+            text(
+                "INSERT INTO orders (user_id, restaurant_id, total_amount, order_status, delivery_address, created_at) "
+                "VALUES ('usr_m1_pg', :rid, :tot, 'CONFIRMED', '12 MG Road, Bengaluru', :ts) RETURNING id"
+            ),
+            {"rid": r001_id, "tot": d001_price * 2, "ts": now},
+        ).scalar()
+        conn.execute(
+            text(
+                "INSERT INTO order_items (order_id, menu_item_id, item_name, quantity, unit_price) "
+                "VALUES (:oid, :did, 'Legacy Snapshot', 2, :price)"
+            ),
+            {"oid": order_id, "did": d001_id, "price": d001_price},
+        )
+        sess_id = conn.execute(
+            text(
+                "INSERT INTO chat_sessions (session_id, user_id, created_at, updated_at) "
+                "VALUES ('sess_m1_pg', 'usr_m1_pg', :ts, :ts) RETURNING id"
+            ),
+            {"ts": now},
+        ).scalar()
+        conn.execute(
+            text(
+                "INSERT INTO chat_messages (chat_session_id, role, content, created_at) "
+                "VALUES (:sid, 'user', 'Hello Genie', :ts)"
+            ),
+            {"sid": sess_id, "ts": now},
+        )
+
+    # Exact production startup sequence
+    Base.metadata.create_all(bind=engine)
+    applied = apply_migrations(engine)
+    assert MIGRATION_VERSION_005 in applied
+    assert MIGRATION_VERSION_006 in applied
+
+    # Re-running migrations must be a no-op
+    assert apply_migrations(engine) == []
+
+    tables = set(inspect(engine).get_table_names())
+    assert {"order_previews", "order_status_history"}.issubset(tables)
+
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM restaurants")).scalar() == 120
+        assert conn.execute(text("SELECT COUNT(*) FROM menu_items")).scalar() == 3000
+        assert conn.execute(text("SELECT COUNT(*) FROM users WHERE user_id = 'usr_m1_pg'")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM cart_items")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM chat_sessions")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM chat_messages")).scalar() == 1
+
+        row = conn.execute(
+            text("SELECT order_status, status_updated_at FROM orders WHERE id = :oid"),
+            {"oid": order_id},
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "ACCEPTED"
+        assert row[1] is not None
+
+        hist_count = conn.execute(
+            text("SELECT COUNT(*) FROM order_status_history WHERE order_id = :oid"),
+            {"oid": order_id},
+        ).scalar()
+        assert hist_count == 1
+
+        # Verify SERIAL sequence works after migration
+        new_hist_id = conn.execute(
+            text(
+                "INSERT INTO order_status_history (order_id, status, previous_status, note, transitioned_at) "
+                "VALUES (:oid, 'PREPARING', 'ACCEPTED', 'Sequence check', :ts) RETURNING id"
+            ),
+            {"oid": order_id, "ts": datetime.now(timezone.utc)},
+        ).scalar()
+        assert new_hist_id is not None and new_hist_id > 1
+
+
+def test_postgres_concurrent_checkout_and_invalidations(isolated_pg) -> None:
+    engine, session_factory, _db_name = isolated_pg
+    Base.metadata.create_all(bind=engine)
+    apply_migrations(engine)
+
+    with session_factory() as s:
+        seed_database(s)
+        d001 = s.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
+        d002 = s.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0002"))
+        assert d001 is not None and d002 is not None
+        d001_id, d002_id, d001_price = d001.id, d002.id, float(d001.price)
+        rest_id = d001.restaurant_id
+
+    uid = "usr_pg_conc_checkout"
+    with session_factory() as s:
+        cart_service.add_item_to_cart(
+            s,
+            AddCartItemRequest(menu_item_id=d001_id, quantity=2),
+            authenticated_user_id=uid,
+        )
+        preview = order_service.preview_order(
+            s, uid, OrderPreviewRequest(delivery_address="42 MG Road, Bengaluru")
+        )
+        conf_id = preview.confirmation_id
+
+    # 6 synchronized concurrent checkout requests with separate PG connections
+    workers = 6
+    barrier = threading.Barrier(workers)
+
+    def attempt_place(_idx: int):
+        with session_factory() as s:
+            barrier.wait(timeout=10)
+            try:
+                order = order_service.create_order_from_preview(
+                    s, uid, CreateOrderRequest(confirmation_id=conf_id)
+                )
+                return ("ok", order.id)
+            except ConflictError as exc:
+                return ("conflict", str(exc))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(attempt_place, range(workers)))
+
+    oks = [r for r in results if r[0] == "ok"]
+    conflicts = [r for r in results if r[0] == "conflict"]
+    assert len(oks) == 1, f"Expected exactly 1 order, got {results}"
+    assert len(conflicts) == workers - 1
+
+    with session_factory() as s:
+        orders = list(s.scalars(select(Order).where(Order.user_id == uid)).all())
+        assert len(orders) == 1
+        assert len(list(s.scalars(select(OrderItem).where(OrderItem.order_id == orders[0].id)).all())) == 1
+        cart = s.scalar(select(Cart).where(Cart.user_id == uid))
+        assert cart is not None and cart.restaurant_id is None
+        used_preview = s.scalar(select(OrderPreview).where(OrderPreview.confirmation_id == conf_id))
+        assert used_preview is not None and used_preview.order_id == orders[0].id
+
+    # Test two different confirmation IDs for same cart -> only 1 succeeds
+    uid2 = "usr_pg_two_confs"
+    with session_factory() as s:
+        cart_service.add_item_to_cart(
+            s,
+            AddCartItemRequest(menu_item_id=d001_id, quantity=1),
+            authenticated_user_id=uid2,
+        )
+        p1 = order_service.preview_order(s, uid2, OrderPreviewRequest(delivery_address="10 Indiranagar, Bengaluru"))
+        p2 = order_service.preview_order(s, uid2, OrderPreviewRequest(delivery_address="10 Indiranagar, Bengaluru"))
+
+    b2 = threading.Barrier(2)
+
+    def place_specific(cid: str):
+        with session_factory() as s:
+            b2.wait(timeout=10)
+            try:
+                return ("ok", order_service.create_order_from_preview(s, uid2, CreateOrderRequest(confirmation_id=cid)).id)
+            except (ConflictError, Exception) as exc:
+                return ("err", str(exc))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        r2 = list(pool.map(place_specific, [p1.confirmation_id, p2.confirmation_id]))
+    assert sum(1 for k, _ in r2 if k == "ok") == 1
+
+    # Invalidations & rollback checks
+    uid3 = "usr_pg_invalidations"
+    with session_factory() as s:
+        cart_service.add_item_to_cart(s, AddCartItemRequest(menu_item_id=d001_id, quantity=1), authenticated_user_id=uid3)
+        p_addr = order_service.preview_order(s, uid3, OrderPreviewRequest(delivery_address="11 Church St, Bengaluru"))
+
+    with session_factory() as s:
+        with pytest.raises(ForbiddenError):
+            order_service.create_order_from_preview(s, "other_user", CreateOrderRequest(confirmation_id=p_addr.confirmation_id))
+        with pytest.raises(ConflictError):
+            order_service.create_order_from_preview(
+                s,
+                uid3,
+                CreateOrderRequest(confirmation_id=p_addr.confirmation_id, delivery_address="99 Different Rd, Bengaluru"),
+            )
+        # Verify rollback left confirmation unused!
+        still_unused = s.scalar(select(OrderPreview).where(OrderPreview.confirmation_id == p_addr.confirmation_id))
+        assert still_unused is not None and still_unused.used_at is None and still_unused.order_id is None
+
+        # Price change invalidates and rolls back claim
+        item = s.get(MenuItem, d001_id)
+        assert item is not None
+        item.price = d001_price + 25.0
+        s.commit()
+        with pytest.raises(ConflictError):
+            order_service.create_order_from_preview(s, uid3, CreateOrderRequest(confirmation_id=p_addr.confirmation_id))
+        item = s.get(MenuItem, d001_id)
+        item.price = d001_price
+        s.commit()
+
+        # Expired confirmation rejected
+        p_exp = order_service.preview_order(
+            s,
+            uid3,
+            OrderPreviewRequest(delivery_address="11 Church St, Bengaluru"),
+            now=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        with pytest.raises(ConflictError):
+            order_service.create_order_from_preview(s, uid3, CreateOrderRequest(confirmation_id=p_exp.confirmation_id))
+
+        # Closed restaurant rejected and rolled back
+        rest = s.get(Restaurant, rest_id)
+        assert rest is not None
+        rest.is_open = False
+        s.commit()
+        with pytest.raises(ConflictError):
+            order_service.create_order_from_preview(s, uid3, CreateOrderRequest(confirmation_id=p_addr.confirmation_id))
+        rest = s.get(Restaurant, rest_id)
+        rest.is_open = True
+        s.commit()
+
+        # Unavailable dish rejected
+        item2 = s.get(MenuItem, d002_id)
+        assert item2 is not None
+        orig_avail = item2.is_available
+        item = s.get(MenuItem, d001_id)
+        item.is_available = False
+        s.commit()
+        with pytest.raises(ConflictError):
+            order_service.create_order_from_preview(s, uid3, CreateOrderRequest(confirmation_id=p_addr.confirmation_id))
+        item = s.get(MenuItem, d001_id)
+        item.is_available = orig_avail
+        s.commit()
+
+
+def test_postgres_concurrent_cart_operations(isolated_pg) -> None:
+    engine, session_factory, _db_name = isolated_pg
+    Base.metadata.create_all(bind=engine)
+    apply_migrations(engine)
+
+    with session_factory() as s:
+        seed_database(s)
+        r1_items = list(
+            s.scalars(select(MenuItem).join(Restaurant).where(Restaurant.dataset_id == "R001").order_by(MenuItem.id)).all()
+        )
+        r2_item = s.scalar(select(MenuItem).join(Restaurant).where(Restaurant.dataset_id == "R002"))
+        assert len(r1_items) >= 6 and r2_item is not None
+        item_ids_r1 = [i.id for i in r1_items[:6]]
+        r2_item_id = r2_item.id
+
+    # 1) 6 concurrent adds of qty 2 to SAME dish -> exactly 1 row, qty 12
+    uid_same = "usr_pg_cart_same"
+    barrier = threading.Barrier(6)
+
+    def add_same(_idx: int):
+        with session_factory() as s:
+            barrier.wait(timeout=10)
+            return cart_service.add_item_to_cart(
+                s,
+                AddCartItemRequest(menu_item_id=item_ids_r1[0], quantity=2),
+                authenticated_user_id=uid_same,
+            )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(add_same, range(6)))
+
+    with session_factory() as s:
+        carts = list(s.scalars(select(Cart).where(Cart.user_id == uid_same)).all())
+        assert len(carts) == 1
+        rows = list(s.scalars(select(CartItem).where(CartItem.cart_id == carts[0].id)).all())
+        assert len(rows) == 1
+        assert rows[0].quantity == 12
+
+    # 2) Concurrent initial cart creation with 6 different dishes from same restaurant
+    uid_diff = "usr_pg_cart_diff"
+    b_diff = threading.Barrier(6)
+
+    def add_diff(idx: int):
+        with session_factory() as s:
+            b_diff.wait(timeout=10)
+            return cart_service.add_item_to_cart(
+                s,
+                AddCartItemRequest(menu_item_id=item_ids_r1[idx], quantity=1),
+                authenticated_user_id=uid_diff,
+            )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(add_diff, range(6)))
+
+    with session_factory() as s:
+        cart = s.scalar(select(Cart).where(Cart.user_id == uid_diff))
+        assert cart is not None
+        rows = list(s.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
+        assert len(rows) == 6
+
+    # 3) Concurrent additions from DIFFERENT restaurants never violate single-restaurant rule
+    uid_mix = "usr_pg_cart_mix"
+    b_mix = threading.Barrier(2)
+
+    def add_mixed(mid: int):
+        with session_factory() as s:
+            b_mix.wait(timeout=10)
+            try:
+                cart_service.add_item_to_cart(
+                    s,
+                    AddCartItemRequest(menu_item_id=mid, quantity=1),
+                    authenticated_user_id=uid_mix,
+                )
+                return "ok"
+            except ConflictError:
+                return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mix_res = list(pool.map(add_mixed, [item_ids_r1[0], r2_item_id]))
+
+    assert mix_res.count("ok") == 1
+    assert mix_res.count("conflict") == 1
+
+
+def test_postgres_api_end_to_end_journey(isolated_pg) -> None:
+    engine, session_factory, _db_name = isolated_pg
+    Base.metadata.create_all(bind=engine)
+    apply_migrations(engine)
+    with session_factory() as s:
+        seed_database(s)
+
+    def _override_db():
+        with session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        client = TestClient(app)
+
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "email": "pg_api@example.com",
+                "password": "StrongPassword!123",
+                "city": "Bengaluru",
+                "diet": "eggetarian",
+                "allergens": ["peanut"],
+                "default_budget": 800,
+                "delivery_address": "12 MG Road, Bengaluru",
+            },
+        )
+        assert reg.status_code == 201
+        token = reg.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        assert client.post("/api/auth/login", json={"email": "pg_api@example.com", "password": "StrongPassword!123"}).status_code == 200
+        rests = client.get("/api/restaurants").json()
+        assert len(rests) > 0
+        hits = client.get("/api/restaurants/food-search", params={"query": "Chettinad Chicken"}).json()
+        assert hits["count"] > 0
+
+        menu = client.get(f"/api/restaurants/{rests[0]['id']}/menu").json()
+        d1 = next(i for i in menu if i["is_available"])
+
+        added = client.post("/api/cart/items", headers=headers, json={"menu_item_id": d1["id"], "quantity": 2})
+        assert added.status_code == 201
+        ci_id = added.json()["items"][0]["id"]
+        assert client.patch(f"/api/cart/items/{ci_id}", headers=headers, json={"quantity": 3}).status_code == 200
+
+        prev = client.post("/api/orders/preview", headers=headers, json={"delivery_address": "12 MG Road, Bengaluru"})
+        assert prev.status_code == 200
+        placed = client.post("/api/orders", headers=headers, json={"confirmation_id": prev.json()["confirmation_id"]})
+        assert placed.status_code == 201
+        oid = placed.json()["id"]
+        assert placed.json()["order_status"] == OrderStatus.PLACED.value
+
+        history = client.get("/api/orders/me", headers=headers).json()
+        assert len(history) == 1 and history[0]["id"] == oid
+        assert len(history[0]["status_history"]) >= 1
+
+        cancelled = client.post(f"/api/orders/{oid}/cancel", headers=headers)
+        assert cancelled.status_code == 200
+        assert cancelled.json()["order_status"] == OrderStatus.CANCELLED.value
+    finally:
+        app.dependency_overrides.clear()

@@ -1139,24 +1139,36 @@ textarea {
   }
 }
 
-/* Standalone Login Page */
+/* Standalone Login & Sign Up Pages */
 .auth-standalone-shell {
   min-height: 100vh;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
   padding: 24px 16px;
+  overflow-y: auto;
   background: radial-gradient(circle at top left, #ffedd5 0%, var(--bg-page) 52%, #fef3e7 100%);
 }
 
 .auth-standalone-card {
   width: 100%;
   max-width: 430px;
+  margin: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-md);
   padding: 28px 26px;
+}
+
+.auth-standalone-card.wide {
+  max-width: 560px;
+}
+
+.field-error-text {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--danger);
+  font-weight: 500;
 }
 
 .auth-header-brand {

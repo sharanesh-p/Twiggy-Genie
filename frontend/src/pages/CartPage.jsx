@@ -125,7 +125,7 @@ export function CartPage() {
                 Sign In
               </Link>
               <Link
-                to="/account?mode=register"
+                to="/signup"
                 state={{ from: location }}
                 className="btn-secondary"
                 style={{ textDecoration: 'none' }}

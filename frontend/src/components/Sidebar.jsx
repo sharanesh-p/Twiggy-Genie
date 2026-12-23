@@ -174,13 +174,13 @@ export function Sidebar({ isOpen, onClose }) {
                     </span>
                   </NavLink>
                   <NavLink
-                    to="/account?mode=register"
+                    to="/signup"
                     className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
                     onClick={onClose}
                   >
                     <span className="nav-item-left">
                       <UserIcon size={17} />
-                      Account
+                      Create Account
                     </span>
                   </NavLink>
                 </>

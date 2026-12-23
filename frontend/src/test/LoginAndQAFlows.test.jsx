@@ -1,7 +1,10 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import App from '../App';
+import App, { AppShell } from '../App';
+import { AppProvider } from '../context/AppContext';
+import { resolveAuthRedirectTarget } from '../utils/authRedirect';
 
 function jsonResponse(body, status = 200) {
   return Promise.resolve({
@@ -11,12 +14,25 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-describe('Standalone LoginPage, auth redirects, account switching, and QA edge cases', () => {
+describe('Standalone LoginPage, SignupPage, auth redirects, account switching, and QA edge cases', () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
     window.history.pushState({}, '', '/');
     vi.restoreAllMocks();
+  });
+
+  it('rejects external, protocol-relative, backslash, and auth-loop redirect targets', () => {
+    expect(resolveAuthRedirectTarget({ from: 'https://evil.example/steal' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: 'http://evil.example' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: '//evil.example/phish' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: '/\\evil.example' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: '/login' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: '/signup' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: { pathname: '/login', search: '?a=1' } })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: { pathname: '/signup' } })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: { pathname: '/cart', search: '?tab=bill' } })).toBe('/cart?tab=bill');
+    expect(resolveAuthRedirectTarget({ from: '/orders' })).toBe('/orders');
   });
 
   it('renders standalone /login without sidebar, validates fields, toggles password visibility, and redirects to requested route', async () => {
@@ -68,7 +84,6 @@ describe('Standalone LoginPage, auth redirects, account switching, and QA edge c
     });
     globalThis.fetch = fetchMock;
 
-    // Visit protected /cart while logged out -> shows Sign In prompt linking to /login
     window.history.pushState({}, '', '/cart');
     render(<App />);
     expect(await screen.findByText(/Sign in to view your cart/i)).toBeInTheDocument();
@@ -86,17 +101,15 @@ describe('Standalone LoginPage, auth redirects, account switching, and QA edge c
     fireEvent.click(screen.getByRole('button', { name: /Hide password/i }));
     expect(pwInput).toHaveAttribute('type', 'password');
 
-    // Empty email validation
+    // Empty email, malformed email, empty password validations
     fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }));
     expect(await screen.findByText(/Please enter your email address/i)).toBeInTheDocument();
 
-    // Malformed email validation
     const emailInput = screen.getByLabelText(/Email Address/i);
     fireEvent.change(emailInput, { target: { value: 'not-an-email' } });
     fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }));
     expect(await screen.findByText(/Please enter a valid email address/i)).toBeInTheDocument();
 
-    // Empty password validation
     fireEvent.change(emailInput, { target: { value: 'returning@example.com' } });
     fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }));
     expect(await screen.findByText(/Please enter your password/i)).toBeInTheDocument();
@@ -114,15 +127,148 @@ describe('Standalone LoginPage, auth redirects, account switching, and QA edge c
     expect(screen.getByRole('button', { name: /Increase quantity of Mysore Masala Dosa/i })).toBeDisabled();
   });
 
-  it('redirects already-authenticated user away from /login and clears private cart/orders on logout', async () => {
+  it('supports standalone /signup with full validation, toggles, duplicate error, auto-auth, login<->signup links, and redirect', async () => {
+    let submittedPayload = null;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const s = String(url);
+      if (s.includes('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      if (s.endsWith('/api/auth/register') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        submittedPayload = body;
+        if (body.email === 'taken@example.com') {
+          return jsonResponse({ detail: 'An account with this email already exists.' }, 409);
+        }
+        return jsonResponse(
+          {
+            access_token: 'jwt_signup_ok',
+            token_type: 'Bearer',
+            user: {
+              user_id: 'usr_new_egg',
+              email: body.email,
+              city: body.city,
+              diet: body.diet,
+              allergens: body.allergens,
+              default_budget: body.default_budget,
+              delivery_address: body.delivery_address,
+              is_eval: false,
+              created_at: '2026-12-23T12:00:00Z',
+              updated_at: '2026-12-23T12:00:00Z',
+            },
+          },
+          201
+        );
+      }
+      if (s.includes('/api/users/me')) {
+        return jsonResponse({
+          user_id: 'usr_new_egg',
+          email: 'newbie@example.com',
+          city: 'Chennai',
+          diet: 'eggetarian',
+          allergens: ['peanut', 'dairy'],
+          default_budget: 750,
+          delivery_address: '10 Anna Salai, Chennai',
+          is_eval: false,
+          created_at: '2026-12-23T12:00:00Z',
+          updated_at: '2026-12-23T12:00:00Z',
+        });
+      }
+      if (s.includes('/api/cart/me')) {
+        return jsonResponse({ id: null, user_id: 'usr_new_egg', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 });
+      }
+      if (s.includes('/api/orders/me')) return jsonResponse([]);
+      if (s.includes('/api/restaurants')) {
+        return jsonResponse([
+          { id: 1, name: 'South Kitchen', description: 'Classic', cuisine_type: 'South Indian', city: 'Chennai', location: 'Chennai', rating: 4.5, is_open: true, is_available: true },
+        ]);
+      }
+      return jsonResponse([]);
+    });
+    globalThis.fetch = fetchMock;
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    // Login -> Signup navigation
+    expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: /Create an account/i }));
+
+    // Standalone /signup hides sidebar and mobile topbar
+    expect(await screen.findByRole('heading', { name: /Create your Twiggy Genie account/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Main navigation/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('banner')).not.toBeInTheDocument();
+
+    // Signup -> Login -> Signup round trip
+    fireEvent.click(screen.getByRole('link', { name: /^Sign in$/i }));
+    expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: /Create an account/i }));
+    expect(await screen.findByRole('heading', { name: /Create your Twiggy Genie account/i })).toBeInTheDocument();
+
+    // Password & Confirm Password visibility toggles
+    const pw = screen.getByLabelText(/Password \(min 8 characters\)/i);
+    const confirmPw = screen.getByLabelText(/^Confirm Password$/i);
+    expect(pw).toHaveAttribute('type', 'password');
+    expect(confirmPw).toHaveAttribute('type', 'password');
+    fireEvent.click(screen.getByRole('button', { name: /^Show password$/i }));
+    expect(pw).toHaveAttribute('type', 'text');
+    fireEvent.click(screen.getByRole('button', { name: /^Show confirm password$/i }));
+    expect(confirmPw).toHaveAttribute('type', 'text');
+
+    // Missing fields validation
+    fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
+    expect((await screen.findAllByText(/Please enter your email address/i)).length).toBeGreaterThanOrEqual(1);
+
+    // Password mismatch validation
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'taken@example.com' } });
+    fireEvent.change(pw, { target: { value: 'StrongPass!123' } });
+    fireEvent.change(confirmPw, { target: { value: 'Mismatch!456' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
+    expect((await screen.findAllByText(/Passwords do not match/i)).length).toBeGreaterThanOrEqual(1);
+
+    // Duplicate email rejection (409)
+    fireEvent.change(confirmPw, { target: { value: 'StrongPass!123' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
+    expect(await screen.findByText(/already exists/i)).toBeInTheDocument();
+
+    // Valid registration with all profile fields & eggetarian diet
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'newbie@example.com' } });
+    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Chennai' } });
+    fireEvent.change(screen.getByLabelText(/Dietary Preference/i), { target: { value: 'eggetarian' } });
+    fireEvent.change(screen.getByLabelText(/Allergens/i), { target: { value: ' Peanut , dairy , peanut ' } });
+    fireEvent.change(screen.getByLabelText(/Default Food Budget/i), { target: { value: '750' } });
+    fireEvent.change(screen.getByLabelText(/Delivery Address/i), { target: { value: '10 Anna Salai, Chennai' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
+
+    // Automatically authenticated & redirected to /restaurants
+    expect(await screen.findByText('South Kitchen')).toBeInTheDocument();
+    expect(window.localStorage.getItem('twiggy_genie_access_token')).toBe('jwt_signup_ok');
+    expect(submittedPayload).toMatchObject({
+      email: 'newbie@example.com',
+      city: 'Chennai',
+      diet: 'eggetarian',
+      allergens: ['peanut', 'dairy'],
+      default_budget: 750,
+      delivery_address: '10 Anna Salai, Chennai',
+    });
+
+    // Simulated refresh restores authenticated profile on /account
+    window.history.pushState({}, '', '/account');
+    render(<App />);
+    expect(await screen.findByText('newbie@example.com')).toBeInTheDocument();
+    expect(screen.getAllByText(/eggetarian/i).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('redirects already-authenticated user away from /login and /signup, and clears private state on logout & account switch', async () => {
     window.localStorage.setItem('twiggy_genie_access_token', 'jwt_user_a');
 
     const fetchMock = vi.fn(async (url, options = {}) => {
       const s = String(url);
+      const auth = options?.headers?.Authorization || '';
       if (s.includes('/api/users/me')) {
         return jsonResponse({
-          user_id: 'usr_a',
-          email: 'usera@example.com',
+          user_id: auth.includes('jwt_user_b') ? 'usr_b' : 'usr_a',
+          email: auth.includes('jwt_user_b') ? 'userb@example.com' : 'usera@example.com',
           city: 'Delhi',
           diet: 'veg',
           allergens: [],
@@ -135,9 +281,7 @@ describe('Standalone LoginPage, auth redirects, account switching, and QA edge c
         return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
       }
       if (s.includes('/api/cart/me')) {
-        if (!options?.headers?.Authorization) {
-          return jsonResponse({ detail: 'Authentication required.' }, 401);
-        }
+        if (!auth) return jsonResponse({ detail: 'Authentication required.' }, 401);
         return jsonResponse({
           id: 9,
           user_id: 'usr_a',
@@ -160,20 +304,64 @@ describe('Standalone LoginPage, auth redirects, account switching, and QA edge c
     });
     globalThis.fetch = fetchMock;
 
-    window.history.pushState({}, '', '/login');
-    render(<App />);
-
     // Already authenticated user on /login redirects to /restaurants
+    window.history.pushState({}, '', '/login');
+    const first = render(<App />);
+    expect(await screen.findByText('Public Cafe')).toBeInTheDocument();
+    first.unmount();
+
+    // Already authenticated user on /signup also redirects to /restaurants
+    window.history.pushState({}, '', '/signup');
+    render(<App />);
     expect(await screen.findByText('Public Cafe')).toBeInTheDocument();
 
     // Navigate to Profile & Sign Out -> Cart must NOT retain User A's Secret Paneer Dish
     fireEvent.click(screen.getByRole('link', { name: /^Profile$/i }));
     fireEvent.click(await screen.findByRole('button', { name: /Sign Out/i }));
-    expect(await screen.findByRole('heading', { name: /Create Account/i })).toBeInTheDocument();
+    expect(await screen.findByText(/Sign in to manage your account/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Password$/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('link', { name: /^Cart$/i }));
     expect(await screen.findByText(/Sign in to view your cart/i)).toBeInTheDocument();
     expect(screen.queryByText('Secret Paneer Dish')).not.toBeInTheDocument();
+  });
+
+  it('ignores external redirect state passed to /login', async () => {
+    globalThis.fetch = vi.fn(async (url) => {
+      const s = String(url);
+      if (s.includes('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      if (s.endsWith('/api/auth/login')) {
+        return jsonResponse({
+          access_token: 'jwt_ext',
+          token_type: 'Bearer',
+          user: { user_id: 'u_ext', email: 'ext@example.com', city: '', diet: 'veg', allergens: [], is_eval: false, created_at: '2026-12-23T10:00:00Z', updated_at: '2026-12-23T10:00:00Z' },
+        });
+      }
+      if (s.includes('/api/restaurants')) {
+        return jsonResponse([
+          { id: 1, name: 'Safe Local Kitchen', description: 'Open', cuisine_type: 'Indian', city: 'Pune', location: 'Pune', rating: 4.4, is_open: true, is_available: true },
+        ]);
+      }
+      return jsonResponse([]);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: '//evil.example/phish' } }]}>
+        <AppProvider>
+          <Routes>
+            <Route path="/*" element={<AppShell />} />
+          </Routes>
+        </AppProvider>
+      </MemoryRouter>
+    );
+
+    fireEvent.change(await screen.findByLabelText(/Email Address/i), { target: { value: 'ext@example.com' } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass!123' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Sign In$/i }));
+
+    expect(await screen.findByText('Safe Local Kitchen')).toBeInTheDocument();
   });
 
   it('shows Egg (Eggetarian) indicator distinctly on MenuItemCard', async () => {
