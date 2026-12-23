@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.schemas.common import ErrorResponse
 from app.schemas.restaurant import (
+    FoodSearchMatchResponse,
+    FoodSearchResponse,
     MenuItemResponse,
     RestaurantDetailResponse,
     RestaurantResponse,
@@ -36,6 +38,44 @@ def list_restaurants(
         search=search,
     )
     return [RestaurantResponse.model_validate(r) for r in restaurants]
+
+
+@router.get(
+    "/food-search",
+    response_model=FoodSearchResponse,
+    summary="Search menu items by food query",
+    description=(
+        "Search menu items across all restaurants by dish name, ingredients, or dietary "
+        "preference. Results are sorted with available restaurants and in-stock items first."
+    ),
+)
+def search_food_items(
+    query: str = Query(..., min_length=1, max_length=150, description="Dish or food item search query"),
+    cuisine: str | None = Query(default=None, description="Optional cuisine filter"),
+    location: str | None = Query(default=None, description="Optional location filter"),
+    is_vegetarian: bool | None = Query(default=None, description="Optional vegetarian filter"),
+    db: Session = Depends(get_db),
+) -> FoodSearchResponse:
+    matches = restaurant_service.search_food_items(
+        db=db,
+        query=query,
+        cuisine=cuisine,
+        location=location,
+        is_vegetarian=is_vegetarian,
+    )
+    results = [
+        FoodSearchMatchResponse(
+            restaurant=RestaurantResponse.model_validate(m.restaurant),
+            item=MenuItemResponse.model_validate(m.item),
+            relevance_score=m.relevance_score,
+        )
+        for m in matches
+    ]
+    return FoodSearchResponse(
+        query=query.strip(),
+        count=len(results),
+        results=results,
+    )
 
 
 @router.get(

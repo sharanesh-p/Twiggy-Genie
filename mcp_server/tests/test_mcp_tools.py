@@ -81,6 +81,29 @@ async def test_search_restaurants_and_get_menu(isolated_backend_app) -> None:
 
 
 @pytest.mark.anyio
+async def test_mcp_food_search_relevance_and_no_unrelated_items(isolated_backend_app) -> None:
+    async with open_mcp_session(isolated_backend_app) as session:
+        noodle_res = await session.call_tool("search_restaurants", {"search": "fried noodles"})
+        assert not noodle_res.is_error
+        noodle_data = _parse_tool_payload(noodle_res)
+        assert noodle_data["match_type"] == "food_items"
+        noodle_names = [i["name"] for i in noodle_data["matching_items"]]
+        assert "Veg Hakka Noodles" in noodle_names
+        assert "Burnt Garlic Fried Rice" not in noodle_names
+
+        rice_res = await session.call_tool("search_restaurants", {"search": "fried rice"})
+        assert not rice_res.is_error
+        rice_data = _parse_tool_payload(rice_res)
+        assert [i["name"] for i in rice_data["matching_items"]] == ["Burnt Garlic Fried Rice"]
+
+        none_res = await session.call_tool("search_restaurants", {"search": "sushi"})
+        assert not none_res.is_error
+        none_data = _parse_tool_payload(none_res)
+        assert none_data["count"] == 0
+        assert none_data["matching_items"] == []
+
+
+@pytest.mark.anyio
 async def test_full_cart_and_order_flow_via_mcp(isolated_backend_app) -> None:
     user_id = "mcp-user-1"
     async with open_mcp_session(isolated_backend_app) as session:

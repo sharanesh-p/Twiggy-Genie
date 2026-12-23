@@ -27,9 +27,11 @@ export function ChatPage() {
     cart,
     sendMessage,
     confirmOrder,
+    addItemDirectly,
   } = useApp();
 
   const [input, setInput] = useState('');
+  const [showToolDebug, setShowToolDebug] = useState(false);
   const bottomRef = useRef(null);
 
   useEffect(() => {
@@ -78,15 +80,27 @@ export function ChatPage() {
           </p>
         </div>
 
-        {cart.item_count > 0 && (
-          <Link
-            to="/cart"
-            className="btn-secondary"
-            style={{ textDecoration: 'none', whiteSpace: 'nowrap', flexShrink: 0 }}
-          >
-            Cart: {cart.item_count} · {formatINR(cart.total_amount)}
-          </Link>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {import.meta.env.DEV && (
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: '6px 10px', fontSize: '0.76rem' }}
+              onClick={() => setShowToolDebug((v) => !v)}
+            >
+              {showToolDebug ? 'Hide Debug' : 'Tool Debug'}
+            </button>
+          )}
+          {cart.item_count > 0 && (
+            <Link
+              to="/cart"
+              className="btn-secondary"
+              style={{ textDecoration: 'none', whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              Cart: {cart.item_count} · {formatINR(cart.total_amount)}
+            </Link>
+          )}
+        </div>
       </div>
 
       <div className="chat-messages">
@@ -146,6 +160,8 @@ export function ChatPage() {
               confirmBusy={isConfirmingOrder}
               onAskForMenu={handleAskForMenu}
               onAskGenieAdd={handleAskGenieAdd}
+              onDirectAdd={addItemDirectly}
+              showToolDebug={showToolDebug}
               onConfirmOrder={(deliveryAddress) =>
                 confirmOrder({ confirm: true, deliveryAddress })
               }

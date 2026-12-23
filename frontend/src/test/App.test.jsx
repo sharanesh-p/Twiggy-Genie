@@ -345,4 +345,158 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     expect(await screen.findByText(/Order #7 — Spice Route Kitchen/i)).toBeInTheDocument();
     expect(screen.getByText(/Paneer Tikka Masala/i)).toBeInTheDocument();
   });
+
+  it('renders Markdown formatting cleanly, hides MCP debug noise, and sorts food result cards by availability', async () => {
+    const fetchMock = vi.fn((url, options = {}) => {
+      if (url.includes('/api/chat/health')) {
+        return jsonResponse({
+          status: 'ok',
+          llm_configured: true,
+          llm_provider: 'gemini',
+          llm_model: 'gemini-2.5-flash',
+          mcp_connected: true,
+          mcp_server_url: 'http://localhost:8001/mcp',
+          discovered_tools: ['search_restaurants'],
+        });
+      }
+      if (url.includes('/api/cart/items') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        return jsonResponse(
+          {
+            id: 5,
+            user_id: body.user_id,
+            restaurant_id: 3,
+            restaurant_name: 'Wok & Dragon',
+            items: [
+              {
+                id: 21,
+                menu_item_id: body.menu_item_id,
+                item_name: 'Veg Hakka Noodles',
+                is_vegetarian: true,
+                quantity: 1,
+                unit_price: 220,
+                subtotal: 220,
+              },
+            ],
+            item_count: 1,
+            total_amount: 220,
+          },
+          201
+        );
+      }
+      if (url.includes('/api/cart/')) {
+        return jsonResponse({
+          id: null,
+          user_id: 'u1',
+          restaurant_id: null,
+          restaurant_name: null,
+          items: [],
+          item_count: 0,
+          total_amount: 0,
+        });
+      }
+      if (url.includes('/api/orders/user/')) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith('/api/chat') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        return jsonResponse({
+          session_id: 'sess_food_ui',
+          user_id: body.user_id,
+          reply: '### Noodle Matches\n\n- **Veg Hakka Noodles** — ₹220 at Wok & Dragon\n- **Midnight Noodles** — ₹210 (Restaurant closed)',
+          tool_calls: [
+            {
+              tool_name: 'search_restaurants',
+              arguments: { search: 'fried noodles' },
+              is_error: false,
+              blocked_for_confirmation: false,
+              result: {
+                success: true,
+                match_type: 'food_items',
+                count: 2,
+                matching_items: [
+                  {
+                    restaurant_id: 9,
+                    restaurant_name: 'Closed Noodle Bar',
+                    restaurant_is_available: false,
+                    restaurant_rating: 4.8,
+                    restaurant_delivery_time: 20,
+                    menu_item_id: 99,
+                    name: 'Midnight Noodles',
+                    description: 'Late night stir-fried noodles.',
+                    category: 'Noodles',
+                    price: 210,
+                    is_vegetarian: true,
+                    is_available: true,
+                  },
+                  {
+                    restaurant_id: 3,
+                    restaurant_name: 'Wok & Dragon',
+                    restaurant_is_available: true,
+                    restaurant_rating: 4.4,
+                    restaurant_delivery_time: 35,
+                    menu_item_id: 19,
+                    name: 'Veg Hakka Noodles',
+                    description: 'Wok-tossed noodles with crunchy bell peppers.',
+                    category: 'Noodles',
+                    price: 220,
+                    is_vegetarian: true,
+                    is_available: true,
+                  },
+                  {
+                    restaurant_id: 3,
+                    restaurant_name: 'Wok & Dragon',
+                    restaurant_is_available: true,
+                    restaurant_rating: 4.4,
+                    restaurant_delivery_time: 35,
+                    menu_item_id: 20,
+                    name: 'Schezwan Noodles',
+                    description: 'Spicy noodles.',
+                    category: 'Noodles',
+                    price: 240,
+                    is_vegetarian: true,
+                    is_available: false,
+                  },
+                ],
+              },
+            },
+          ],
+          requires_confirmation: false,
+          pending_order: null,
+          order: null,
+        });
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<App />);
+
+    const input = await screen.findByLabelText(/Message Twiggy Genie/i);
+    fireEvent.change(input, { target: { value: 'fried noodles' } });
+    fireEvent.click(screen.getByRole('button', { name: /Send/i }));
+
+    // Markdown bold renders as <strong> without literal **
+    const boldEl = await screen.findByText('Veg Hakka Noodles', { selector: 'strong' });
+    expect(boldEl).toBeInTheDocument();
+    expect(screen.queryByText(/\*\*Veg Hakka Noodles\*\*/)).not.toBeInTheDocument();
+
+    // Repetitive MCP debug pill is hidden in customer UI
+    expect(screen.queryByText(/MCP: search_restaurants/i)).not.toBeInTheDocument();
+
+    // Available Now section and Unavailable Restaurants section render in order
+    expect(screen.getByText(/Available Now/i)).toBeInTheDocument();
+    expect(screen.getByText(/Currently Unavailable Restaurants/i)).toBeInTheDocument();
+
+    // Out-of-stock and closed-restaurant buttons are disabled
+    expect(screen.getByRole('button', { name: /Out of Stock/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Restaurant Unavailable/i })).toBeDisabled();
+
+    // Available in-stock item Add to Cart works via POST /api/cart/items
+    const addBtn = screen.getByRole('button', { name: /^Add to Cart$/i });
+    expect(addBtn).toBeEnabled();
+    fireEvent.click(addBtn);
+
+    expect(await screen.findByText(/Added to cart/i)).toBeInTheDocument();
+  });
 });

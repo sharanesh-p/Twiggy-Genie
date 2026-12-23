@@ -37,3 +37,19 @@ class RestaurantDetailResponse(RestaurantResponse):
     """Restaurant details including its menu items."""
 
     menu_items: list[MenuItemResponse] = []
+
+
+class FoodSearchMatchResponse(BaseModel):
+    """Single menu item search hit paired with its parent restaurant metadata."""
+
+    restaurant: RestaurantResponse
+    item: MenuItemResponse
+    relevance_score: float
+
+
+class FoodSearchResponse(BaseModel):
+    """Structured response for food-item relevance search."""
+
+    query: str
+    count: int
+    results: list[FoodSearchMatchResponse]

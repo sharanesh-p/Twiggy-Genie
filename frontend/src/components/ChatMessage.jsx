@@ -1,30 +1,58 @@
 import React from 'react';
 import { formatINR, formatOrderStatus } from '../utils/formatters';
+import { FoodResultCard } from './FoodResultCard';
+import { MarkdownContent } from './MarkdownContent';
 import { MenuItemCard } from './MenuItemCard';
 import { OrderConfirmationCard } from './OrderConfirmationCard';
 import { RestaurantCard } from './RestaurantCard';
+
+function sortFoodItemsByAvailability(items) {
+  return [...items].sort((a, b) => {
+    const restA = a.restaurant_is_available !== false ? 0 : 1;
+    const restB = b.restaurant_is_available !== false ? 0 : 1;
+    if (restA !== restB) return restA - restB;
+    const itemA = a.is_available ? 0 : 1;
+    const itemB = b.is_available ? 0 : 1;
+    return itemA - itemB;
+  });
+}
+
+function sortRestaurantsByAvailability(restaurants) {
+  return [...restaurants].sort((a, b) => {
+    const availA = a.is_available ? 0 : 1;
+    const availB = b.is_available ? 0 : 1;
+    return availA - availB;
+  });
+}
 
 export function ChatMessage({
   message,
   activePendingToken,
   onAskForMenu,
   onAskGenieAdd,
+  onDirectAdd,
   onConfirmOrder,
   onCancelOrder,
   confirmBusy,
   chatBusy,
+  showToolDebug = false,
 }) {
   const isUser = message.role === 'user';
   const toolCalls = message.toolCalls || [];
 
   // Extract structured tool results returned by MCP tools
+  const matchingItems = [];
   const restaurants = [];
   const menuGroups = [];
 
   for (const tc of toolCalls) {
     if (tc.is_error || !tc.result) continue;
-    if (tc.tool_name === 'search_restaurants' && Array.isArray(tc.result.restaurants)) {
-      restaurants.push(...tc.result.restaurants);
+    if (tc.tool_name === 'search_restaurants') {
+      if (Array.isArray(tc.result.matching_items) && tc.result.matching_items.length > 0) {
+        matchingItems.push(...tc.result.matching_items);
+      } else if (Array.isArray(tc.result.restaurants)) {
+        restaurants.push(...tc.result.restaurants);
+      }
     }
     if (tc.tool_name === 'get_restaurant_menu' && Array.isArray(tc.result.menu_items)) {
       menuGroups.push({
@@ -34,15 +62,26 @@ export function ChatMessage({
     }
   }
 
+  const sortedMatchingItems = sortFoodItemsByAvailability(matchingItems);
+  const availableFoodItems = sortedMatchingItems.filter(
+    (item) => item.restaurant_is_available !== false
+  );
+  const unavailableFoodItems = sortedMatchingItems.filter(
+    (item) => item.restaurant_is_available === false
+  );
+  const sortedRestaurants = sortRestaurantsByAvailability(restaurants);
+
   const orderStatusInfo = message.order ? formatOrderStatus(message.order.order_status) : null;
 
   return (
     <div className={`message-row ${isUser ? 'user' : 'assistant'}`}>
       <span className="message-meta">{isUser ? 'You' : 'Twiggy Genie'}</span>
 
-      <div className="message-bubble">{message.content}</div>
+      <div className="message-bubble">
+        {isUser ? message.content : <MarkdownContent content={message.content} />}
+      </div>
 
-      {!isUser && toolCalls.length > 0 && (
+      {!isUser && showToolDebug && toolCalls.length > 0 && (
         <div className="tool-pills" aria-label="MCP tools executed">
           {toolCalls.map((tc, idx) => (
             <span
@@ -58,9 +97,41 @@ export function ChatMessage({
         </div>
       )}
 
-      {!isUser && restaurants.length > 0 && (
+      {!isUser && availableFoodItems.length > 0 && (
+        <div className="food-results-section" aria-label="Matching available food results">
+          <div className="food-section-heading">Available Now</div>
+          <div className="inline-results-grid">
+            {availableFoodItems.map((item) => (
+              <FoodResultCard
+                key={`${item.restaurant_id}-${item.menu_item_id}`}
+                item={item}
+                disabled={chatBusy}
+                onDirectAdd={onDirectAdd}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {!isUser && unavailableFoodItems.length > 0 && (
+        <div className="food-results-section" aria-label="Matching unavailable restaurant results">
+          <div className="food-section-heading muted">Currently Unavailable Restaurants</div>
+          <div className="inline-results-grid">
+            {unavailableFoodItems.map((item) => (
+              <FoodResultCard
+                key={`${item.restaurant_id}-${item.menu_item_id}`}
+                item={item}
+                disabled={chatBusy}
+                onDirectAdd={onDirectAdd}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {!isUser && sortedRestaurants.length > 0 && (
         <div className="inline-results-grid" aria-label="Restaurant results">
-          {restaurants.map((rest) => (
+          {sortedRestaurants.map((rest) => (
             <RestaurantCard
               key={rest.restaurant_id ?? rest.id}
               restaurant={rest}
@@ -72,26 +143,38 @@ export function ChatMessage({
       )}
 
       {!isUser &&
-        menuGroups.map((group, gIdx) => (
-          <div key={`menu-${gIdx}`} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {group.restaurant && (
-              <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                Menu — {group.restaurant.name} ({group.items.length} items)
+        menuGroups.map((group, gIdx) => {
+          const restaurantOpen = group.restaurant?.is_available !== false;
+          const sortedMenuItems = [...group.items].sort(
+            (a, b) => (a.is_available ? 0 : 1) - (b.is_available ? 0 : 1)
+          );
+          return (
+            <div key={`menu-${gIdx}`} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {group.restaurant && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                    Menu — {group.restaurant.name} ({group.items.length} items)
+                  </span>
+                  <span className={`avail-badge ${restaurantOpen ? 'open' : 'closed'}`}>
+                    {restaurantOpen ? 'Open' : 'Unavailable'}
+                  </span>
+                </div>
+              )}
+              <div className="inline-results-grid" aria-label="Menu results">
+                {sortedMenuItems.map((item) => (
+                  <MenuItemCard
+                    key={item.menu_item_id ?? item.id}
+                    item={item}
+                    restaurantName={group.restaurant?.name || ''}
+                    disabled={chatBusy || !restaurantOpen}
+                    onDirectAdd={onDirectAdd ? (id) => onDirectAdd(id, 1) : undefined}
+                    onAskGenieAdd={onAskGenieAdd}
+                  />
+                ))}
               </div>
-            )}
-            <div className="inline-results-grid" aria-label="Menu results">
-              {group.items.map((item) => (
-                <MenuItemCard
-                  key={item.menu_item_id ?? item.id}
-                  item={item}
-                  restaurantName={group.restaurant?.name || ''}
-                  disabled={chatBusy}
-                  onAskGenieAdd={onAskGenieAdd}
-                />
-              ))}
             </div>
-          </div>
-        ))}
+          );
+        })}
 
       {!isUser && message.requiresConfirmation && message.pendingOrder && (
         <OrderConfirmationCard

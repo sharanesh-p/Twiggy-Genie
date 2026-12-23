@@ -108,6 +108,20 @@ class TwiggyBackendClient:
             params["location"] = location.strip()
         return await self._request("GET", "/api/restaurants", params=params)
 
+    async def search_food_items(
+        self,
+        *,
+        query: str,
+        cuisine: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"query": query.strip()}
+        if cuisine and cuisine.strip():
+            params["cuisine"] = cuisine.strip()
+        if location and location.strip():
+            params["location"] = location.strip()
+        return await self._request("GET", "/api/restaurants/food-search", params=params)
+
     async def get_restaurant(self, restaurant_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/api/restaurants/{restaurant_id}")
 

@@ -83,15 +83,19 @@ def create_mcp_server(
     @server.tool(
         name="search_restaurants",
         description=(
-            "Search or list restaurants in Twiggy Genie with optional text search, "
-            "cuisine, and location filters. Returns restaurant IDs, cuisine, rating, "
-            "delivery time, and availability."
+            "Search Twiggy Genie by dish/food item query (e.g. 'fried noodles', 'chicken momos', "
+            "'vegetarian pizza') OR browse restaurants by cuisine/location/name. "
+            "When searching for a food item, returns ONLY restaurants offering relevant matching "
+            "menu items sorted with available restaurants and in-stock items first."
         ),
     )
     async def search_restaurants(
         search: Annotated[
             str | None,
-            Field(default=None, description="Optional keyword matching restaurant name, cuisine, or description"),
+            Field(
+                default=None,
+                description="Dish/food query (e.g. 'fried noodles', 'fried rice', 'vegetarian pizza') or restaurant name",
+            ),
         ] = None,
         cuisine: Annotated[
             str | None,
@@ -102,9 +106,76 @@ def create_mcp_server(
             Field(default=None, description="Optional neighborhood or city filter"),
         ] = None,
     ) -> dict[str, Any]:
+        cleaned_search = search.strip() if search else ""
         try:
+            if cleaned_search:
+                food_payload = await client.search_food_items(
+                    query=cleaned_search,
+                    cuisine=cuisine,
+                    location=location,
+                )
+                food_results = food_payload.get("results", [])
+                if food_results:
+                    seen_rest_ids: set[int] = set()
+                    matched_restaurants: list[dict[str, Any]] = []
+                    matching_items: list[dict[str, Any]] = []
+
+                    for entry in food_results:
+                        rest = entry["restaurant"]
+                        item = entry["item"]
+                        if rest["id"] not in seen_rest_ids:
+                            seen_rest_ids.add(rest["id"])
+                            matched_restaurants.append(_format_restaurant_summary(rest))
+                        matching_items.append(
+                            {
+                                "restaurant_id": rest["id"],
+                                "restaurant_name": rest["name"],
+                                "restaurant_is_available": rest["is_available"],
+                                "restaurant_rating": rest["rating"],
+                                "restaurant_delivery_time": rest["delivery_time"],
+                                "restaurant_location": rest["location"],
+                                **_format_menu_item(item),
+                            }
+                        )
+
+                    return {
+                        "success": True,
+                        "match_type": "food_items",
+                        "query": cleaned_search,
+                        "count": len(matched_restaurants),
+                        "item_count": len(matching_items),
+                        "restaurants": matched_restaurants,
+                        "matching_items": matching_items,
+                    }
+
+                # No dish matched; check if query matches a restaurant name/cuisine directly
+                restaurants = await client.search_restaurants(
+                    search=cleaned_search,
+                    cuisine=cuisine,
+                    location=location,
+                )
+                if not restaurants:
+                    return {
+                        "success": True,
+                        "match_type": "none",
+                        "query": cleaned_search,
+                        "count": 0,
+                        "item_count": 0,
+                        "restaurants": [],
+                        "matching_items": [],
+                        "message": f"No matching menu items or restaurants were found for '{cleaned_search}'.",
+                    }
+                return {
+                    "success": True,
+                    "match_type": "restaurants",
+                    "query": cleaned_search,
+                    "count": len(restaurants),
+                    "restaurants": [_format_restaurant_summary(r) for r in restaurants],
+                    "matching_items": [],
+                }
+
             restaurants = await client.search_restaurants(
-                search=search,
+                search=None,
                 cuisine=cuisine,
                 location=location,
             )
@@ -113,8 +184,10 @@ def create_mcp_server(
 
         return {
             "success": True,
+            "match_type": "restaurants",
             "count": len(restaurants),
             "restaurants": [_format_restaurant_summary(r) for r in restaurants],
+            "matching_items": [],
         }
 
     @server.tool(
