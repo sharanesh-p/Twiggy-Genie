@@ -23,7 +23,7 @@ from app.schemas.chat import (
 )
 from app.services.conversation_store import (
     ConversationSession,
-    InMemoryConversationStore,
+    DatabaseConversationStore,
     PendingOrderConfirmation,
 )
 from app.services.llm_provider import BaseLLMProvider, LLMMessage
@@ -141,7 +141,7 @@ class ChatOrchestrator:
         *,
         settings: Settings,
         mcp_client: MCPClient,
-        conversation_store: InMemoryConversationStore,
+        conversation_store: DatabaseConversationStore,
         llm_provider_factory: Callable[[Settings], BaseLLMProvider],
         max_tool_iterations: int = 8,
     ) -> None:
@@ -172,6 +172,7 @@ class ChatOrchestrator:
 
         if request.delivery_address and session.pending_confirmation is not None:
             session.pending_confirmation.delivery_address = request.delivery_address
+            self.store.set_pending_confirmation(session, session.pending_confirmation)
 
         # Determine whether this turn carries explicit user approval for a pending order
         confirmed_fingerprint_for_turn: str | None = None
@@ -273,13 +274,13 @@ class ChatOrchestrator:
 
                 # Any cart mutation invalidates prior order confirmations
                 if tc.name in _CART_MUTATING_TOOLS and not mcp_result.is_error:
-                    session.pending_confirmation = None
+                    self.store.set_pending_confirmation(session, None)
                     confirmed_fingerprint_for_turn = None
                     requires_confirmation = False
 
                 if tc.name == "place_order" and not mcp_result.is_error:
                     placed_order = mcp_result.data.get("order")
-                    session.pending_confirmation = None
+                    self.store.set_pending_confirmation(session, None)
                     confirmed_fingerprint_for_turn = None
                     requires_confirmation = False
 
@@ -359,12 +360,13 @@ class ChatOrchestrator:
             }
 
         # Store or refresh pending confirmation so the user must explicitly approve this exact cart
-        session.pending_confirmation = PendingOrderConfirmation(
+        pending = PendingOrderConfirmation(
             confirmation_token=f"conf_{uuid.uuid4().hex[:10]}",
             cart_fingerprint=current_fingerprint,
             cart_snapshot=live_cart,
             delivery_address=candidate_address,
         )
+        self.store.set_pending_confirmation(session, pending)
 
         reason = (
             "A valid delivery address (at least 5 characters) and explicit confirmation are required before placing the order."
@@ -394,7 +396,7 @@ class ChatOrchestrator:
         pending = session.pending_confirmation
 
         if not request.confirm:
-            session.pending_confirmation = None
+            self.store.set_pending_confirmation(session, None)
             reply = "Order confirmation cancelled. Your cart remains unchanged."
             self.store.append_message(session, "assistant", reply)
             return ConfirmOrderResponse(
@@ -411,7 +413,7 @@ class ChatOrchestrator:
 
         live_cart = await self._fetch_live_cart(session.user_id)
         if not live_cart.get("items"):
-            session.pending_confirmation = None
+            self.store.set_pending_confirmation(session, None)
             raise ValidationDomainError("Cannot confirm order because the cart is now empty.")
 
         current_fingerprint = compute_cart_fingerprint(live_cart)
@@ -423,7 +425,7 @@ class ChatOrchestrator:
                 cart_snapshot=live_cart,
                 delivery_address=request.delivery_address or pending.delivery_address,
             )
-            session.pending_confirmation = refreshed
+            self.store.set_pending_confirmation(session, refreshed)
             reply = (
                 "Your cart changed after the previous confirmation prompt. "
                 "Please review the updated cart summary and confirm again."
@@ -454,7 +456,7 @@ class ChatOrchestrator:
             )
 
         order = mcp_result.data.get("order") or {}
-        session.pending_confirmation = None
+        self.store.set_pending_confirmation(session, None)
         reply = (
             f"Order #{order.get('id')} has been placed with status {order.get('order_status')} "
             f"(Total: ₹{order.get('total_amount')})."

@@ -235,7 +235,7 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
 - `POST /api/chat` — Send a natural-language message (`user_id`, `message`, optional `session_id`, `delivery_address`, `confirm_order`).
 - `POST /api/chat/confirm` — Explicitly confirm (`confirm: true`) or cancel (`confirm: false`) a pending order summary.
 - `GET /api/chat/health` — Reports LLM config readiness (without exposing keys) and live MCP server connectivity + discovered tools.
-- `GET /api/chat/sessions/{session_id}?user_id=...` — Retrieves bounded in-memory conversation history and pending order state (enforces `user_id` ownership).
+- `GET /api/chat/sessions/{session_id}?user_id=...` — Retrieves bounded database-persisted conversation history and pending order state (enforces `user_id` ownership).
 
 **Order Confirmation Behavior:**
 - The orchestrator enforces a server-side confirmation gate before `place_order` can execute.
@@ -322,9 +322,9 @@ npm run build
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
-- **Prototype Identity & Memory Limitations:**
-  - `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent cross-user access across carts, orders, and chat sessions, and the orchestrator overwrites any LLM-supplied `user_id` with the session's `user_id`.
-  - Conversation history is stored in process memory (`InMemoryConversationStore`) capped at `CHAT_HISTORY_LIMIT` messages per session and resets when the backend restarts.
+- **Prototype Identity Limitation:**
+  - `user_id` is currently a lightweight session/user string identifier without JWT or OAuth authentication. Ownership checks prevent cross-user access across carts, orders, and chat sessions, and the orchestrator overwrites any LLM-supplied `user_id` with the session's `user_id`, though persistent session storage does not make caller-supplied `user_id` authenticated.
+  - Conversation sessions, messages (up to `CHAT_HISTORY_LIMIT` per session), and pending order confirmation metadata are persisted in SQLite (development) or PostgreSQL (production) via `DatabaseConversationStore` (`chat_sessions` and `chat_messages` tables), surviving server restarts without storing API keys or Gemini thought signatures.
 
 ## Current Project Status
 
@@ -333,4 +333,5 @@ npm run build
 - **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
 - **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
 - **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
-- **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests (`25` backend + `4` MCP + `3` frontend tests), `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`. See [DEPLOYMENT.md](DEPLOYMENT.md) to deploy with your cloud & LLM credentials.
+- **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests, `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`.
+- **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments (`31` backend tests, `4` MCP tests, `3` frontend tests).

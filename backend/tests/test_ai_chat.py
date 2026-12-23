@@ -23,7 +23,7 @@ from app.core.exceptions import ConfigurationError  # noqa: E402
 from app.database.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.chat_orchestrator import ChatOrchestrator  # noqa: E402
-from app.services.conversation_store import InMemoryConversationStore  # noqa: E402
+from app.services.conversation_store import DatabaseConversationStore  # noqa: E402
 from app.services.llm_provider import (  # noqa: E402
     BaseLLMProvider,
     GeminiLLMProvider,
@@ -82,7 +82,7 @@ async def open_wired_chat_client(
     settings_override: Settings | None = None,
     mcp_client_override: MCPClient | None = None,
     max_history: int = 20,
-) -> AsyncGenerator[tuple[httpx.AsyncClient, InMemoryConversationStore], None]:
+) -> AsyncGenerator[tuple[httpx.AsyncClient, DatabaseConversationStore], None]:
     """Wire FastAPI app -> real MCPClient (Streamable HTTP) -> real MCPServer -> test DB."""
     TestingSessionLocal = sessionmaker(
         autocommit=False,
@@ -97,7 +97,10 @@ async def open_wired_chat_client(
 
     app.dependency_overrides[get_db] = _override_get_db
 
-    store = InMemoryConversationStore(max_history=max_history)
+    store = DatabaseConversationStore(
+        session_factory=TestingSessionLocal,
+        max_history=max_history,
+    )
     effective_settings = settings_override or Settings(
         llm_provider="openai_compatible",
         llm_api_key="test-key-not-secret",

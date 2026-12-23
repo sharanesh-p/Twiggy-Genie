@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session  # noqa: F401
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ConfigurationError
+from app.database.session import SessionLocal
 from app.schemas.chat import (
     ChatHealthResponse,
     ChatRequest,
@@ -15,25 +16,21 @@ from app.schemas.chat import (
 )
 from app.schemas.common import ErrorResponse
 from app.services.chat_orchestrator import ChatOrchestrator
-from app.services.conversation_store import InMemoryConversationStore
+from app.services.conversation_store import DatabaseConversationStore
 from app.services.llm_provider import create_llm_provider, validate_llm_configuration
 from app.services.mcp_client import MCPClient
 
 router = APIRouter(prefix="/chat", tags=["Chat & AI Assistant"])
 
-_conversation_store: InMemoryConversationStore | None = None
-
 
 def get_conversation_store(
     settings: Settings = Depends(get_settings),
-) -> InMemoryConversationStore:
-    """Return singleton in-memory conversation store configured with CHAT_HISTORY_LIMIT."""
-    global _conversation_store
-    if _conversation_store is None:
-        _conversation_store = InMemoryConversationStore(
-            max_history=settings.chat_history_limit
-        )
-    return _conversation_store
+) -> DatabaseConversationStore:
+    """Return a database-backed conversation store configured with CHAT_HISTORY_LIMIT."""
+    return DatabaseConversationStore(
+        session_factory=SessionLocal,
+        max_history=settings.chat_history_limit,
+    )
 
 
 def get_mcp_client(settings: Settings = Depends(get_settings)) -> MCPClient:
@@ -47,7 +44,7 @@ def get_mcp_client(settings: Settings = Depends(get_settings)) -> MCPClient:
 def get_chat_orchestrator(
     settings: Settings = Depends(get_settings),
     mcp_client: MCPClient = Depends(get_mcp_client),
-    store: InMemoryConversationStore = Depends(get_conversation_store),
+    store: DatabaseConversationStore = Depends(get_conversation_store),
 ) -> ChatOrchestrator:
     """Dependency building the ChatOrchestrator for a request."""
     return ChatOrchestrator(

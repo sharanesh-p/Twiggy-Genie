@@ -32,8 +32,8 @@ flowchart LR
 - **AI & MCP Orchestration (Stage 4)**:
   - `MCPClient` (`backend/app/services/mcp_client.py`) connects to `MCP_SERVER_URL` over Streamable HTTP using the official Python MCP SDK (`mcp==2.4.0`), dynamically discovering the 9 MCP tools and their JSON schemas.
   - `BaseLLMProvider` (`backend/app/services/llm_provider.py`) provides pluggable implementations for `OpenAICompatibleLLMProvider` (`openai` SDK) and `GeminiLLMProvider` (`google-genai` SDK), validating `LLM_API_KEY` and `LLM_MODEL` before execution.
-  - `ChatOrchestrator` (`backend/app/services/chat_orchestrator.py`) runs multi-step tool-calling loops, enforces `session.user_id` on all user-scoped tool calls, and gates `place_order` behind a deterministic cart-fingerprint + delivery-address confirmation check.
-  - `InMemoryConversationStore` (`backend/app/services/conversation_store.py`) retains up to `CHAT_HISTORY_LIMIT` messages per owned session in process memory.
+  - `ChatOrchestrator` (`backend/app/services/chat_orchestrator.py`) runs multi-step tool-calling loops, enforces `session.user_id` on all user-scoped tool calls, preserves provider-native function-call metadata (such as Gemini `thought_signature`s) in-turn, and gates `place_order` behind a deterministic cart-fingerprint + delivery-address confirmation check.
+  - `DatabaseConversationStore` (`backend/app/services/conversation_store.py`) persists sessions, bounded message history (up to `CHAT_HISTORY_LIMIT`), and pending order confirmation metadata in SQLite/PostgreSQL (`chat_sessions` and `chat_messages` tables) without storing API keys, provider secrets, or Gemini `thought_signature`s.
 - **Persistence Layer**: Uses SQLAlchemy ORM with SQLite for local development and PostgreSQL-compatible types/queries for smooth migration via `DATABASE_URL`.
 
 ### 2.3 Twiggy MCP Server (`mcp_server/`)
@@ -62,6 +62,8 @@ To ensure portability from SQLite to PostgreSQL:
   - `cart_items`: `id`, `cart_id` (FK), `menu_item_id` (FK), `quantity` (`> 0`), `unit_price`
   - `orders`: `id`, `user_id`, `restaurant_id` (FK), `total_amount`, `order_status` (`PLACED`, `CONFIRMED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `CANCELLED`), `delivery_address`, `created_at`
   - `order_items`: `id`, `order_id` (FK), `menu_item_id` (FK), `item_name` (snapshot), `quantity` (`> 0`), `unit_price` (snapshot)
+  - `chat_sessions`: `id`, `session_id` (unique), `user_id`, `created_at`, `updated_at`, `pending_confirmation_token`, `pending_cart_fingerprint`, `pending_cart_snapshot` (JSON), `pending_delivery_address`, `pending_created_at`
+  - `chat_messages`: `id`, `chat_session_id` (FK -> `chat_sessions.id`), `role` (`'user'` or `'assistant'`), `content`, `created_at`
 
 ### Initial Scope & Known Limitations
 - **Session-based User Identity:** Stage 2 uses a lightweight `user_id` string (user/session identifier) without JWT/OAuth authentication. Ownership checks verify that `cart_item.cart.user_id` and `order.user_id` match the requesting `user_id`, which assumes trusted client/MCP session IDs until authentication is added if required later.

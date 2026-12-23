@@ -24,6 +24,8 @@ def test_database_tables_initialized(test_db_engine) -> None:
         "cart_items",
         "orders",
         "order_items",
+        "chat_sessions",
+        "chat_messages",
     }
     assert expected_tables.issubset(table_names)
 
