@@ -4,7 +4,12 @@ import { FoodPreferencePicker } from '../components/FoodPreferencePicker';
 import { getUserInitials } from '../components/ProfileAvatarControl';
 import { useApp } from '../context/AppContext';
 import {
+  EGG_ALLERGY_CHIP_BLOCKED_MSG,
+  EGG_ALLERGY_DIET_DISABLED_MSG,
+  EGG_ALLERGY_EXISTING_CONFLICT_MSG,
   getOnboardingPathForUser,
+  hasEggAllergy,
+  hasEggDietAllergyConflict,
   OFFICIAL_ALLERGEN_OPTIONS,
 } from '../utils/authRedirect';
 import { formatDateTime, formatINR } from '../utils/formatters';
@@ -33,6 +38,7 @@ export function AccountPage() {
   const [coords, setCoords] = useState(null);
   const [geoMsg, setGeoMsg] = useState(null);
   const [localError, setLocalError] = useState(null);
+  const [dietConflictMsg, setDietConflictMsg] = useState(null);
   const [saveSuccess, setSaveSuccess] = useState(null);
 
   useEffect(() => {
@@ -69,10 +75,32 @@ export function AccountPage() {
     }
   }, [authUser]);
 
+  const eggAllergySelected = hasEggAllergy(allergens);
+  const hasConflict = hasEggDietAllergyConflict(diet, allergens);
+
+  const handleDietChange = (nextDiet) => {
+    if (nextDiet === 'eggetarian' && eggAllergySelected) {
+      setDietConflictMsg(EGG_ALLERGY_DIET_DISABLED_MSG);
+      return;
+    }
+    setDiet(nextDiet);
+    setDietConflictMsg(null);
+    setLocalError(null);
+  };
+
   const toggleAllergen = (id) => {
-    setAllergens((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    const isRemoving = allergens.includes(id);
+    if (!isRemoving && id === 'egg' && diet === 'eggetarian') {
+      setDietConflictMsg(EGG_ALLERGY_CHIP_BLOCKED_MSG);
+      return;
+    }
+    const next = isRemoving
+      ? allergens.filter((item) => item !== id)
+      : [...allergens, id];
+    setAllergens(next);
+    if (!hasEggDietAllergyConflict(diet, next)) {
+      setDietConflictMsg(null);
+    }
   };
 
   const handleUpdateDeviceLocation = () => {
@@ -109,6 +137,10 @@ export function AccountPage() {
     if (authLoading) return;
     setLocalError(null);
     setSaveSuccess(null);
+    if (hasConflict) {
+      setLocalError(EGG_ALLERGY_EXISTING_CONFLICT_MSG);
+      return;
+    }
     if (deliveryAddress.trim() && deliveryAddress.trim().length < 5) {
       setLocalError('Delivery address must be at least 5 characters if provided.');
       return;
@@ -328,14 +360,24 @@ export function AccountPage() {
                       id="prof-diet"
                       className="text-input"
                       value={diet}
-                      onChange={(e) => setDiet(e.target.value)}
+                      onChange={(e) => handleDietChange(e.target.value)}
                       disabled={authLoading}
                     >
                       <option value="veg">Veg</option>
                       <option value="nonveg">Non-Veg</option>
                       <option value="jain">Jain</option>
-                      <option value="eggetarian">Eggetarian</option>
+                      <option
+                        value="eggetarian"
+                        disabled={eggAllergySelected && diet !== 'eggetarian'}
+                      >
+                        Eggetarian{eggAllergySelected && diet !== 'eggetarian' ? ' (incompatible with Egg allergy)' : ''}
+                      </option>
                     </select>
+                    {eggAllergySelected && diet !== 'eggetarian' && (
+                      <div className="field-help-warning" style={{ marginTop: 6 }}>
+                        {EGG_ALLERGY_DIET_DISABLED_MSG}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -357,6 +399,16 @@ export function AccountPage() {
                       );
                     })}
                   </div>
+                  {hasConflict && (
+                    <div className="alert error" role="alert" style={{ marginTop: 10 }}>
+                      {EGG_ALLERGY_EXISTING_CONFLICT_MSG}
+                    </div>
+                  )}
+                  {dietConflictMsg && !hasConflict && (
+                    <div className="alert warning" role="alert" style={{ marginTop: 10 }}>
+                      {dietConflictMsg}
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-row-2col">

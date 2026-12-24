@@ -20,7 +20,10 @@ from app.schemas.auth import (
     RegisterRequest,
     UpdateProfileRequest,
 )
-from app.services.preference_catalog import validate_and_normalize_food_preferences
+from app.services.preference_catalog import (
+    validate_and_normalize_food_preferences,
+    validate_diet_allergen_compatibility,
+)
 
 _password_hasher = PasswordHasher()
 
@@ -105,6 +108,8 @@ def decode_and_verify_token(
 
 def register_user(db: Session, payload: RegisterRequest) -> tuple[User, str]:
     """Register a new user with unique email and Argon2id password hash."""
+    validate_diet_allergen_compatibility(payload.diet, payload.allergens)
+
     existing = db.scalar(select(User).where(User.email == payload.email))
     if existing is not None:
         raise ConflictError("An account with this email already exists.")
@@ -190,6 +195,17 @@ def update_user_profile(
 ) -> User:
     """Update editable dining and delivery preferences on the authenticated user's profile."""
     fields_set = payload.model_fields_set
+
+    # Compute merged effective diet & allergens before mutating anything
+    effective_diet = payload.diet if ("diet" in fields_set and payload.diet is not None) else user.diet
+    effective_allergens = (
+        list(payload.allergens)
+        if ("allergens" in fields_set and payload.allergens is not None)
+        else list(user.allergens or [])
+    )
+    if not user.is_eval and ("diet" in fields_set or "allergens" in fields_set):
+        validate_diet_allergen_compatibility(effective_diet, effective_allergens)
+
     if "full_name" in fields_set:
         user.full_name = payload.full_name
     if "delivery_address" in fields_set:

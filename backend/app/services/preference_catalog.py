@@ -164,12 +164,42 @@ def dish_satisfies_diet(veg_type: str, jain_friendly: bool, diet: str | None) ->
     return True
 
 
-def dish_avoids_allergens(dish_allergens: list[str] | None, excluded_allergens: set[str]) -> bool:
-    """Hard allergen exclusion check when dataset allergen data is present."""
+def dish_avoids_allergens(
+    dish_allergens: list[str] | None,
+    excluded_allergens: set[str],
+    *,
+    veg_type: str | None = None,
+) -> bool:
+    """Hard allergen exclusion check when dataset allergen or veg_type data is present."""
     if not excluded_allergens:
         return True
+    if "egg" in excluded_allergens and (veg_type or "").strip().lower() in {"egg", "eggetarian"}:
+        return False
     present = normalize_allergens(dish_allergens)
     return present.isdisjoint(excluded_allergens)
+
+
+EGG_ALLERGY_CONFLICT_MESSAGE = (
+    "Eggetarian includes eggs and is incompatible with your declared egg allergy. "
+    "Change your dietary preference or remove 'egg' from allergens."
+)
+
+
+def has_egg_diet_allergy_conflict(
+    diet: str | None,
+    allergens: list[str] | None,
+) -> bool:
+    """Return True when diet is eggetarian and 'egg' is declared as an allergen."""
+    return normalize_diet(diet) == "eggetarian" and "egg" in normalize_allergens(allergens)
+
+
+def validate_diet_allergen_compatibility(
+    diet: str | None,
+    allergens: list[str] | None,
+) -> None:
+    """Reject contradictory dietary/allergen combinations for normal user profiles."""
+    if has_egg_diet_allergy_conflict(diet, allergens):
+        raise ValidationDomainError(EGG_ALLERGY_CONFLICT_MESSAGE)
 
 
 def get_canonical_dish_map(db: Session) -> dict[str, dict[str, Any]]:
@@ -317,6 +347,8 @@ def build_preference_catalog(
                 continue
 
         if excluded:
+            if "egg" in excluded and "egg" in entry["veg_types"]:
+                continue
             if not entry["allergens"].isdisjoint(excluded):
                 continue
 

@@ -600,7 +600,7 @@ def search_food_items(
         rows = [
             (item, restaurant)
             for item, restaurant in rows
-            if dish_avoids_allergens(item.allergens, excluded_set)
+            if dish_avoids_allergens(item.allergens, excluded_set, veg_type=item.veg_type)
         ]
 
     anchor_tokens = [tok for tok in query_tokens if tok in _ANCHOR_TERMS]
@@ -825,7 +825,7 @@ def get_personalized_recommendations(
         # HARD SAFETY CONSTRAINTS — never overridden by preference or location ranking
         if not dish_satisfies_diet(item.veg_type, item.jain_friendly, eff_diet):
             continue
-        if not dish_avoids_allergens(item.allergens, excluded):
+        if not dish_avoids_allergens(item.allergens, excluded, veg_type=item.veg_type):
             continue
 
         base_name_lower = normalize_base_dish_name(item.name).lower()

@@ -26,6 +26,25 @@ export const OFFICIAL_CITIES = [
   'Pune',
 ];
 
+export const EGG_ALLERGY_DIET_DISABLED_MSG =
+  'Eggetarian includes eggs and is incompatible with your declared egg allergy. Choose another dietary preference.';
+
+export const EGG_ALLERGY_CHIP_BLOCKED_MSG =
+  'Your current diet preference includes eggs. To declare an egg allergy, change your dietary preference from Eggetarian first.';
+
+export const EGG_ALLERGY_EXISTING_CONFLICT_MSG =
+  'Your saved profile has both Eggetarian diet and an Egg allergy. Resolve this conflict by changing your dietary preference or removing Egg from allergens before saving.';
+
+export function hasEggAllergy(allergens) {
+  if (!Array.isArray(allergens)) return false;
+  return allergens.some((item) => String(item || '').trim().toLowerCase() === 'egg');
+}
+
+export function hasEggDietAllergyConflict(diet, allergens) {
+  const normalizedDiet = String(diet || '').trim().toLowerCase();
+  return normalizedDiet === 'eggetarian' && hasEggAllergy(allergens);
+}
+
 const AUTH_ROUTES = new Set([
   '/',
   '/login',

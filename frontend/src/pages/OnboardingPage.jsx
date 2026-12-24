@@ -5,7 +5,12 @@ import { GenieLogoIcon } from '../components/Icons';
 import { useApp } from '../context/AppContext';
 import {
   DIET_OPTIONS,
+  EGG_ALLERGY_CHIP_BLOCKED_MSG,
+  EGG_ALLERGY_DIET_DISABLED_MSG,
+  EGG_ALLERGY_EXISTING_CONFLICT_MSG,
   getOnboardingPathForUser,
+  hasEggAllergy,
+  hasEggDietAllergyConflict,
   OFFICIAL_ALLERGEN_OPTIONS,
   OFFICIAL_CITIES,
 } from '../utils/authRedirect';
@@ -30,6 +35,7 @@ export function OnboardingPage() {
   const [coords, setCoords] = useState(null);
   const [geoStatus, setGeoStatus] = useState(null); // { type: 'loading'|'success'|'error', text }
   const [errorMsg, setErrorMsg] = useState(null);
+  const [dietConflictMsg, setDietConflictMsg] = useState(null);
 
   useEffect(() => {
     if (authUser) {
@@ -66,10 +72,32 @@ export function OnboardingPage() {
     return <Navigate to={getOnboardingPathForUser(authUser)} replace />;
   }
 
+  const eggAllergySelected = hasEggAllergy(allergens);
+  const hasConflict = hasEggDietAllergyConflict(diet, allergens);
+
+  const handleSelectDiet = (nextDiet) => {
+    if (nextDiet === 'eggetarian' && eggAllergySelected) {
+      setDietConflictMsg(EGG_ALLERGY_DIET_DISABLED_MSG);
+      return;
+    }
+    setDiet(nextDiet);
+    setDietConflictMsg(null);
+    setErrorMsg(null);
+  };
+
   const toggleAllergen = (id) => {
-    setAllergens((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    const isRemoving = allergens.includes(id);
+    if (!isRemoving && id === 'egg' && diet === 'eggetarian') {
+      setDietConflictMsg(EGG_ALLERGY_CHIP_BLOCKED_MSG);
+      return;
+    }
+    const next = isRemoving
+      ? allergens.filter((item) => item !== id)
+      : [...allergens, id];
+    setAllergens(next);
+    if (!hasEggDietAllergyConflict(diet, next)) {
+      setDietConflictMsg(null);
+    }
   };
 
   const handleSavePersonal = async (e) => {
@@ -80,6 +108,10 @@ export function OnboardingPage() {
     const cleanedName = fullName.trim();
     if (!cleanedName) {
       setErrorMsg('Please enter your name to personalize Twiggy Genie.');
+      return;
+    }
+    if (hasConflict) {
+      setErrorMsg(EGG_ALLERGY_EXISTING_CONFLICT_MSG);
       return;
     }
 
@@ -248,21 +280,46 @@ export function OnboardingPage() {
             <div>
               <div className="field-label">Dietary Preference</div>
               <div className="diet-choice-grid" role="radiogroup" aria-label="Dietary Preference">
-                {DIET_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={diet === opt.id}
-                    className={`diet-choice-card ${diet === opt.id ? 'selected' : ''}`}
-                    onClick={() => setDiet(opt.id)}
-                  >
-                    <span className={`diet-choice-dot ${opt.id}`} aria-hidden="true" />
-                    <span className="diet-choice-title">{opt.label}</span>
-                    <span className="diet-choice-sub">{opt.subtitle}</span>
-                  </button>
-                ))}
+                {DIET_OPTIONS.map((opt) => {
+                  const isDisabled = opt.id === 'eggetarian' && eggAllergySelected && diet !== 'eggetarian';
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={diet === opt.id}
+                      aria-disabled={isDisabled}
+                      disabled={isDisabled}
+                      className={`diet-choice-card ${diet === opt.id ? 'selected' : ''} ${isDisabled ? 'disabled' : ''}`.trim()}
+                      onClick={() => handleSelectDiet(opt.id)}
+                    >
+                      <span className={`diet-choice-dot ${opt.id}`} aria-hidden="true" />
+                      <span className="diet-choice-title">{opt.label}</span>
+                      <span className="diet-choice-sub">{opt.subtitle}</span>
+                      {isDisabled && (
+                        <span className="diet-conflict-inline">
+                          Incompatible with declared Egg allergy
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+              {eggAllergySelected && diet !== 'eggetarian' && (
+                <div className="field-help-warning" role="status" style={{ marginTop: 8 }}>
+                  {EGG_ALLERGY_DIET_DISABLED_MSG}
+                </div>
+              )}
+              {hasConflict && (
+                <div className="alert error" role="alert" style={{ marginTop: 10 }}>
+                  {EGG_ALLERGY_EXISTING_CONFLICT_MSG}
+                </div>
+              )}
+              {dietConflictMsg && !hasConflict && (
+                <div className="alert warning" role="alert" style={{ marginTop: 10 }}>
+                  {dietConflictMsg}
+                </div>
+              )}
             </div>
 
             <div>
@@ -286,7 +343,11 @@ export function OnboardingPage() {
             </div>
 
             <div className="onboarding-actions">
-              <button type="submit" className="btn-primary onboarding-primary-btn" disabled={authLoading}>
+              <button
+                type="submit"
+                className="btn-primary onboarding-primary-btn"
+                disabled={authLoading || hasConflict}
+              >
                 {authLoading ? 'Saving...' : 'Continue to Food Preferences'}
               </button>
             </div>
