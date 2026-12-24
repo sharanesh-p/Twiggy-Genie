@@ -68,6 +68,7 @@ export function ChatMessage({
   const matchingItems = [];
   const restaurants = [];
   const menuGroups = [];
+  const trackedOrders = [];
 
   for (const tc of toolCalls) {
     if (tc.is_error || !tc.result) continue;
@@ -78,11 +79,21 @@ export function ChatMessage({
         restaurants.push(...tc.result.restaurants);
       }
     }
-    if (tc.tool_name === 'get_restaurant_menu' && Array.isArray(tc.result.menu_items)) {
+    if (
+      (tc.tool_name === 'get_menu' || tc.tool_name === 'get_restaurant_menu') &&
+      Array.isArray(tc.result.menu_items)
+    ) {
       menuGroups.push({
         restaurant: tc.result.restaurant,
         items: tc.result.menu_items,
       });
+    }
+    if (
+      (tc.tool_name === 'track_order' || tc.tool_name === 'cancel_order') &&
+      tc.result.order &&
+      !message.order
+    ) {
+      trackedOrders.push(tc.result.order);
     }
   }
 
@@ -230,6 +241,25 @@ export function ChatMessage({
           </span>
         </div>
       )}
+
+      {!isUser &&
+        trackedOrders.map((ord) => {
+          const info = formatOrderStatus(ord.order_status);
+          return (
+            <div key={`tracked-${ord.id}`} className="card card-body" style={{ width: '100%' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div>
+                  <strong>Order #{ord.id}</strong> — {ord.restaurant_name} ·{' '}
+                  {formatINR(ord.total_amount)}
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                    Delivery to: {ord.delivery_address}
+                  </div>
+                </div>
+                <span className={`order-status-pill ${info.tone}`}>{info.label}</span>
+              </div>
+            </div>
+          );
+        })}
     </div>
   );
 }

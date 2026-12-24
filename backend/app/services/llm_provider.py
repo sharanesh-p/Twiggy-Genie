@@ -1,6 +1,7 @@
 """Modular LLM provider abstraction supporting OpenAI-compatible and Gemini APIs."""
 
 from abc import ABC, abstractmethod
+import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
@@ -222,10 +223,12 @@ class GeminiLLMProvider(BaseLLMProvider):
         api_key: str,
         model: str,
         temperature: float = 0.2,
+        timeout: float = 30.0,
     ) -> None:
         self.provider_name = "gemini"
         self.model_name = model
         self.temperature = temperature
+        self.timeout = timeout
         self._client = genai.Client(api_key=api_key)
 
     @staticmethod
@@ -332,16 +335,28 @@ class GeminiLLMProvider(BaseLLMProvider):
         )
 
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=config,
+            response = await asyncio.wait_for(
+                self._client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout=self.timeout,
             )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            logger.warning("Gemini API request timed out after %ss", self.timeout)
+            raise ServiceUnavailableError(
+                "Gemini LLM provider request timed out. Please try again."
+            ) from exc
         except genai_errors.APIError as exc:
-            logger.error("Gemini API error (%s): %s", exc.code, exc.message)
+            logger.error("Gemini API error (%s)", exc.code)
             if exc.code in (401, 403):
                 raise ConfigurationError(
                     "Gemini API rejected the configured API key. Please check LLM_API_KEY."
+                ) from exc
+            if exc.code == 429:
+                raise ServiceUnavailableError(
+                    "Gemini LLM provider rate limit reached. Please retry shortly."
                 ) from exc
             raise ServiceUnavailableError(
                 "Gemini LLM provider returned an error while generating a response.",
@@ -363,19 +378,28 @@ class GeminiLLMProvider(BaseLLMProvider):
                     text_parts.append(part.text)
                 if getattr(part, "function_call", None):
                     fc = part.function_call
+                    fc_name = getattr(fc, "name", None)
+                    if not isinstance(fc_name, str) or not fc_name.strip():
+                        continue
                     raw_id = getattr(fc, "id", None)
                     has_provider_id = bool(raw_id)
+                    raw_args = getattr(fc, "args", None)
+                    parsed_args = dict(raw_args) if isinstance(raw_args, dict) else {}
                     tool_calls.append(
                         LLMToolCall(
                             id=raw_id or f"call_{uuid.uuid4().hex[:10]}",
-                            name=fc.name,
-                            arguments=dict(fc.args or {}),
+                            name=fc_name.strip(),
+                            arguments=parsed_args,
                             has_provider_id=has_provider_id,
                         )
                     )
 
+        final_text = "\n".join(text_parts).strip() if text_parts else None
+        if not final_text and not tool_calls:
+            final_text = "I could not generate a response for that request. Please try rephrasing."
+
         return LLMResponse(
-            text="\n".join(text_parts).strip() if text_parts else None,
+            text=final_text,
             tool_calls=tool_calls,
             provider_content=preserved_content if tool_calls else None,
         )
@@ -427,6 +451,7 @@ def create_llm_provider(settings: Settings) -> BaseLLMProvider:
             api_key=cfg["api_key"],
             model=cfg["model"],
             temperature=cfg["temperature"],
+            timeout=cfg["timeout"],
         )
 
     return OpenAICompatibleLLMProvider(

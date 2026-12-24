@@ -54,10 +54,12 @@ export function ChatPage() {
   };
 
   const handleAskForMenu = (restaurant) => {
+    if (isSendingChat) return;
     sendMessage(`Show me the menu of ${restaurant.name}`);
   };
 
   const handleAskGenieAdd = (item, restaurantName) => {
+    if (isSendingChat) return;
     const fromClause = restaurantName ? ` from ${restaurantName}` : '';
     sendMessage(`Add 1 ${item.name}${fromClause} to my cart`);
   };

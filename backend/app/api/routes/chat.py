@@ -2,11 +2,12 @@
 
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
 
 from app.api.dependencies.auth import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ConfigurationError, ForbiddenError, UnauthorizedError
-from app.database.session import SessionLocal
+from app.database.session import SessionLocal, get_db
 from app.models.entities import User
 from app.schemas.chat import (
     ChatHealthResponse,
@@ -17,6 +18,7 @@ from app.schemas.chat import (
     SessionHistoryResponse,
 )
 from app.schemas.common import ErrorResponse
+from app.services import order_service
 from app.services.chat_orchestrator import ChatOrchestrator
 from app.services.conversation_store import DatabaseConversationStore
 from app.services.llm_provider import create_llm_provider, validate_llm_configuration
@@ -86,14 +88,36 @@ async def chat_with_genie(
     payload: ChatRequest,
     current_user: User = Depends(get_current_user),
     auth_token: str = Depends(_extract_raw_bearer),
+    db: Session = Depends(get_db),
     orchestrator: ChatOrchestrator = Depends(get_chat_orchestrator),
 ) -> ChatResponse:
     if payload.user_id is not None and payload.user_id.strip() != current_user.user_id:
         raise ForbiddenError("Supplied user_id does not match authenticated user.")
+
+    recent_orders = [
+        {
+            "id": o.id,
+            "restaurant_name": o.restaurant_name,
+            "order_status": str(o.order_status.value if hasattr(o.order_status, "value") else o.order_status),
+            "total_amount": o.total_amount,
+        }
+        for o in order_service.list_user_orders(db=db, user_id=current_user.user_id)[:3]
+    ]
+    user_context = {
+        "full_name": current_user.full_name,
+        "diet": current_user.diet,
+        "allergens": list(current_user.allergens or []),
+        "food_preferences": list(current_user.food_preferences or []),
+        "city": current_user.city,
+        "delivery_address": current_user.delivery_address,
+        "default_budget": current_user.default_budget,
+        "recent_orders": recent_orders,
+    }
     return await orchestrator.handle_chat(
         payload,
         authenticated_user_id=current_user.user_id,
         auth_token=auth_token,
+        user_context=user_context,
     )
 
 

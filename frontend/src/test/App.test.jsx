@@ -169,7 +169,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
             reply: 'Here is the menu for Dosa Darbar.',
             tool_calls: [
               {
-                tool_name: 'get_restaurant_menu',
+                tool_name: 'get_menu',
                 arguments: { restaurant_id: 2 },
                 is_error: false,
                 blocked_for_confirmation: false,
