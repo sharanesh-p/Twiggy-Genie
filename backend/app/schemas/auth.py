@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.services.safety_service import normalize_allergen_list
+
 DietType = Literal["veg", "nonveg", "jain", "eggetarian"]
 
 _EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -19,14 +21,7 @@ def _normalize_email(value: str) -> str:
 
 
 def _normalize_allergens(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    normalized: list[str] = []
-    for item in values:
-        cleaned = item.strip().lower()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            normalized.append(cleaned)
-    return normalized
+    return normalize_allergen_list(values)
 
 
 def _normalize_optional_address(value: str | None) -> str | None:

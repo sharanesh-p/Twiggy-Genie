@@ -109,6 +109,9 @@ class MenuItem(Base):
     )
     spice_level: Mapped[int | None] = mapped_column(Integer, nullable=True)
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    allergens_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     price: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
     prep_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)

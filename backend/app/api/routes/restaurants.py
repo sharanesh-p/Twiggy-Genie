@@ -15,7 +15,7 @@ from app.schemas.restaurant import (
     RestaurantDetailResponse,
     RestaurantResponse,
 )
-from app.services import restaurant_service
+from app.services import restaurant_service, safety_service
 
 router = APIRouter(prefix="/restaurants", tags=["Restaurants"])
 
@@ -90,6 +90,7 @@ def get_recommendations(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PersonalizedRecommendationsResponse:
+    safety_context = safety_service.build_safety_context(current_user)
     data = restaurant_service.get_personalized_recommendations(
         db=db,
         diet=current_user.diet,
@@ -101,6 +102,7 @@ def get_recommendations(
         default_budget=current_user.default_budget,
         limit_dishes=limit_dishes,
         limit_restaurants=limit_restaurants,
+        safety_context=safety_context,
     )
     return PersonalizedRecommendationsResponse(**data)
 

@@ -14,6 +14,7 @@ MIGRATION_VERSION_004 = "004_add_eggetarian_diet"
 MIGRATION_VERSION_005 = "005_m2_order_lifecycle_and_previews"
 MIGRATION_VERSION_006 = "006_m2_hardening_constraints"
 MIGRATION_VERSION_007 = "007_onboarding_preferences_and_images"
+MIGRATION_VERSION_008 = "008_menu_item_allergen_verification"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -587,6 +588,42 @@ def _apply_007_onboarding_preferences_and_images(engine: Engine) -> None:
                 conn.execute(text("ALTER TABLE menu_items ADD COLUMN image_url VARCHAR(500)"))
 
 
+def _apply_008_menu_item_allergen_verification(engine: Engine) -> None:
+    """Distinguish verified official allergen arrays from unverified legacy defaults."""
+    from app.services.preference_catalog import load_official_dataset_ids
+
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "menu_items" not in tables:
+        return
+
+    item_cols = {c["name"] for c in inspector.get_columns("menu_items")}
+    with engine.begin() as conn:
+        if "allergens_verified" not in item_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE menu_items ADD COLUMN allergens_verified "
+                    "BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+
+        _rest_ids, official_dish_ids = load_official_dataset_ids()
+        if official_dish_ids:
+            sorted_ids = sorted(official_dish_ids)
+            chunk_size = 500
+            for idx in range(0, len(sorted_ids), chunk_size):
+                chunk = sorted_ids[idx : idx + chunk_size]
+                params = {f"did_{i}": val for i, val in enumerate(chunk)}
+                placeholders = ", ".join(f":did_{i}" for i in range(len(chunk)))
+                conn.execute(
+                    text(
+                        f"UPDATE menu_items SET allergens_verified = TRUE "
+                        f"WHERE dataset_id IN ({placeholders})"
+                    ),
+                    params,
+                )
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -622,6 +659,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_007,
         "Add user onboarding/preference/location columns and restaurant/dish image_url references",
         _apply_007_onboarding_preferences_and_images,
+    ),
+    (
+        MIGRATION_VERSION_008,
+        "Add menu_items.allergens_verified and backfill official dataset dishes",
+        _apply_008_menu_item_allergen_verification,
     ),
 ]
 

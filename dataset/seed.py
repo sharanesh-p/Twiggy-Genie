@@ -170,6 +170,7 @@ def seed_database(
             "jain_friendly": bool(d["jain_friendly"]),
             "spice_level": int(d["spice_level"]),
             "allergens": target_allergens,
+            "allergens_verified": True,
             "price": float(d["price"]),
             "prep_minutes": int(d["prep_minutes"]),
             "rating": float(d["rating"]),

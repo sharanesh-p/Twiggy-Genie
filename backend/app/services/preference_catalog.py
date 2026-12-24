@@ -12,6 +12,15 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import ValidationDomainError
 from app.models.entities import MenuItem, Restaurant
+from app.services.safety_service import (
+    EGG_ALLERGY_CONFLICT_MESSAGE,
+    evaluate_allergen_safety,
+    evaluate_diet_safety,
+    has_egg_diet_allergy_conflict,
+    normalize_allergens as _normalize_allergens_frozen,
+    normalize_diet,
+    validate_diet_allergen_compatibility,
+)
 
 _VARIANT_SUFFIX_RE = re.compile(r"\s*\((Regular|Large|Combo|Special)\)\s*$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -134,34 +143,20 @@ def resolve_dish_image_url(
     return None
 
 
-def normalize_diet(diet: str | None) -> str | None:
-    if diet is None:
-        return None
-    cleaned = diet.strip().lower()
-    if cleaned == "egg":
-        cleaned = "eggetarian"
-    return cleaned if cleaned in {"veg", "nonveg", "jain", "eggetarian"} else None
-
-
 def normalize_allergens(values: list[str] | None) -> set[str]:
-    if not values:
-        return set()
-    return {str(v).strip().lower() for v in values if str(v).strip()}
+    return set(_normalize_allergens_frozen(values))
 
 
 def dish_satisfies_diet(veg_type: str, jain_friendly: bool, diet: str | None) -> bool:
-    """Hard dietary safety check — never overridden by preference ranking."""
+    """Hard dietary safety check delegating to the centralized safety service."""
     eff_diet = normalize_diet(diet)
-    if eff_diet is None or eff_diet == "nonveg":
+    if eff_diet is None:
         return True
-    vt = (veg_type or "").strip().lower()
-    if eff_diet == "veg":
-        return vt == "veg"
-    if eff_diet == "jain":
-        return vt == "veg" and bool(jain_friendly)
-    if eff_diet == "eggetarian":
-        return vt in {"veg", "egg"}
-    return True
+    return evaluate_diet_safety(
+        veg_type=veg_type,
+        jain_friendly=jain_friendly,
+        diet=eff_diet,
+    ).safe
 
 
 def dish_avoids_allergens(
@@ -169,37 +164,16 @@ def dish_avoids_allergens(
     excluded_allergens: set[str],
     *,
     veg_type: str | None = None,
+    allergens_verified: bool | None = None,
 ) -> bool:
-    """Hard allergen exclusion check when dataset allergen or veg_type data is present."""
-    if not excluded_allergens:
-        return True
-    if "egg" in excluded_allergens and (veg_type or "").strip().lower() in {"egg", "eggetarian"}:
-        return False
-    present = normalize_allergens(dish_allergens)
-    return present.isdisjoint(excluded_allergens)
-
-
-EGG_ALLERGY_CONFLICT_MESSAGE = (
-    "Eggetarian includes eggs and is incompatible with your declared egg allergy. "
-    "Change your dietary preference or remove 'egg' from allergens."
-)
-
-
-def has_egg_diet_allergy_conflict(
-    diet: str | None,
-    allergens: list[str] | None,
-) -> bool:
-    """Return True when diet is eggetarian and 'egg' is declared as an allergen."""
-    return normalize_diet(diet) == "eggetarian" and "egg" in normalize_allergens(allergens)
-
-
-def validate_diet_allergen_compatibility(
-    diet: str | None,
-    allergens: list[str] | None,
-) -> None:
-    """Reject contradictory dietary/allergen combinations for normal user profiles."""
-    if has_egg_diet_allergy_conflict(diet, allergens):
-        raise ValidationDomainError(EGG_ALLERGY_CONFLICT_MESSAGE)
+    """Hard allergen exclusion check delegating to the centralized safety service."""
+    verified = (dish_allergens is not None) if allergens_verified is None else allergens_verified
+    return evaluate_allergen_safety(
+        dish_allergens=dish_allergens,
+        excluded_allergens=excluded_allergens,
+        veg_type=veg_type,
+        allergens_verified=verified,
+    ).safe
 
 
 def get_canonical_dish_map(db: Session) -> dict[str, dict[str, Any]]:
@@ -347,9 +321,13 @@ def build_preference_catalog(
                 continue
 
         if excluded:
-            if "egg" in excluded and "egg" in entry["veg_types"]:
-                continue
-            if not entry["allergens"].isdisjoint(excluded):
+            veg_hint = "egg" if "egg" in entry["veg_types"] else "veg"
+            if not dish_avoids_allergens(
+                sorted(entry["allergens"]),
+                excluded,
+                veg_type=veg_hint,
+                allergens_verified=True,
+            ):
                 continue
 
         results.append(

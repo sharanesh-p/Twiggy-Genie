@@ -10,13 +10,18 @@ from app.core.exceptions import NotFoundError, ValidationDomainError
 from app.models.entities import MenuItem, Restaurant
 from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 from app.services.preference_catalog import (
-    dish_avoids_allergens,
-    dish_satisfies_diet,
-    normalize_allergens,
     normalize_base_dish_name,
-    normalize_diet,
     resolve_dish_image_url,
     resolve_restaurant_image_url,
+)
+from app.services.safety_service import (
+    TrustedSafetyContext,
+    evaluate_allergen_safety,
+    evaluate_menu_item_safety,
+    normalize_allergen_list,
+    normalize_allergens,
+    normalize_diet,
+    to_money_decimal,
 )
 
 _STOP_WORDS = {
@@ -600,7 +605,12 @@ def search_food_items(
         rows = [
             (item, restaurant)
             for item, restaurant in rows
-            if dish_avoids_allergens(item.allergens, excluded_set, veg_type=item.veg_type)
+            if evaluate_allergen_safety(
+                dish_allergens=item.allergens,
+                excluded_allergens=excluded_set,
+                veg_type=item.veg_type,
+                allergens_verified=bool(item.allergens_verified),
+            ).safe
         ]
 
     anchor_tokens = [tok for tok in query_tokens if tok in _ANCHOR_TERMS]
@@ -803,14 +813,27 @@ def get_personalized_recommendations(
     default_budget: float | None,
     limit_dishes: int = 24,
     limit_restaurants: int = 12,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> dict:
     """Compute personalized restaurants and dishes respecting hard dietary/allergen safety rules."""
-    eff_diet = normalize_diet(diet) or "veg"
-    excluded = normalize_allergens(allergens)
+    if safety_context is not None:
+        eff_context = safety_context
+    else:
+        eff_diet = normalize_diet(diet)
+        eff_budget = to_money_decimal(default_budget) if default_budget is not None else None
+        eff_context = TrustedSafetyContext(
+            user_id="__direct__",
+            diet=eff_diet,
+            excluded_allergens=tuple(normalize_allergen_list(allergens)),
+            default_budget=eff_budget,
+            is_valid=eff_diet is not None,
+        )
+
+    eff_diet = eff_context.diet or "invalid"
+    excluded = eff_context.excluded_allergen_set
     pref_set = {normalize_base_dish_name(p).lower() for p in (food_preferences or []) if p and p.strip()}
     user_city = (city or "").strip().lower()
     has_coords = latitude is not None and longitude is not None
-    budget_val = float(default_budget) if default_budget is not None else None
 
     rows = db.execute(
         select(MenuItem, Restaurant).join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
@@ -822,17 +845,18 @@ def get_personalized_recommendations(
     rest_stats: dict[int, dict] = {}
 
     for item, rest in rows:
-        # HARD SAFETY CONSTRAINTS — never overridden by preference or location ranking
-        if not dish_satisfies_diet(item.veg_type, item.jain_friendly, eff_diet):
-            continue
-        if not dish_avoids_allergens(item.allergens, excluded, veg_type=item.veg_type):
+        # HARD SAFETY CONSTRAINTS — evaluated centrally via safety_service
+        if not evaluate_menu_item_safety(eff_context, item).safe:
             continue
 
         base_name_lower = normalize_base_dish_name(item.name).lower()
         matches_pref = base_name_lower in pref_set
         rest_city = (rest.city or rest.location or "").strip().lower()
         matches_city = bool(user_city and rest_city and user_city in rest_city)
-        within_budget = bool(budget_val is not None and float(item.price) <= budget_val)
+        within_budget = bool(
+            eff_context.default_budget is not None
+            and to_money_decimal(item.price) <= eff_context.default_budget
+        )
 
         if rest.id not in eta_cache:
             est = estimate_delivery_eta(

@@ -34,6 +34,7 @@ from app.database.migrations import (  # noqa: E402
     MIGRATION_VERSION_005,
     MIGRATION_VERSION_006,
     MIGRATION_VERSION_007,
+    MIGRATION_VERSION_008,
     apply_migrations,
 )
 from app.database.session import Base, get_db, normalize_database_url  # noqa: E402
@@ -420,12 +421,14 @@ def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
     assert MIGRATION_VERSION_005 in applied
     assert MIGRATION_VERSION_006 in applied
     assert MIGRATION_VERSION_007 in applied
+    assert MIGRATION_VERSION_008 in applied
 
-    # Verify migration 007 columns added cleanly on PostgreSQL
+    # Verify migration 007 and 008 columns added cleanly on PostgreSQL
     user_cols = {c["name"] for c in inspect(engine).get_columns("users")}
     assert {"full_name", "latitude", "longitude", "food_preferences", "onboarding_completed", "onboarding_step"}.issubset(user_cols)
     assert "image_url" in {c["name"] for c in inspect(engine).get_columns("restaurants")}
-    assert "image_url" in {c["name"] for c in inspect(engine).get_columns("menu_items")}
+    menu_item_cols = {c["name"] for c in inspect(engine).get_columns("menu_items")}
+    assert {"image_url", "allergens_verified"}.issubset(menu_item_cols)
 
     # Re-running migrations must be a no-op
     assert apply_migrations(engine) == []
