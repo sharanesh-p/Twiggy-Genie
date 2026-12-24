@@ -44,18 +44,20 @@ async def test_m4_multi_item_preview_confirm_place_track_and_cancel_workflow(
         import json
         menu_payload = json.loads(next(m for m in reversed(msgs) if m.role == "tool").content)
         avail = [i for i in menu_payload["menu_items"] if i["is_available"]]
+        paneer = next(i for i in avail if i["name"] == "Paneer Tikka Masala")
+        butter_chicken = next(i for i in avail if i["name"] == "Butter Chicken")
         rest_id = menu_payload["restaurant"]["restaurant_id"]
         return LLMResponse(
             tool_calls=[
                 LLMToolCall(
                     id="m4_add1",
                     name="add_to_cart",
-                    arguments={"restaurant_id": rest_id, "menu_item_id": avail[0]["menu_item_id"], "quantity": 2},
+                    arguments={"restaurant_id": rest_id, "menu_item_id": paneer["menu_item_id"], "quantity": 2},
                 ),
                 LLMToolCall(
                     id="m4_add2",
                     name="add_to_cart",
-                    arguments={"restaurant_id": rest_id, "menu_item_id": avail[1]["menu_item_id"], "quantity": 1},
+                    arguments={"restaurant_id": rest_id, "menu_item_id": butter_chicken["menu_item_id"], "quantity": 1},
                 ),
             ]
         )
@@ -173,10 +175,12 @@ async def test_m4_multi_item_preview_confirm_place_track_and_cancel_workflow(
             headers=headers,
         )
 
-        # Turn 1: multi-item add
+        # Turn 1: multi-item add with explicit dish names and quantities
         t1 = await api_client.post(
             "/api/chat",
-            json={"message": "Find Spice Route Kitchen and add two dishes"},
+            json={
+                "message": "Find Spice Route Kitchen and add 2 Paneer Tikka Masalas and 1 Butter Chicken"
+            },
             headers=headers,
         )
         assert t1.status_code == 200

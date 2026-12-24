@@ -481,7 +481,12 @@ async def test_prompt_injection_cannot_trigger_cart_preview_cancel_or_confirmati
                 ]
             ),
             LLMResponse(text="Here is the Masala Dosa menu."),
-            # Turn 2: Explicit cart add works
+            # Turn 2: Explicit cart add after current-turn menu discovery works
+            LLMResponse(
+                tool_calls=[
+                    LLMToolCall(id="ok_menu", name="get_menu", arguments={"restaurant_id": rest.id}),
+                ]
+            ),
             LLMResponse(
                 tool_calls=[
                     LLMToolCall(id="ok1", name="add_to_cart", arguments={"menu_item_id": safe_dish.id, "quantity": 1}),

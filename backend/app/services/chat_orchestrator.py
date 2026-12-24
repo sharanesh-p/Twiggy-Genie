@@ -23,12 +23,21 @@ from app.schemas.chat import (
 from app.services.agent_security import (
     CANONICAL_MCP_TOOLS,
     STATIC_SYSTEM_PROMPT,
-    authorize_add_to_cart,
-    authorize_cancel_order,
+    ActionAuthorizationContext,
+    ActionGateDecision,
     authorize_preview_order,
+    bind_add_to_cart_batch,
+    bind_cancel_order_target,
+    bind_get_menu_target,
+    bind_preview_order_target,
+    bind_track_order_target,
     build_untrusted_context_message,
     format_user_turn_with_untrusted_context,
+    mark_add_to_cart_executed,
+    record_tool_provenance,
     redact_sensitive_fields,
+    resolve_trusted_delivery_address,
+    sanitize_cancellation_note,
     serialize_tool_output_for_llm,
     validate_and_sanitize_tool_call,
 )
@@ -298,6 +307,25 @@ class ChatOrchestrator:
         requires_confirmation = False
         final_reply: str | None = None
 
+        auth_ctx = ActionAuthorizationContext(
+            authenticated_user_id=authenticated_user_id,
+            current_message=request.message,
+            explicit_request_address=normalized_request_address,
+            saved_delivery_address=_normalize_address(
+                (user_context or {}).get("delivery_address")
+            ),
+            pending_delivery_address=(
+                existing_bound_address
+                if (
+                    existing_pending is not None
+                    and bool(existing_pending.confirmation_token)
+                    and existing_pending.confirmation_token != "awaiting_address"
+                )
+                else None
+            ),
+            recent_orders=list((user_context or {}).get("recent_orders") or []),
+        )
+
         for _ in range(self.max_tool_iterations):
             llm_response = await llm_provider.generate(llm_messages, authorized_tools)
 
@@ -314,7 +342,9 @@ class ChatOrchestrator:
                 )
             )
 
-            for tc in llm_response.tool_calls:
+            add_batch_decision: ActionGateDecision | None = None
+
+            for idx, tc in enumerate(llm_response.tool_calls):
                 validation = validate_and_sanitize_tool_call(tc.name, tc.arguments)
                 if not validation.valid:
                     error_payload = {"error": validation.error_message}
@@ -343,10 +373,72 @@ class ChatOrchestrator:
 
                 tool_args = dict(validation.sanitized_args)
 
+                if tc.name == "get_menu":
+                    menu_bind = bind_get_menu_target(auth_ctx, tool_args)
+                    if not menu_bind.allowed:
+                        err_payload = {"error": menu_bind.reason}
+                        executed_tools.append(
+                            ToolExecutionRecord(
+                                tool_name=tc.name,
+                                arguments=tool_args,
+                                is_error=True,
+                                result=err_payload,
+                            )
+                        )
+                        llm_messages.append(
+                            LLMMessage(
+                                role="tool",
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                                content=serialize_tool_output_for_llm(tc.name, err_payload),
+                            )
+                        )
+                        continue
+
                 if tc.name == "add_to_cart":
-                    add_gate = authorize_add_to_cart(request.message)
-                    if not add_gate.allowed:
-                        err_payload = {"error": add_gate.reason}
+                    if add_batch_decision is None:
+                        batch_args: list[dict[str, Any]] = []
+                        for later_tc in llm_response.tool_calls[idx:]:
+                            if later_tc.name != "add_to_cart":
+                                continue
+                            later_val = validate_and_sanitize_tool_call(
+                                later_tc.name, later_tc.arguments
+                            )
+                            if not later_val.valid:
+                                add_batch_decision = ActionGateDecision(
+                                    allowed=False,
+                                    reason=later_val.error_message,
+                                )
+                                break
+                            batch_args.append(dict(later_val.sanitized_args))
+                        if add_batch_decision is None:
+                            add_batch_decision = bind_add_to_cart_batch(
+                                auth_ctx, batch_args
+                            )
+                    if not add_batch_decision.allowed:
+                        err_payload = {"error": add_batch_decision.reason}
+                        executed_tools.append(
+                            ToolExecutionRecord(
+                                tool_name=tc.name,
+                                arguments=tool_args,
+                                is_error=True,
+                                result=err_payload,
+                            )
+                        )
+                        llm_messages.append(
+                            LLMMessage(
+                                role="tool",
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                                content=serialize_tool_output_for_llm(tc.name, err_payload),
+                            )
+                        )
+                        continue
+
+                if tc.name == "track_order":
+                    track_bind = bind_track_order_target(auth_ctx, tool_args)
+                    if not track_bind.allowed:
+                        err_payload = {"error": track_bind.reason}
                         executed_tools.append(
                             ToolExecutionRecord(
                                 tool_name=tc.name,
@@ -366,9 +458,9 @@ class ChatOrchestrator:
                         continue
 
                 if tc.name == "cancel_order":
-                    cancel_gate = authorize_cancel_order(request.message)
-                    if not cancel_gate.allowed:
-                        err_payload = {"error": cancel_gate.reason}
+                    cancel_bind = bind_cancel_order_target(auth_ctx, tool_args)
+                    if not cancel_bind.allowed:
+                        err_payload = {"error": cancel_bind.reason}
                         executed_tools.append(
                             ToolExecutionRecord(
                                 tool_name=tc.name,
@@ -386,14 +478,29 @@ class ChatOrchestrator:
                             )
                         )
                         continue
+                    if "note" in tool_args:
+                        safe_note = sanitize_cancellation_note(
+                            request.message, tool_args.get("note")
+                        )
+                        if safe_note is not None:
+                            tool_args["note"] = safe_note
+                        else:
+                            tool_args.pop("note", None)
 
                 if tc.name == "preview_order":
-                    prev_gate = authorize_preview_order(
-                        request.message,
-                        confirm_order_flag=bool(request.confirm_order),
+                    has_active_pending = bool(
+                        session.pending_confirmation is not None
+                        and session.pending_confirmation.confirmation_token
+                        and session.pending_confirmation.confirmation_token != "awaiting_address"
                     )
-                    if not prev_gate.allowed:
-                        err_payload = {"error": prev_gate.reason}
+                    prev_bind, bound_prev_args = bind_preview_order_target(
+                        auth_ctx,
+                        tool_args,
+                        confirm_order_flag=bool(request.confirm_order),
+                        has_active_pending=has_active_pending,
+                    )
+                    if not prev_bind.allowed:
+                        err_payload = {"error": prev_bind.reason}
                         executed_tools.append(
                             ToolExecutionRecord(
                                 tool_name=tc.name,
@@ -411,14 +518,12 @@ class ChatOrchestrator:
                             )
                         )
                         continue
-                    if normalized_request_address is not None and len(normalized_request_address) >= 5:
-                        tool_args["delivery_address"] = normalized_request_address
-                    elif _normalize_address(tool_args.get("delivery_address")) is not None:
-                        tool_args["delivery_address"] = _normalize_address(tool_args.get("delivery_address"))
+                    tool_args = bound_prev_args
 
                 if tc.name == "place_order":
                     gate_result = await self._handle_place_order_gate(
                         session=session,
+                        auth_ctx=auth_ctx,
                         tool_args=tool_args,
                         request_address=normalized_request_address,
                         confirmed_fingerprint_for_turn=confirmed_fingerprint_for_turn,
@@ -492,9 +597,20 @@ class ChatOrchestrator:
                     )
                 )
 
+                if not mcp_result.is_error:
+                    record_tool_provenance(auth_ctx, tc.name, mcp_result.data)
+
+                if tc.name == "add_to_cart" and not mcp_result.is_error:
+                    mark_add_to_cart_executed(
+                        auth_ctx,
+                        int(tool_args["menu_item_id"]),
+                        int(tool_args["quantity"]),
+                    )
+
                 # Any cart mutation invalidates prior order confirmations
                 if tc.name in _CART_MUTATING_TOOLS and not mcp_result.is_error:
                     self.store.set_pending_confirmation(session, None)
+                    auth_ctx.pending_delivery_address = None
                     confirmed_fingerprint_for_turn = None
                     requires_confirmation = False
 
@@ -511,12 +627,14 @@ class ChatOrchestrator:
                             ),
                         )
                         self.store.set_pending_confirmation(session, pending)
+                        auth_ctx.pending_delivery_address = pending.delivery_address
                         confirmed_fingerprint_for_turn = None
                         requires_confirmation = True
 
                 if tc.name == "place_order" and not mcp_result.is_error:
                     placed_order = mcp_result.data.get("order")
                     self.store.set_pending_confirmation(session, None)
+                    auth_ctx.pending_delivery_address = None
                     confirmed_fingerprint_for_turn = None
                     requires_confirmation = False
 
@@ -556,6 +674,7 @@ class ChatOrchestrator:
         self,
         *,
         session: ConversationSession,
+        auth_ctx: ActionAuthorizationContext,
         tool_args: dict[str, Any],
         request_address: str | None,
         confirmed_fingerprint_for_turn: str | None,
@@ -563,7 +682,7 @@ class ChatOrchestrator:
         confirm_order_flag: bool = False,
         auth_token: str,
     ) -> dict[str, Any]:
-        """Enforce explicit user confirmation, checkout intent, live cart fingerprint, and real confirmation_id."""
+        """Enforce explicit user confirmation, checkout intent, trusted address, live cart, and real confirmation_id."""
         live_cart = await self._fetch_live_cart(auth_token=auth_token)
         if not live_cart.get("items"):
             return {
@@ -582,31 +701,48 @@ class ChatOrchestrator:
             if existing_pending is not None
             else None
         )
+        has_valid_pending_token = bool(
+            existing_pending is not None
+            and bool(existing_pending.confirmation_token)
+            and existing_pending.confirmation_token != "awaiting_address"
+        )
 
-        # Authoritative address precedence:
-        # 1. Explicit structured request.delivery_address
-        # 2. Model-supplied tool_args["delivery_address"]
-        # 3. Existing pending preview's bound delivery_address
         explicit_request_addr = _normalize_address(request_address)
+        if explicit_request_addr is not None and len(explicit_request_addr) < 5:
+            return {
+                "blocked": True,
+                "payload": {
+                    "confirmation_required": has_valid_pending_token,
+                    "error": (
+                        "Delivery address must contain at least 5 non-whitespace characters. "
+                        "Please provide a valid delivery address."
+                    ),
+                },
+            }
+
         explicit_tool_addr = _normalize_address(
             str(tool_args["delivery_address"]) if tool_args.get("delivery_address") is not None else None
         )
-        if explicit_request_addr is not None:
-            raw_candidate_address = explicit_request_addr
-        elif explicit_tool_addr is not None:
-            raw_candidate_address = explicit_tool_addr
-        else:
-            raw_candidate_address = bound_address
+        ok_addr, raw_candidate_address, addr_err = resolve_trusted_delivery_address(
+            auth_ctx,
+            explicit_tool_addr,
+            has_active_pending=has_valid_pending_token,
+        )
+        if not ok_addr:
+            return {
+                "blocked": True,
+                "is_error": True,
+                "payload": {
+                    "confirmation_required": has_valid_pending_token,
+                    "error": addr_err,
+                },
+            }
 
         if raw_candidate_address is not None and len(raw_candidate_address) < 5:
             return {
                 "blocked": True,
                 "payload": {
-                    "confirmation_required": bool(
-                        existing_pending is not None
-                        and bool(existing_pending.confirmation_token)
-                        and existing_pending.confirmation_token != "awaiting_address"
-                    ),
+                    "confirmation_required": has_valid_pending_token,
                     "error": (
                         "Delivery address must contain at least 5 non-whitespace characters. "
                         "Please provide a valid delivery address."
@@ -616,11 +752,6 @@ class ChatOrchestrator:
 
         candidate_address = raw_candidate_address
 
-        has_valid_pending_token = (
-            existing_pending is not None
-            and bool(existing_pending.confirmation_token)
-            and existing_pending.confirmation_token != "awaiting_address"
-        )
         address_matches_bound = (
             candidate_address is not None
             and bound_address is not None
@@ -680,6 +811,7 @@ class ChatOrchestrator:
                 delivery_address=_normalize_address(preview.get("delivery_address")) or candidate_address,
             )
             self.store.set_pending_confirmation(session, pending)
+            auth_ctx.pending_delivery_address = pending.delivery_address
             prompt_msg = (
                 "Your delivery address changed, so a fresh order preview has been generated. "
                 "Summarize the updated restaurant, items, quantities, total_amount, ETA, "
