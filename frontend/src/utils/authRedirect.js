@@ -27,6 +27,7 @@ export const OFFICIAL_CITIES = [
 ];
 
 const AUTH_ROUTES = new Set([
+  '/',
   '/login',
   '/signup',
   '/onboarding',

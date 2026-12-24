@@ -96,7 +96,7 @@ export function CartPage() {
   };
 
   const handleCheckoutWithGenie = async () => {
-    navigate('/');
+    navigate('/chat');
     await sendMessage('Please review my cart and place my order');
   };
 

@@ -39,13 +39,13 @@ export function Sidebar({ isOpen, onClose }) {
 
   const handleNewChat = () => {
     startNewChat();
-    navigate('/');
+    navigate('/chat');
     onClose?.();
   };
 
   const handleSelectRecent = async (targetId) => {
     await loadSession(targetId);
-    navigate('/');
+    navigate('/chat');
     onClose?.();
   };
 
@@ -73,7 +73,7 @@ export function Sidebar({ isOpen, onClose }) {
       <aside className={`sidebar ${isOpen ? 'open' : ''}`} aria-label="Main navigation">
         <div className="sidebar-top">
           <div className="brand-row">
-            <NavLink to="/" className="brand-lockup" onClick={onClose}>
+            <NavLink to="/restaurants" className="brand-lockup" onClick={onClose}>
               <GenieLogoIcon size={30} />
               <div>
                 <span className="brand-title">Twiggy Genie</span>
@@ -99,8 +99,7 @@ export function Sidebar({ isOpen, onClose }) {
             <div className="nav-section-label">Explore</div>
             <div className="nav-list">
               <NavLink
-                to="/"
-                end
+                to="/chat"
                 className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
                 onClick={onClose}
               >

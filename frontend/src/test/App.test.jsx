@@ -12,6 +12,24 @@ function jsonResponse(data, status = 200) {
   );
 }
 
+const ONBOARDED_USER = {
+  user_id: 'u1',
+  email: 'onboarded@example.com',
+  full_name: 'Onboarded User',
+  city: 'Bengaluru',
+  diet: 'veg',
+  allergens: [],
+  food_preferences: [],
+  is_eval: false,
+  onboarding_completed: true,
+  onboarding_step: 4,
+};
+
+function setAuthenticatedOnboardedSession(path = '/chat') {
+  window.localStorage.setItem('twiggy_genie_access_token', 'jwt_app_test');
+  window.history.pushState({}, '', path);
+}
+
 describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -21,7 +39,11 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
   });
 
   it('renders welcome screen, health degradation warning, and suggested prompts', async () => {
+    setAuthenticatedOnboardedSession('/chat');
     globalThis.fetch = vi.fn((url) => {
+      if (url.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_USER);
+      }
       if (url.includes('/api/chat/health')) {
         return jsonResponse({
           status: 'degraded',
@@ -62,7 +84,11 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
   });
 
   it('executes chat -> restaurant cards -> menu cards -> order confirmation flow', async () => {
+    setAuthenticatedOnboardedSession('/chat');
     const fetchMock = vi.fn((url, options = {}) => {
+      if (url.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_USER);
+      }
       if (url.includes('/api/chat/health')) {
         return jsonResponse({
           status: 'ok',
@@ -279,10 +305,10 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
   });
 
   it('navigates to Discover Restaurants, Cart, and My Orders pages', async () => {
-    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_nav_test');
+    setAuthenticatedOnboardedSession('/chat');
     globalThis.fetch = vi.fn((url) => {
       if (url.includes('/api/users/me')) {
-        return jsonResponse({ user_id: 'u1', email: 'nav@example.com', diet: 'veg', allergens: [], city: 'Bengaluru', is_eval: false });
+        return jsonResponse({ ...ONBOARDED_USER, email: 'nav@example.com' });
       }
       if (url.includes('/api/chat/health')) {
         return jsonResponse({
@@ -353,7 +379,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
 
     render(<App />);
 
-    fireEvent.click(screen.getByRole('link', { name: /Discover Restaurants/i }));
+    fireEvent.click(await screen.findByRole('link', { name: /Discover Restaurants/i }));
     expect(await screen.findByText('Spice Route Kitchen')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('link', { name: /^Cart$/i }));
@@ -365,7 +391,11 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
   });
 
   it('renders Markdown formatting cleanly, hides MCP debug noise, and sorts food result cards by availability', async () => {
+    setAuthenticatedOnboardedSession('/chat');
     const fetchMock = vi.fn((url, options = {}) => {
+      if (url.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_USER);
+      }
       if (url.includes('/api/chat/health')) {
         return jsonResponse({
           status: 'ok',
@@ -580,8 +610,8 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
 
     const appRender = render(<App />);
 
-    // Navigate to standalone /signup page (registration no longer lives inside AccountPage)
-    fireEvent.click(await screen.findByRole('link', { name: /Create Account/i }));
+    // Navigate from root Login entry to standalone /signup page
+    fireEvent.click(await screen.findByRole('link', { name: /Create an account/i }));
     expect(await screen.findByRole('heading', { name: /Create your Twiggy Genie account/i })).toBeInTheDocument();
 
     // Verify short password validation
@@ -619,10 +649,9 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Save Profile/i }));
     expect(await screen.findByText(/Profile updated successfully/i)).toBeInTheDocument();
 
-    // Sign out clears token and shows signed-out Account prompt with links to /login and /signup
+    // Sign out clears token and returns to standalone Login page
     fireEvent.click(screen.getByRole('button', { name: /Sign Out/i }));
-    expect(await screen.findByText(/Sign in to manage your account/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
     expect(window.localStorage.getItem('twiggy_genie_access_token')).toBeNull();
-    expect(screen.queryByLabelText(/^Password$/i)).not.toBeInTheDocument();
   });
 });

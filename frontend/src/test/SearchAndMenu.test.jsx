@@ -11,6 +11,18 @@ function jsonResponse(body, status = 200) {
   });
 }
 
+const ONBOARDED_SEARCH_USER = {
+  user_id: 'usr_1',
+  email: 'search@example.com',
+  full_name: 'Search User',
+  diet: 'veg',
+  allergens: [],
+  city: 'Chennai',
+  is_eval: false,
+  onboarding_completed: true,
+  onboarding_step: 4,
+};
+
 describe('Food search accuracy, contradictory empty states, and dedicated menu view', () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -20,8 +32,13 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
   });
 
   it('shows matching dishes without "No restaurants found", handles switching queries, and resets cleanly', async () => {
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_search_test');
+    window.history.pushState({}, '', '/restaurants');
     const fetchMock = vi.fn(async (url) => {
       const s = String(url);
+      if (s.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_SEARCH_USER);
+      }
       if (s.includes('/api/chat/health')) {
         return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
       }
@@ -157,7 +174,6 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
     globalThis.fetch = fetchMock;
 
     render(<App />);
-    fireEvent.click(await screen.findByRole('link', { name: /Discover Restaurants/i }));
     expect(await screen.findByText('Madurai Spice House')).toBeInTheDocument();
 
     // Dish search with empty restaurant-name results -> shows dishes WITHOUT "No restaurants found"
@@ -196,12 +212,13 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
 
   it('opens dedicated menu view hiding restaurant grid, applies menu filters, preserves search on Back, and posts authenticated Add to Cart', async () => {
     window.localStorage.setItem('twiggy_genie_access_token', 'jwt_valid_token');
+    window.history.pushState({}, '', '/restaurants');
     let addCartCalled = false;
 
     const fetchMock = vi.fn(async (url, options = {}) => {
       const s = String(url);
       if (s.includes('/api/users/me')) {
-        return jsonResponse({ user_id: 'usr_1', email: 'test@example.com', diet: 'veg', allergens: [], city: 'Chennai', is_eval: false });
+        return jsonResponse({ ...ONBOARDED_SEARCH_USER, email: 'test@example.com' });
       }
       if (s.includes('/api/chat/health')) {
         return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
@@ -249,7 +266,6 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
     globalThis.fetch = fetchMock;
 
     render(<App />);
-    fireEvent.click(await screen.findByRole('link', { name: /Discover Restaurants/i }));
     const searchInput = await screen.findByLabelText(/Search restaurants or dishes/i);
     fireEvent.change(searchInput, { target: { value: 'Kurma' } });
     fireEvent.click(screen.getByRole('button', { name: /^Search$/i }));
@@ -282,8 +298,13 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
   });
 
   it('suppresses contradictory "No restaurants found" assistant text when structured dish results exist', async () => {
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_chat_search');
+    window.history.pushState({}, '', '/chat');
     const fetchMock = vi.fn(async (url, options = {}) => {
       const s = String(url);
+      if (s.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_SEARCH_USER);
+      }
       if (s.includes('/api/chat/health')) {
         return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: ['search_restaurants'] });
       }

@@ -290,7 +290,7 @@ export function RestaurantsPage() {
   };
 
   const handleAskForMenu = async (restaurant) => {
-    navigate('/');
+    navigate('/chat');
     await sendMessage(`Show me the menu of ${restaurant.name}`);
   };
 
@@ -312,7 +312,7 @@ export function RestaurantsPage() {
   };
 
   const handleAskGenieAdd = async (item, restaurantName) => {
-    navigate('/');
+    navigate('/chat');
     await sendMessage(`Add 1 ${item.name} from ${restaurantName} to my cart`);
   };
 

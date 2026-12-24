@@ -195,7 +195,7 @@ export function OnboardingPage() {
     <main className="onboarding-shell" aria-label="Twiggy Genie onboarding">
       <section className="onboarding-card">
         <div className="onboarding-header">
-          <Link to="/restaurants" className="onboarding-brand" aria-label="Twiggy Genie">
+          <Link to="/onboarding/personal" className="onboarding-brand" aria-label="Twiggy Genie">
             <GenieLogoIcon size={34} />
             <span>Twiggy Genie</span>
           </Link>

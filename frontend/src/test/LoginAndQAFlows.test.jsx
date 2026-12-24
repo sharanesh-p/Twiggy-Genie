@@ -27,6 +27,7 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     expect(resolveAuthRedirectTarget({ from: 'http://evil.example' })).toBe('/restaurants');
     expect(resolveAuthRedirectTarget({ from: '//evil.example/phish' })).toBe('/restaurants');
     expect(resolveAuthRedirectTarget({ from: '/\\evil.example' })).toBe('/restaurants');
+    expect(resolveAuthRedirectTarget({ from: '/' })).toBe('/restaurants');
     expect(resolveAuthRedirectTarget({ from: '/login' })).toBe('/restaurants');
     expect(resolveAuthRedirectTarget({ from: '/signup' })).toBe('/restaurants');
     expect(resolveAuthRedirectTarget({ from: { pathname: '/login', search: '?a=1' } })).toBe('/restaurants');
@@ -88,10 +89,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
 
     window.history.pushState({}, '', '/cart');
     render(<App />);
-    expect(await screen.findByText(/Sign in to view your cart/i)).toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole('link', { name: /^Sign In$/i })[1]);
 
-    // Standalone /login hides the main sidebar navigation
+    // Signed-out /cart redirects directly to standalone /login (preserving intended destination)
     expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
     expect(screen.queryByLabelText(/Main navigation/i)).not.toBeInTheDocument();
 
@@ -331,11 +330,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     expect(screen.queryByRole('link', { name: /^Profile$/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('link', { name: /Open profile for usera@example.com/i }));
     fireEvent.click(await screen.findByRole('button', { name: /Sign Out/i }));
-    expect(await screen.findByText(/Sign in to manage your account/i)).toBeInTheDocument();
-    expect(screen.queryByLabelText(/^Password$/i)).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('link', { name: /^Cart$/i }));
-    expect(await screen.findByText(/Sign in to view your cart/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
+    expect(window.localStorage.getItem('twiggy_genie_access_token')).toBeNull();
     expect(screen.queryByText('Secret Paneer Dish')).not.toBeInTheDocument();
   });
 
@@ -378,8 +374,21 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
   });
 
   it('shows Egg (Eggetarian) indicator distinctly on MenuItemCard', async () => {
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_egg_user');
     const fetchMock = vi.fn(async (url) => {
       const s = String(url);
+      if (s.includes('/api/users/me')) {
+        return jsonResponse({
+          user_id: 'usr_egg',
+          email: 'egg@example.com',
+          city: 'Pune',
+          diet: 'eggetarian',
+          allergens: [],
+          is_eval: false,
+          onboarding_completed: true,
+          onboarding_step: 4,
+        });
+      }
       if (s.includes('/api/chat/health')) {
         return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
       }

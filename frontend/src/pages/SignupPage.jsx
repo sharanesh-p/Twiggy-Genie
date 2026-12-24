@@ -137,7 +137,7 @@ export function SignupPage() {
     <main className="auth-standalone-shell" aria-label="Create a Twiggy Genie account">
       <section className="auth-standalone-card wide">
         <div className="auth-header-brand">
-          <Link to="/restaurants" aria-label="Twiggy Genie home" style={{ display: 'inline-flex' }}>
+          <Link to="/" aria-label="Twiggy Genie home" style={{ display: 'inline-flex' }}>
             <GenieLogoIcon size={44} />
           </Link>
           <h1>Create your Twiggy Genie account</h1>
@@ -399,9 +399,6 @@ export function SignupPage() {
               Sign in
             </Link>
           </div>
-          <Link to="/restaurants" className="auth-link" style={{ fontWeight: 500, fontSize: '0.82rem' }}>
-            ← Browse restaurants without signing in
-          </Link>
         </div>
       </section>
     </main>
