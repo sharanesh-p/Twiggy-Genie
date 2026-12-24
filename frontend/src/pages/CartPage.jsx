@@ -146,7 +146,7 @@ export function CartPage() {
             </div>
           </div>
           <div className="empty-state">
-            <h3>Sign in to view your cart</h3>
+            <h2>Sign in to view your cart</h2>
             <p style={{ margin: '6px 0 16px' }}>
               Your cart is securely tied to your Twiggy Genie account.
             </p>

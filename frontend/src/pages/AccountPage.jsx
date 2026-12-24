@@ -203,7 +203,7 @@ export function AccountPage() {
           </div>
 
           <div className="empty-state">
-            <h3>Sign in to manage your account</h3>
+            <h2>Sign in to manage your account</h2>
             <p style={{ margin: '6px 0 18px' }}>
               Log in to your existing Twiggy Genie account or create a new one to save dietary
               preferences and delivery details.

@@ -25,6 +25,7 @@ from app.services.safety_service import (
 
 _VARIANT_SUFFIX_RE = re.compile(r"\s*\((Regular|Large|Combo|Special)\)\s*$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_INVALID_IMAGE_URL_CHAR_RE = re.compile(r"[\x00-\x1f\s]")
 OFFICIAL_CITIES: tuple[str, ...] = (
     "Bengaluru",
     "Chennai",
@@ -91,7 +92,7 @@ def is_valid_image_url(url: str | None) -> bool:
     if not url or not isinstance(url, str):
         return False
     cleaned = url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if not cleaned or _INVALID_IMAGE_URL_CHAR_RE.search(cleaned):
         return False
     if cleaned.startswith("/"):
         # Reject protocol-relative URLs (//...) and backslash path tricks

@@ -8,6 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -119,14 +120,25 @@ def parse_optional_diet_filter(diet: str | None) -> str | None:
     return normalized
 
 
+@lru_cache(maxsize=64)
+def _normalize_dish_veg_type_cached(raw: str) -> str | None:
+    cleaned = " ".join(raw.strip().lower().split())
+    if cleaned == "eggetarian":
+        cleaned = "egg"
+    return cleaned if cleaned in VALID_DISH_VEG_TYPES else None
+
+
 def normalize_dish_veg_type(veg_type: str | None) -> str | None:
     """Normalize MenuItem.veg_type values strictly to veg, egg, or nonveg."""
     if veg_type is None or not isinstance(veg_type, str):
         return None
-    cleaned = " ".join(veg_type.strip().lower().split())
-    if cleaned == "eggetarian":
-        cleaned = "egg"
-    return cleaned if cleaned in VALID_DISH_VEG_TYPES else None
+    return _normalize_dish_veg_type_cached(veg_type)
+
+
+@lru_cache(maxsize=256)
+def _normalize_allergen_cached(raw: str) -> str | None:
+    cleaned = " ".join(raw.strip().lower().split())
+    return cleaned or None
 
 
 def normalize_allergen(value: str | None) -> str | None:
@@ -135,8 +147,7 @@ def normalize_allergen(value: str | None) -> str | None:
         return None
     if not isinstance(value, str):
         raise ValidationDomainError("Each allergen entry must be a text string.")
-    cleaned = " ".join(value.strip().lower().split())
-    return cleaned or None
+    return _normalize_allergen_cached(value)
 
 
 def normalize_allergen_list(
@@ -402,24 +413,33 @@ def evaluate_allergen_safety(
         )
 
     if dish_allergens is not None:
-        try:
-            present = normalize_allergens(dish_allergens)
-        except ValidationDomainError:
+        if isinstance(dish_allergens, (str, bytes, bytearray, dict)) or not isinstance(
+            dish_allergens, (list, tuple, set, frozenset)
+        ):
             return SafetyDecision(
                 safe=False,
                 reason=SafetyRejectionReason.UNKNOWN_ALLERGEN_METADATA,
                 message="Dish allergen metadata is malformed and cannot be confirmed safe.",
             )
-        overlap = tuple(sorted(present & excluded))
-        if overlap:
-            return SafetyDecision(
-                safe=False,
-                reason=SafetyRejectionReason.ALLERGEN_MATCH,
-                message="Dish contains one or more excluded allergens.",
-                matched_allergens=overlap,
-            )
+        if dish_allergens:
+            try:
+                present = normalize_allergens(dish_allergens)
+            except ValidationDomainError:
+                return SafetyDecision(
+                    safe=False,
+                    reason=SafetyRejectionReason.UNKNOWN_ALLERGEN_METADATA,
+                    message="Dish allergen metadata is malformed and cannot be confirmed safe.",
+                )
+            overlap = tuple(sorted(present & excluded))
+            if overlap:
+                return SafetyDecision(
+                    safe=False,
+                    reason=SafetyRejectionReason.ALLERGEN_MATCH,
+                    message="Dish contains one or more excluded allergens.",
+                    matched_allergens=overlap,
+                )
 
-    unsupported = get_unsupported_allergens(excluded)
+    unsupported = tuple(sorted(a for a in excluded if a not in SUPPORTED_DATASET_ALLERGENS))
     if unsupported:
         return SafetyDecision(
             safe=False,

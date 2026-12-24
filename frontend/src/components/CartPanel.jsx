@@ -19,7 +19,7 @@ export function CartPanel({
   if (!cart.items || cart.items.length === 0) {
     return (
       <div className="empty-state">
-        <h3>Your cart is empty</h3>
+        <h2>Your cart is empty</h2>
         <p style={{ margin: '6px 0 0' }}>
           Ask Twiggy Genie to discover restaurants or browse menus to add dishes.
         </p>
@@ -35,9 +35,9 @@ export function CartPanel({
             <span className="cuisine-tag" style={{ color: 'var(--accent-text)' }}>
               Active Cart
             </span>
-            <h3 className="card-title" style={{ marginTop: 2 }}>
+            <h2 className="card-title" style={{ marginTop: 2 }}>
               {cart.restaurant_name || 'Restaurant'}
-            </h3>
+            </h2>
           </div>
           <span className="avail-badge open">
             {cart.item_count} {cart.item_count === 1 ? 'item' : 'items'}
@@ -125,8 +125,8 @@ export function CartPanel({
         </div>
       </div>
 
-      <aside className="card card-body" style={{ gap: 12 }}>
-        <h3 className="card-title">Bill Summary</h3>
+      <aside className="card card-body" aria-label="Bill summary" style={{ gap: 12 }}>
+        <h2 className="card-title">Bill Summary</h2>
         <div className="confirm-item-row">
           <span>Items ({cart.item_count})</span>
           <span>{formatINR(cart.total_amount)}</span>

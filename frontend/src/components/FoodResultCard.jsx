@@ -90,7 +90,7 @@ export function FoodResultCard({
                 isVegetarian={item.veg_type ? item.veg_type === 'veg' : Boolean(item.is_vegetarian)}
               />
               <div style={{ minWidth: 0 }}>
-                <h4 className="card-title food-item-title">{item.name}</h4>
+                <h3 className="card-title food-item-title">{item.name}</h3>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                   {item.category && (
                     <span className="food-item-category">{item.category}</span>

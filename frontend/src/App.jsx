@@ -68,6 +68,9 @@ function MainAppLayout() {
 
   return (
     <div className="app-shell">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
       <div className="main-area">
@@ -91,14 +94,16 @@ function MainAppLayout() {
           </div>
         </header>
 
-        <Routes>
-          <Route path="/restaurants" element={<RestaurantsPage />} />
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/cart" element={<CartPage />} />
-          <Route path="/orders" element={<OrdersPage />} />
-          <Route path="/account" element={<AccountPage />} />
-          <Route path="*" element={<Navigate to="/restaurants" replace />} />
-        </Routes>
+        <main id="main-content" className="main-content" tabIndex={-1}>
+          <Routes>
+            <Route path="/restaurants" element={<RestaurantsPage />} />
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/cart" element={<CartPage />} />
+            <Route path="/orders" element={<OrdersPage />} />
+            <Route path="/account" element={<AccountPage />} />
+            <Route path="*" element={<Navigate to="/restaurants" replace />} />
+          </Routes>
+        </main>
       </div>
     </div>
   );

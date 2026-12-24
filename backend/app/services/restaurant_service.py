@@ -1,7 +1,9 @@
 """Service functions for restaurant discovery, menu queries, and relevant food search."""
 
 from collections.abc import Sequence
+from functools import lru_cache
 import re
+from types import SimpleNamespace
 from typing import NamedTuple
 
 from sqlalchemy import and_, case, exists, func, or_, select
@@ -135,6 +137,7 @@ class FoodMatch(NamedTuple):
     relevance_score: float
 
 
+@lru_cache(maxsize=2048)
 def _stem_token(token: str) -> str:
     cleaned = token.lower().strip()
     if cleaned in _SYNONYM_MAP:
@@ -151,9 +154,17 @@ def _stem_token(token: str) -> str:
     return _SYNONYM_MAP.get(cleaned, cleaned)
 
 
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+@lru_cache(maxsize=4096)
+def _tokenize_cached(text: str) -> tuple[str, ...]:
+    raw_words = _TOKEN_RE.findall(text.lower())
+    return tuple(_stem_token(w) for w in raw_words if w)
+
+
 def _tokenize(text: str) -> list[str]:
-    raw_words = re.findall(r"[a-z0-9]+", text.lower())
-    return [_stem_token(w) for w in raw_words if w]
+    return list(_tokenize_cached(text))
 
 
 def _escape_like_term(raw: str) -> str:
@@ -407,7 +418,15 @@ def list_restaurants_with_meta(
         if not restaurants or not safety_context.is_valid or safety_context.has_unsupported_allergens:
             return [], 0
 
-        item_stmt = select(MenuItem).where(MenuItem.restaurant_id.in_(rest_ids))
+        item_stmt = select(
+            MenuItem.restaurant_id,
+            MenuItem.veg_type,
+            MenuItem.jain_friendly,
+            MenuItem.allergens,
+            MenuItem.allergens_verified,
+            MenuItem.prep_minutes,
+            MenuItem.price,
+        ).where(MenuItem.restaurant_id.in_(rest_ids))
         if veg_type is not None:
             vt = "egg" if veg_type.strip().lower() == "eggetarian" else veg_type.strip().lower()
             item_stmt = item_stmt.where(MenuItem.veg_type == vt)
@@ -421,13 +440,21 @@ def list_restaurants_with_meta(
             item_stmt = item_stmt.where(MenuItem.price <= max_price)
 
         safe_rest_ids = set()
-        for item in db.scalars(item_stmt).all():
-            if not evaluate_menu_item_safety(safety_context, item).safe:
+        for row in db.execute(item_stmt).all():
+            rid_raw, vt_val, jain_val, allergens_val, verified_val, prep_val_raw, price_val = row
+            item_proxy = SimpleNamespace(
+                veg_type=vt_val,
+                jain_friendly=jain_val,
+                allergens=allergens_val,
+                allergens_verified=verified_val,
+                price=price_val,
+            )
+            if not evaluate_menu_item_safety(safety_context, item_proxy).safe:
                 continue
-            rid = int(item.restaurant_id)
+            rid = int(rid_raw)
             safe_rest_ids.add(rid)
-            if item.prep_minutes is not None:
-                prep_val = int(item.prep_minutes)
+            if prep_val_raw is not None:
+                prep_val = int(prep_val_raw)
                 prev_min = prep_by_rest.get(rid)
                 if prev_min is None or prep_val < prev_min:
                     prep_by_rest[rid] = prep_val
@@ -596,7 +623,28 @@ def search_food_items(
         return []
 
     stmt = (
-        select(MenuItem, Restaurant)
+        select(
+            MenuItem.id,
+            MenuItem.name,
+            MenuItem.category,
+            MenuItem.description,
+            MenuItem.veg_type,
+            MenuItem.jain_friendly,
+            MenuItem.allergens,
+            MenuItem.allergens_verified,
+            MenuItem.prep_minutes,
+            MenuItem.is_available,
+            MenuItem.price,
+            Restaurant.id,
+            Restaurant.is_open,
+            Restaurant.is_available,
+            Restaurant.rating,
+            Restaurant.delivery_time,
+            Restaurant.city,
+            Restaurant.location,
+            Restaurant.latitude,
+            Restaurant.longitude,
+        )
         .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
     )
     if cuisine and cuisine.strip():
@@ -636,92 +684,132 @@ def search_food_items(
     if jain_friendly is not None:
         stmt = stmt.where(MenuItem.jain_friendly.is_(jain_friendly))
 
-    rows = db.execute(stmt).all()
-    if safety_context is not None:
-        rows = [
-            (item, restaurant)
-            for item, restaurant in rows
-            if evaluate_menu_item_safety(safety_context, item).safe
-        ]
-
+    raw_rows = db.execute(stmt).all()
     excluded_set = normalize_allergens(exclude_allergens)
-    if excluded_set:
-        rows = [
-            (item, restaurant)
-            for item, restaurant in rows
-            if evaluate_allergen_safety(
-                dish_allergens=item.allergens,
-                excluded_allergens=excluded_set,
-                veg_type=item.veg_type,
-                allergens_verified=bool(item.allergens_verified),
-            ).safe
-        ]
-
     anchor_tokens = [tok for tok in query_tokens if tok in _ANCHOR_TERMS]
     # If query has multiple words and no known anchor word matched _ANCHOR_TERMS,
     # treat the final word as the dish noun anchor (e.g. "garlic bread" -> "bread")
     if not anchor_tokens and query_tokens:
         anchor_tokens = [query_tokens[-1]]
 
-    matches: list[FoodMatch] = []
-    for item, restaurant in rows:
-        if not query_tokens:
-            matches.append(FoodMatch(restaurant=restaurant, item=item, relevance_score=1.0))
+    scored_candidates: list[tuple[SimpleNamespace, SimpleNamespace, float]] = []
+    for row in raw_rows:
+        (
+            mi_id, mi_name, mi_cat, mi_desc, mi_vt, mi_jain, mi_alg, mi_alg_ver,
+            mi_prep, mi_avail, mi_price,
+            r_id, r_open, r_avail, r_rating, r_dt, r_city, r_loc, r_lat, r_lng,
+        ) = row
+        item_proxy = SimpleNamespace(
+            id=mi_id,
+            name=mi_name,
+            category=mi_cat,
+            description=mi_desc,
+            veg_type=mi_vt,
+            jain_friendly=mi_jain,
+            allergens=mi_alg,
+            allergens_verified=mi_alg_ver,
+            prep_minutes=mi_prep,
+            is_available=mi_avail,
+            price=mi_price,
+        )
+        if safety_context is not None and not evaluate_menu_item_safety(safety_context, item_proxy).safe:
+            continue
+        if excluded_set and not evaluate_allergen_safety(
+            dish_allergens=mi_alg,
+            excluded_allergens=excluded_set,
+            veg_type=mi_vt,
+            allergens_verified=bool(mi_alg_ver),
+        ).safe:
             continue
 
-        score = _score_menu_item(item, query, query_tokens, anchor_tokens)
-        if score > 0:
-            matches.append(FoodMatch(restaurant=restaurant, item=item, relevance_score=score))
+        if not query_tokens:
+            score = 1.0
+        else:
+            score = _score_menu_item(item_proxy, query, query_tokens, anchor_tokens)
+            if score <= 0:
+                continue
+
+        rest_proxy = SimpleNamespace(
+            id=r_id,
+            is_open=r_open,
+            is_available=r_avail,
+            rating=r_rating,
+            delivery_time=r_dt,
+            city=r_city,
+            location=r_loc,
+            latitude=r_lat,
+            longitude=r_lng,
+        )
+        scored_candidates.append((item_proxy, rest_proxy, score))
 
     # If some items matched ALL query tokens, drop weaker partial matches
-    if len(query_tokens) >= 2 and matches:
+    if len(query_tokens) >= 2 and scored_candidates:
         full_matches = [
-            m
-            for m in matches
+            c
+            for c in scored_candidates
             if all(
                 _token_matches_pool(
                     t,
-                    set(_tokenize(m.item.name))
-                    | set(_tokenize(m.item.category or ""))
-                    | set(_tokenize(m.item.description or "")),
+                    set(_tokenize_cached(c[0].name))
+                    | set(_tokenize_cached(c[0].category or ""))
+                    | set(_tokenize_cached(c[0].description or "")),
                 )
                 for t in query_tokens
             )
         ]
         if full_matches:
-            matches = full_matches
+            scored_candidates = full_matches
 
-    if max_eta is not None and matches:
+    if max_eta is not None and scored_candidates:
         city_centers = compute_city_centers(db)
-        eta_filtered: list[FoodMatch] = []
-        for m in matches:
-            if m.item.prep_minutes is None and m.restaurant.delivery_time is not None:
-                eta_min = int(m.restaurant.delivery_time)
+        eta_filtered: list[tuple[SimpleNamespace, SimpleNamespace, float]] = []
+        for item_proxy, rest_proxy, score in scored_candidates:
+            if item_proxy.prep_minutes is None and rest_proxy.delivery_time is not None:
+                eta_min = int(rest_proxy.delivery_time)
             else:
                 est = estimate_delivery_eta(
-                    m.restaurant,
-                    prep_minutes=m.item.prep_minutes if m.item.prep_minutes is not None else 0,
+                    rest_proxy,
+                    prep_minutes=item_proxy.prep_minutes if item_proxy.prep_minutes is not None else 0,
                     origin_lat=origin_lat,
                     origin_lng=origin_lng,
                     city_centers=city_centers,
                 )
                 eta_min = est.estimated_eta_minutes
             if eta_min is not None and eta_min <= max_eta:
-                eta_filtered.append(m)
-        matches = eta_filtered
+                eta_filtered.append((item_proxy, rest_proxy, score))
+        scored_candidates = eta_filtered
+
+    if not scored_candidates:
+        return []
 
     # Sort: genuinely open & available restaurants first -> in-stock items first -> relevance -> rating -> item id
-    matches.sort(
-        key=lambda m: (
-            not (m.restaurant.is_open and m.restaurant.is_available),
-            not m.restaurant.is_open,
-            not m.restaurant.is_available,
-            not m.item.is_available,
-            -m.relevance_score,
-            -m.restaurant.rating,
-            m.item.id,
+    scored_candidates.sort(
+        key=lambda c: (
+            not (c[1].is_open and c[1].is_available),
+            not c[1].is_open,
+            not c[1].is_available,
+            not c[0].is_available,
+            -c[2],
+            -c[1].rating,
+            c[0].id,
         )
     )
+
+    # Hydrate full ORM objects ONLY for the matched winners
+    winner_ids = [c[0].id for c in scored_candidates]
+    hydrated_by_id = {
+        mi.id: (mi, rest)
+        for mi, rest in db.execute(
+            select(MenuItem, Restaurant)
+            .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+            .where(MenuItem.id.in_(winner_ids))
+        ).all()
+    }
+    matches: list[FoodMatch] = []
+    for item_proxy, _rest_proxy, score in scored_candidates:
+        pair = hydrated_by_id.get(item_proxy.id)
+        if pair is not None:
+            matches.append(FoodMatch(restaurant=pair[1], item=pair[0], relevance_score=score))
     return matches
 
 
@@ -902,96 +990,159 @@ def get_personalized_recommendations(
     has_coords = latitude is not None and longitude is not None
 
     rows = db.execute(
-        select(MenuItem, Restaurant).join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+        select(
+            MenuItem.id,
+            MenuItem.name,
+            MenuItem.veg_type,
+            MenuItem.jain_friendly,
+            MenuItem.allergens,
+            MenuItem.allergens_verified,
+            MenuItem.price,
+            MenuItem.prep_minutes,
+            MenuItem.rating,
+            MenuItem.is_available,
+            Restaurant.id,
+            Restaurant.city,
+            Restaurant.location,
+            Restaurant.latitude,
+            Restaurant.longitude,
+            Restaurant.is_open,
+            Restaurant.is_available,
+            Restaurant.rating,
+        ).join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
     ).all()
 
     city_centers = compute_city_centers(db)
     eta_cache: dict[int, dict] = {}
-    safe_dishes: list[tuple[dict, dict, bool, bool, bool, float, float]] = []
+    safe_dishes: list[tuple[int, int, bool, bool, bool, float, float, bool, bool, float, float]] = []
     rest_stats: dict[int, dict] = {}
 
-    for item, rest in rows:
+    for row in rows:
+        (
+            mi_id, mi_name, mi_vt, mi_jain, mi_alg, mi_alg_ver, mi_price, mi_prep, mi_rating, mi_avail,
+            r_id, r_city, r_loc, r_lat, r_lng, r_open, r_avail, r_rating,
+        ) = row
+        item_proxy = SimpleNamespace(
+            veg_type=mi_vt,
+            jain_friendly=mi_jain,
+            allergens=mi_alg,
+            allergens_verified=mi_alg_ver,
+            price=mi_price,
+        )
         # HARD SAFETY CONSTRAINTS — evaluated centrally via safety_service
-        if not evaluate_menu_item_safety(eff_context, item).safe:
+        if not evaluate_menu_item_safety(eff_context, item_proxy).safe:
             continue
 
-        base_name_lower = normalize_base_dish_name(item.name).lower()
+        base_name_lower = normalize_base_dish_name(mi_name).lower()
         matches_pref = base_name_lower in pref_set
-        rest_city = (rest.city or rest.location or "").strip().lower()
+        rest_city = (r_city or r_loc or "").strip().lower()
         matches_city = bool(user_city and rest_city and user_city in rest_city)
         within_budget = bool(
             eff_context.default_budget is not None
-            and to_money_decimal(item.price) <= eff_context.default_budget
+            and to_money_decimal(mi_price) <= eff_context.default_budget
         )
 
-        if rest.id not in eta_cache:
+        if r_id not in eta_cache:
+            rest_proxy = SimpleNamespace(
+                city=r_city,
+                location=r_loc,
+                latitude=r_lat,
+                longitude=r_lng,
+            )
             est = estimate_delivery_eta(
-                rest,
-                prep_minutes=item.prep_minutes if item.prep_minutes is not None else 0,
+                rest_proxy,
+                prep_minutes=mi_prep if mi_prep is not None else 0,
                 origin_lat=latitude if has_coords else None,
                 origin_lng=longitude if has_coords else None,
                 city_centers=city_centers,
             )
-            eta_cache[rest.id] = {
+            eta_cache[r_id] = {
                 "distance_km": est.distance_km,
-                "prep_minutes": est.prep_minutes if item.prep_minutes is not None else None,
+                "prep_minutes": est.prep_minutes if mi_prep is not None else None,
                 "travel_minutes": est.travel_minutes,
                 "estimated_eta_minutes": est.estimated_eta_minutes,
                 "eta_source": est.eta_source,
                 "eta_is_approximate": est.is_approximate,
             }
 
-        rest_dict = serialize_restaurant_dict(rest, eta_dict=eta_cache[rest.id])
-        item_dict = serialize_menu_item_dict(item)
         dist_sort = (
-            float(eta_cache[rest.id]["distance_km"])
-            if has_coords and eta_cache[rest.id]["distance_km"] is not None
+            float(eta_cache[r_id]["distance_km"])
+            if has_coords and eta_cache[r_id]["distance_km"] is not None
             else 99999.0
         )
-
+        rest_open_avail = bool(r_open and r_avail)
         safe_dishes.append(
-            (rest_dict, item_dict, matches_pref, matches_city, within_budget, dist_sort, float(item.rating or 0.0))
+            (
+                r_id,
+                mi_id,
+                rest_open_avail,
+                bool(mi_avail),
+                matches_pref,
+                matches_city,
+                within_budget,
+                dist_sort,
+                float(mi_rating or 0.0),
+                float(r_rating or 0.0),
+            )
         )
 
-        rs = rest_stats.get(rest.id)
+        rs = rest_stats.get(r_id)
         if rs is None:
             rs = {
-                "restaurant": rest_dict,
+                "restaurant_id": r_id,
+                "rest_open_avail": rest_open_avail,
+                "rest_rating": float(r_rating or 0.0),
                 "safe_dish_count": 0,
                 "pref_names": set(),
                 "matches_city": matches_city,
                 "dist_sort": dist_sort,
             }
-            rest_stats[rest.id] = rs
+            rest_stats[r_id] = rs
         rs["safe_dish_count"] += 1
         if matches_pref:
             rs["pref_names"].add(base_name_lower)
 
     safe_dishes.sort(
         key=lambda row: (
-            not (row[0]["is_open"] and row[0]["is_available"]),
-            not row[1]["is_available"],
-            not row[2],  # matches preference
-            not row[3],  # matches city
-            row[5] if has_coords else 0.0,  # distance when permitted
-            not row[4],  # within budget
-            -row[6],     # dish rating
-            -float(row[0]["rating"] or 0.0),
-            row[1]["id"],
+            not row[2],  # restaurant open & available
+            not row[3],  # dish available
+            not row[4],  # matches preference
+            not row[5],  # matches city
+            row[7] if has_coords else 0.0,  # distance when permitted
+            not row[6],  # within budget
+            -row[8],     # dish rating
+            -row[9],     # restaurant rating
+            row[1],      # menu_item id
         )
     )
 
     ranked_restaurants = sorted(
         rest_stats.values(),
         key=lambda rs: (
-            not (rs["restaurant"]["is_open"] and rs["restaurant"]["is_available"]),
+            not rs["rest_open_avail"],
             not rs["matches_city"],
             -len(rs["pref_names"]),
             rs["dist_sort"] if has_coords else 0.0,
-            -float(rs["restaurant"]["rating"] or 0.0),
-            rs["restaurant"]["id"],
+            -rs["rest_rating"],
+            rs["restaurant_id"],
         ),
     )
+
+    top_restaurants = ranked_restaurants[:limit_restaurants]
+    top_dishes = safe_dishes[:limit_dishes]
+
+    needed_rest_ids = {rs["restaurant_id"] for rs in top_restaurants} | {row[0] for row in top_dishes}
+    needed_dish_ids = {row[1] for row in top_dishes}
+
+    rest_dict_by_id: dict[int, dict] = {}
+    if needed_rest_ids:
+        for r in db.scalars(select(Restaurant).where(Restaurant.id.in_(needed_rest_ids))).all():
+            rest_dict_by_id[r.id] = serialize_restaurant_dict(r, eta_dict=eta_cache.get(r.id))
+
+    dish_dict_by_id: dict[int, dict] = {}
+    if needed_dish_ids:
+        for mi in db.scalars(select(MenuItem).where(MenuItem.id.in_(needed_dish_ids))).all():
+            dish_dict_by_id[mi.id] = serialize_menu_item_dict(mi)
 
     return {
         "diet": eff_diet,
@@ -1001,21 +1152,23 @@ def get_personalized_recommendations(
         "food_preferences": list(food_preferences or []),
         "recommended_restaurants": [
             {
-                "restaurant": rs["restaurant"],
+                "restaurant": rest_dict_by_id[rs["restaurant_id"]],
                 "safe_dish_count": rs["safe_dish_count"],
                 "preference_match_count": len(rs["pref_names"]),
                 "matches_city": rs["matches_city"],
             }
-            for rs in ranked_restaurants[:limit_restaurants]
+            for rs in top_restaurants
+            if rs["restaurant_id"] in rest_dict_by_id
         ],
         "recommended_dishes": [
             {
-                "restaurant": row[0],
-                "item": row[1],
-                "matches_preference": row[2],
-                "matches_city": row[3],
-                "within_budget": row[4],
+                "restaurant": rest_dict_by_id[row[0]],
+                "item": dish_dict_by_id[row[1]],
+                "matches_preference": row[4],
+                "matches_city": row[5],
+                "within_budget": row[6],
             }
-            for row in safe_dishes[:limit_dishes]
+            for row in top_dishes
+            if row[0] in rest_dict_by_id and row[1] in dish_dict_by_id
         ],
     }

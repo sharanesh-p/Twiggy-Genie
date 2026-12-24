@@ -525,23 +525,26 @@ export function RestaurantsPage() {
               <div className="card card-body">Loading menu items...</div>
             ) : menuItems.length === 0 ? (
               <div className="empty-state">
-                <h3>No matching menu items</h3>
+                <h2>No matching menu items</h2>
                 <p style={{ margin: '6px 0 0' }}>Try adjusting your menu filters.</p>
               </div>
             ) : (
-              <div className="grid-cards">
-                {groupMenuItemsByFamily(menuItems).map((group) => (
-                  <MenuItemCard
-                    key={group.key}
-                    familyGroup={group}
-                    restaurantName={selectedRestaurant.name}
-                    disabled={!selectedRestOpen}
-                    addingItemId={addingItemId}
-                    onDirectAdd={(id) => handleDirectAdd(id, 1)}
-                    onAskGenieAdd={handleAskGenieAdd}
-                  />
-                ))}
-              </div>
+              <>
+                <h2 className="sr-only">Menu Items</h2>
+                <div className="grid-cards">
+                  {groupMenuItemsByFamily(menuItems).map((group) => (
+                    <MenuItemCard
+                      key={group.key}
+                      familyGroup={group}
+                      restaurantName={selectedRestaurant.name}
+                      disabled={!selectedRestOpen}
+                      addingItemId={addingItemId}
+                      onDirectAdd={(id) => handleDirectAdd(id, 1)}
+                      onAskGenieAdd={handleAskGenieAdd}
+                    />
+                  ))}
+                </div>
+              </>
             )}
           </section>
         </div>
@@ -798,11 +801,11 @@ export function RestaurantsPage() {
           <div className="card card-body">Searching restaurants and dishes...</div>
         ) : bothEmpty ? (
           <div className="empty-state">
-            <h3>
+            <h2>
               {hasActiveDishQuery
                 ? 'No matching restaurants or dishes found'
                 : 'No restaurants found'}
-            </h3>
+            </h2>
             <p style={{ margin: '6px 0 0' }}>Try clearing or broadening your search filters.</p>
           </div>
         ) : (
@@ -830,10 +833,12 @@ export function RestaurantsPage() {
 
             {restaurants.length > 0 && (
               <section aria-label="Matching restaurants">
-                {hasActiveDishQuery && (
+                {hasActiveDishQuery ? (
                   <h2 className="page-title" style={{ fontSize: '1.15rem', marginBottom: 12 }}>
                     Restaurants ({restaurants.length})
                   </h2>
+                ) : (
+                  <h2 className="sr-only">Restaurants</h2>
                 )}
                 <div className="grid-cards">
                   {restaurants.map((rest) => (

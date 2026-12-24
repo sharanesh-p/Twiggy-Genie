@@ -38,7 +38,7 @@ export function OrdersPage() {
             </div>
           </div>
           <div className="empty-state">
-            <h3>Sign in to view your orders</h3>
+            <h2>Sign in to view your orders</h2>
             <p style={{ margin: '6px 0 16px' }}>
               Orders and tracking statuses are protected by your Twiggy Genie account.
             </p>
@@ -91,7 +91,7 @@ export function OrdersPage() {
           <div className="card card-body">Loading order history...</div>
         ) : orders.length === 0 ? (
           <div className="empty-state">
-            <h3>No orders placed yet</h3>
+            <h2>No orders placed yet</h2>
             <p style={{ margin: '6px 0 0' }}>
               Start a conversation with Twiggy Genie or browse menus to place your first order.
             </p>
@@ -116,9 +116,9 @@ export function OrdersPage() {
                     }}
                   >
                     <div>
-                      <h3 className="card-title">
+                      <h2 className="card-title">
                         Order #{order.id} — {order.restaurant_name}
-                      </h3>
+                      </h2>
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 2 }}>
                         Placed on {formatDateTime(order.created_at)}
                       </div>

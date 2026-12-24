@@ -154,7 +154,7 @@ export function DietaryDot({ isVegetarian, vegType }) {
         ? 'Eggetarian'
         : 'Non-Vegetarian';
   return (
-    <span className={`dietary-mark ${cls}`} title={label} aria-label={label}>
+    <span className={`dietary-mark ${cls}`} role="img" title={label} aria-label={label}>
       <span className="dietary-dot" />
     </span>
   );

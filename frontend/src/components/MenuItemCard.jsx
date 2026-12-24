@@ -69,9 +69,9 @@ export function MenuItemCard({
           <div className="menu-card-title-row">
             <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
             <div style={{ minWidth: 0 }}>
-              <h4 className="card-title" style={{ fontSize: '0.94rem', overflowWrap: 'anywhere' }}>
+              <h3 className="card-title" style={{ fontSize: '0.94rem', overflowWrap: 'anywhere' }}>
                 {displayTitle}
-              </h4>
+              </h3>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 {singleVariantSuffix && (
                   <span className="menu-variant-single-pill">{singleVariantSuffix}</span>
@@ -106,7 +106,7 @@ export function MenuItemCard({
             role="radiogroup"
             aria-label={`Options for ${displayTitle}`}
           >
-            {variants.map((variant) => {
+            {variants.map((variant, idx) => {
               const vId = variant.menu_item_id ?? variant.id;
               const selected = vId === menuItemId;
               const optionText =
@@ -120,8 +120,22 @@ export function MenuItemCard({
                   type="button"
                   role="radio"
                   aria-checked={selected}
+                  tabIndex={selected ? 0 : -1}
                   className={`menu-variant-pill ${selected ? 'selected' : ''} ${!variant.is_available ? 'out-of-stock' : ''}`.trim()}
                   onClick={() => setSelectedVariantId(vId)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+                      const nextIdx = (idx + delta + variants.length) % variants.length;
+                      const nextVariant = variants[nextIdx];
+                      const nextId = nextVariant.menu_item_id ?? nextVariant.id;
+                      setSelectedVariantId(nextId);
+                      const groupEl = e.currentTarget.parentElement;
+                      const nextBtn = groupEl?.querySelectorAll('[role="radio"]')[nextIdx];
+                      nextBtn?.focus();
+                    }
+                  }}
                 >
                   <span>{optionText}</span>
                   {!variant.is_available && (

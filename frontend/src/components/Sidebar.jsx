@@ -95,7 +95,7 @@ export function Sidebar({ isOpen, onClose }) {
             New Chat
           </button>
 
-          <nav>
+          <nav aria-label="Primary navigation">
             <div className="nav-section-label">Explore</div>
             <div className="nav-list">
               <NavLink
@@ -173,7 +173,7 @@ export function Sidebar({ isOpen, onClose }) {
         <div className="status-card" aria-label="Service connection status">
           <div className="status-row">
             <span className={`status-pill ${statusClass}`}>
-              <span className="status-dot" />
+              <span className="status-dot" aria-hidden="true" />
               {statusLabel}
             </span>
             <button
@@ -192,7 +192,7 @@ export function Sidebar({ isOpen, onClose }) {
             <div>
               MCP: {health.mcpConnected ? `Connected (${health.discoveredTools.length} tools)` : 'Disconnected'}
             </div>
-            <div style={{ marginTop: 4, opacity: 0.85 }} title={authUser ? 'Authenticated user' : 'Prototype browser session ID'}>
+            <div style={{ marginTop: 4 }} title={authUser ? 'Authenticated user' : 'Prototype browser session ID'}>
               {authUser ? (
                 <>Signed in: <code>{authUser.email || authUser.user_id}</code></>
               ) : (
