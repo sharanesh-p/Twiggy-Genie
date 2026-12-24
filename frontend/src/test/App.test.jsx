@@ -603,12 +603,15 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
 
     expect(await screen.findByRole('heading', { name: /Tell us about yourself/i })).toBeInTheDocument();
 
-    // Returning user navigates directly to Profile (/account) to view and edit profile
+    // Returning user navigates to Profile (/account) via top-right avatar (Profile removed from sidebar)
     appRender.unmount();
-    window.history.pushState({}, '', '/account');
+    window.history.pushState({}, '', '/restaurants');
     render(<App />);
-    expect(await screen.findByRole('heading', { name: /My Account & Profile/i })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /^Profile$/i })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('link', { name: /Open profile for meera@example.com/i }));
+    expect(await screen.findByText(/Your Preferences/i)).toBeInTheDocument();
     expect(screen.getAllByText('meera@example.com').length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole('button', { name: /^Edit Profile$/i }));
 
     // Edit profile
     fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Chennai' } });

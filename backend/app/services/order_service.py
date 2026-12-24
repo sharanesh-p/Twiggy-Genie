@@ -114,9 +114,18 @@ def _build_order_response(order: Order) -> OrderResponse:
     )
 
 
-def _validate_live_cart(db: Session, user_id: str) -> tuple[Cart, list[dict], Decimal, int]:
+def _validate_live_cart(
+    db: Session,
+    user_id: str,
+    *,
+    lock_cart: bool = False,
+) -> tuple[Cart, list[dict], Decimal, int]:
     """Load and validate cart, enforcing open restaurant, item availability, and DB pricing."""
-    cart = db.scalar(
+    if lock_cart and db.bind is not None and db.bind.dialect.name == "postgresql":
+        # Serialize concurrent checkouts for the same user (including distinct confirmation_ids).
+        db.scalar(select(Cart.id).where(Cart.user_id == user_id).with_for_update())
+
+    cart_stmt = (
         select(Cart)
         .options(
             selectinload(Cart.restaurant),
@@ -124,6 +133,10 @@ def _validate_live_cart(db: Session, user_id: str) -> tuple[Cart, list[dict], De
         )
         .where(Cart.user_id == user_id)
     )
+    if lock_cart:
+        cart_stmt = cart_stmt.execution_options(populate_existing=True)
+
+    cart = db.scalar(cart_stmt)
     if cart is None or not cart.items:
         raise ValidationDomainError("Cannot preview or place an order because the cart is empty.")
     if cart.restaurant is None:
@@ -319,7 +332,9 @@ def create_order_from_preview(
                 )
         delivery_address = preview.delivery_address
 
-        cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(db, cleaned_user_id)
+        cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(
+            db, cleaned_user_id, lock_cart=True
+        )
         live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
         if live_fingerprint != preview.cart_fingerprint:
             raise ConflictError(

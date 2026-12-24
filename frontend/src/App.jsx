@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { GenieLogoIcon, MenuHamburgerIcon } from './components/Icons';
+import { ProfileAvatarControl } from './components/ProfileAvatarControl';
 import { Sidebar } from './components/Sidebar';
 import { AppProvider } from './context/AppContext';
 import { AccountPage } from './pages/AccountPage';
@@ -20,20 +21,24 @@ function MainAppLayout() {
       <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
       <div className="main-area">
-        <header className="mobile-topbar">
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Open navigation menu"
-            onClick={() => setSidebarOpen(true)}
-          >
-            <MenuHamburgerIcon size={20} />
-          </button>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 800 }}>
-            <GenieLogoIcon size={24} />
-            <span>Twiggy Genie</span>
+        <header className="app-topbar">
+          <div className="app-topbar-left">
+            <button
+              type="button"
+              className="icon-btn mobile-menu-trigger"
+              aria-label="Open navigation menu"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <MenuHamburgerIcon size={20} />
+            </button>
+            <div className="mobile-brand-lockup">
+              <GenieLogoIcon size={24} />
+              <span>Twiggy Genie</span>
+            </div>
           </div>
-          <div style={{ width: 34 }} />
+          <div className="app-topbar-right">
+            <ProfileAvatarControl />
+          </div>
         </header>
 
         <Routes>

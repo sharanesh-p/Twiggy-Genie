@@ -327,8 +327,9 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     render(<App />);
     expect(await screen.findByText('Public Cafe')).toBeInTheDocument();
 
-    // Navigate to Profile & Sign Out -> Cart must NOT retain User A's Secret Paneer Dish
-    fireEvent.click(screen.getByRole('link', { name: /^Profile$/i }));
+    // Profile is no longer in sidebar; navigate via top-right avatar control & Sign Out
+    expect(screen.queryByRole('link', { name: /^Profile$/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: /Open profile for usera@example.com/i }));
     fireEvent.click(await screen.findByRole('button', { name: /Sign Out/i }));
     expect(await screen.findByText(/Sign in to manage your account/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/^Password$/i)).not.toBeInTheDocument();

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { FoodPreferencePicker } from '../components/FoodPreferencePicker';
+import { getUserInitials } from '../components/ProfileAvatarControl';
 import { useApp } from '../context/AppContext';
 import {
   getOnboardingPathForUser,
@@ -16,10 +17,12 @@ export function AccountPage() {
     authLoading,
     authError,
     setAuthError,
+    orders,
     logout,
     updateProfile,
   } = useApp();
 
+  const [isEditing, setIsEditing] = useState(false);
   const [fullName, setFullName] = useState('');
   const [city, setCity] = useState('');
   const [diet, setDiet] = useState('veg');
@@ -62,6 +65,7 @@ export function AccountPage() {
       setDefaultBudget('');
       setDeliveryAddress('');
       setCoords(null);
+      setIsEditing(false);
     }
   }, [authUser]);
 
@@ -131,6 +135,7 @@ export function AccountPage() {
     if (res?.ok) {
       setSaveSuccess('Profile updated successfully.');
       setGeoMsg(null);
+      setIsEditing(false);
     }
   };
 
@@ -196,40 +201,11 @@ export function AccountPage() {
     );
   }
 
+  const initials = getUserInitials(authUser);
+
   return (
     <div className="page-scroll">
-      <div className="page-container">
-        <div className="page-header">
-          <div>
-            <h1 className="page-title">My Account &amp; Profile</h1>
-            <p className="page-subtitle">
-              Manage your saved dining preferences, allergens, favorite dishes, and delivery details.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {!authUser.onboarding_completed && (
-              <Link
-                to={getOnboardingPathForUser(authUser)}
-                className="btn-primary"
-                style={{ textDecoration: 'none' }}
-              >
-                Resume Onboarding
-              </Link>
-            )}
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => {
-                setSaveSuccess(null);
-                setLocalError(null);
-                logout();
-              }}
-            >
-              Sign Out
-            </button>
-          </div>
-        </div>
-
+      <div className="page-container profile-page-container">
         {displayedError && (
           <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
             {displayedError}
@@ -242,216 +218,327 @@ export function AccountPage() {
           </div>
         )}
 
-        <div style={{ display: 'grid', gap: 18 }}>
-          <section className="card" aria-label="Account summary">
-            <div className="card-body">
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                }}
-              >
-                <div>
-                  <h2 style={{ margin: 0, fontSize: '1.08rem', overflowWrap: 'anywhere' }}>
-                    {authUser.full_name || authUser.email || 'Evaluation User'}
-                  </h2>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                    {authUser.email && <span>{authUser.email} · </span>}
-                    User ID: <code>{authUser.user_id}</code>
-                  </div>
+        {/* A. User Information Card */}
+        <section className="card profile-hero-card" aria-label="User information">
+          <div className="profile-hero-row">
+            <div className="profile-hero-identity">
+              <div className="profile-hero-avatar" aria-hidden="true">
+                {initials}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <h1 className="profile-hero-name">
+                  {authUser.full_name || authUser.email || 'Twiggy Genie Customer'}
+                </h1>
+                {authUser.email && (
+                  <div className="profile-hero-email">{authUser.email}</div>
+                )}
+                <div className="profile-hero-meta">
+                  <span>ID: <code>{authUser.user_id}</code></span>
+                  <span className="avail-badge open" style={{ textTransform: 'uppercase' }}>
+                    {authUser.diet}
+                  </span>
                 </div>
-                <span className="avail-badge open" style={{ textTransform: 'uppercase' }}>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className={isEditing ? 'btn-secondary' : 'btn-primary'}
+              onClick={() => {
+                setSaveSuccess(null);
+                setLocalError(null);
+                setIsEditing((prev) => !prev);
+              }}
+            >
+              {isEditing ? 'Cancel Edit' : 'Edit Profile'}
+            </button>
+          </div>
+        </section>
+
+        {/* B. Your Preferences */}
+        <section className="card profile-section-card" aria-label="Your Preferences">
+          <div className="profile-section-header">
+            <h2 className="profile-section-title">Your Preferences</h2>
+            {!isEditing && (
+              <button
+                type="button"
+                className="auth-link profile-inline-action"
+                onClick={() => setIsEditing(true)}
+              >
+                Manage
+              </button>
+            )}
+          </div>
+
+          {!isEditing ? (
+            <div className="profile-detail-list">
+              <div className="profile-detail-row">
+                <span className="profile-detail-label">Dietary Preference</span>
+                <span className="profile-detail-value" style={{ textTransform: 'capitalize' }}>
                   {authUser.diet}
                 </span>
               </div>
-              <div className="meta-row" style={{ marginTop: 12 }}>
-                <span>City: {authUser.city || 'Not set'}</span>
-                <span>
-                  Budget:{' '}
+              <div className="profile-detail-row">
+                <span className="profile-detail-label">Allergen Exclusions</span>
+                <span className="profile-detail-value">
+                  {authUser.allergens?.length ? authUser.allergens.join(', ') : 'None'}
+                </span>
+              </div>
+              <div className="profile-detail-row">
+                <span className="profile-detail-label">Favorite Dishes</span>
+                <span className="profile-detail-value">
+                  {authUser.food_preferences?.length
+                    ? authUser.food_preferences.join(', ')
+                    : 'Not selected yet'}
+                </span>
+              </div>
+              <div className="profile-detail-row">
+                <span className="profile-detail-label">Default Budget</span>
+                <span className="profile-detail-value">
                   {authUser.default_budget != null
                     ? formatINR(authUser.default_budget)
                     : 'Not set'}
                 </span>
-                <span>
-                  Allergens: {authUser.allergens?.length ? authUser.allergens.join(', ') : 'None'}
-                </span>
-                <span>
-                  Coordinates:{' '}
-                  {authUser.latitude != null && authUser.longitude != null
-                    ? `${authUser.latitude}, ${authUser.longitude}`
-                    : 'Not shared'}
-                </span>
-              </div>
-              <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 8 }}>
-                Delivery Address: {authUser.delivery_address || 'Not set'}
-              </div>
-              {authUser.food_preferences?.length > 0 && (
-                <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 6 }}>
-                  Favorite Dishes: {authUser.food_preferences.join(', ')}
-                </div>
-              )}
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 8 }}>
-                Member since {formatDateTime(authUser.created_at)} · Last updated{' '}
-                {formatDateTime(authUser.updated_at)}
               </div>
             </div>
-          </section>
-
-          <section className="card" aria-label="Edit profile">
-            <div className="card-body">
-              <h2 style={{ marginTop: 0, marginBottom: 14, fontSize: '1.05rem' }}>
-                Edit Profile &amp; Food Preferences
-              </h2>
-              <form onSubmit={handleProfileSave} noValidate>
-                <div style={{ display: 'grid', gap: 14 }}>
-                  <div className="form-row-2col">
-                    <div>
-                      <label className="field-label" htmlFor="prof-name">
-                        Name
-                      </label>
-                      <input
-                        id="prof-name"
-                        type="text"
-                        maxLength={120}
-                        className="text-input"
-                        placeholder="Your full name"
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        disabled={authLoading}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="prof-diet">
-                        Dietary Preference
-                      </label>
-                      <select
-                        id="prof-diet"
-                        className="text-input"
-                        value={diet}
-                        onChange={(e) => setDiet(e.target.value)}
-                        disabled={authLoading}
-                      >
-                        <option value="veg">Veg</option>
-                        <option value="nonveg">Non-Veg</option>
-                        <option value="jain">Jain</option>
-                        <option value="eggetarian">Eggetarian</option>
-                      </select>
-                    </div>
-                  </div>
-
+          ) : (
+            <form onSubmit={handleProfileSave} noValidate>
+              <div style={{ display: 'grid', gap: 14 }}>
+                <div className="form-row-2col">
                   <div>
-                    <div className="field-label">Allergens to Avoid</div>
-                    <div className="allergen-chip-row">
-                      {OFFICIAL_ALLERGEN_OPTIONS.map((alg) => {
-                        const active = allergens.includes(alg.id);
-                        return (
-                          <button
-                            key={alg.id}
-                            type="button"
-                            className={`allergen-chip ${active ? 'selected' : ''}`}
-                            aria-pressed={active}
-                            onClick={() => toggleAllergen(alg.id)}
-                          >
-                            {active ? `✕ ${alg.label}` : alg.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="form-row-2col">
-                    <div>
-                      <label className="field-label" htmlFor="prof-city">
-                        City
-                      </label>
-                      <input
-                        id="prof-city"
-                        type="text"
-                        maxLength={100}
-                        className="text-input"
-                        value={city}
-                        onChange={(e) => setCity(e.target.value)}
-                        disabled={authLoading}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="prof-budget">
-                        Default Budget (INR)
-                      </label>
-                      <input
-                        id="prof-budget"
-                        type="number"
-                        min="1"
-                        max="100000"
-                        className="text-input"
-                        value={defaultBudget}
-                        onChange={(e) => setDefaultBudget(e.target.value)}
-                        disabled={authLoading}
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="field-label" htmlFor="prof-address">
-                      Delivery Address
+                    <label className="field-label" htmlFor="prof-name">
+                      Full Name
                     </label>
                     <input
-                      id="prof-address"
+                      id="prof-name"
                       type="text"
-                      maxLength={300}
+                      maxLength={120}
                       className="text-input"
-                      placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
-                      value={deliveryAddress}
-                      onChange={(e) => setDeliveryAddress(e.target.value)}
+                      placeholder="Your full name"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
                       disabled={authLoading}
                     />
                   </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={handleUpdateDeviceLocation}
+                  <div>
+                    <label className="field-label" htmlFor="prof-diet">
+                      Dietary Preference
+                    </label>
+                    <select
+                      id="prof-diet"
+                      className="text-input"
+                      value={diet}
+                      onChange={(e) => setDiet(e.target.value)}
                       disabled={authLoading}
                     >
-                      Use Device Location
-                    </button>
-                    {coords && (
-                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                        Saved coords: {coords.latitude}, {coords.longitude}
-                      </span>
-                    )}
-                    {geoMsg && (
-                      <span style={{ fontSize: '0.8rem', color: geoMsg.type === 'success' ? 'var(--success)' : 'var(--warning)' }}>
-                        {geoMsg.text}
-                      </span>
-                    )}
-                  </div>
-
-                  <div>
-                    <div className="field-label">Favorite Dishes (Official Dataset Catalog)</div>
-                    <FoodPreferencePicker
-                      selected={foodPreferences}
-                      onChange={setFoodPreferences}
-                      diet={diet}
-                      excludeAllergens={allergens}
-                      compact
-                    />
-                  </div>
-
-                  <div>
-                    <button type="submit" className="btn-primary" disabled={authLoading}>
-                      {authLoading ? 'Saving...' : 'Save Profile'}
-                    </button>
+                      <option value="veg">Veg</option>
+                      <option value="nonveg">Non-Veg</option>
+                      <option value="jain">Jain</option>
+                      <option value="eggetarian">Eggetarian</option>
+                    </select>
                   </div>
                 </div>
-              </form>
+
+                <div>
+                  <div className="field-label">Allergens to Avoid</div>
+                  <div className="allergen-chip-row">
+                    {OFFICIAL_ALLERGEN_OPTIONS.map((alg) => {
+                      const active = allergens.includes(alg.id);
+                      return (
+                        <button
+                          key={alg.id}
+                          type="button"
+                          className={`allergen-chip ${active ? 'selected' : ''}`}
+                          aria-pressed={active}
+                          onClick={() => toggleAllergen(alg.id)}
+                        >
+                          {active ? `✕ ${alg.label}` : alg.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="form-row-2col">
+                  <div>
+                    <label className="field-label" htmlFor="prof-city">
+                      City
+                    </label>
+                    <input
+                      id="prof-city"
+                      type="text"
+                      maxLength={100}
+                      className="text-input"
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      disabled={authLoading}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="prof-budget">
+                      Default Budget (INR)
+                    </label>
+                    <input
+                      id="prof-budget"
+                      type="number"
+                      min="1"
+                      max="100000"
+                      className="text-input"
+                      value={defaultBudget}
+                      onChange={(e) => setDefaultBudget(e.target.value)}
+                      disabled={authLoading}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="field-label" htmlFor="prof-address">
+                    Delivery Address
+                  </label>
+                  <input
+                    id="prof-address"
+                    type="text"
+                    maxLength={300}
+                    className="text-input"
+                    placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
+                    value={deliveryAddress}
+                    onChange={(e) => setDeliveryAddress(e.target.value)}
+                    disabled={authLoading}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleUpdateDeviceLocation}
+                    disabled={authLoading}
+                  >
+                    Use Device Location
+                  </button>
+                  {coords && (
+                    <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      Saved coords: {coords.latitude}, {coords.longitude}
+                    </span>
+                  )}
+                  {geoMsg && (
+                    <span
+                      style={{
+                        fontSize: '0.8rem',
+                        color: geoMsg.type === 'success' ? 'var(--success)' : 'var(--warning)',
+                      }}
+                    >
+                      {geoMsg.text}
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <div className="field-label">Favorite Dishes (Official 46-Dish Catalog)</div>
+                  <FoodPreferencePicker
+                    selected={foodPreferences}
+                    onChange={setFoodPreferences}
+                    diet={diet}
+                    excludeAllergens={allergens}
+                    compact
+                  />
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <button type="submit" className="btn-primary" disabled={authLoading}>
+                    {authLoading ? 'Saving...' : 'Save Profile'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={authLoading}
+                    onClick={() => setIsEditing(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* C. Food Ordering */}
+        <section className="card profile-section-card" aria-label="Food Ordering">
+          <div className="profile-section-header">
+            <h2 className="profile-section-title">Food Ordering</h2>
+          </div>
+          <div className="profile-link-list">
+            <Link to="/orders" className="profile-link-row">
+              <div>
+                <div className="profile-link-title">My Orders</div>
+                <div className="profile-link-sub">
+                  {orders.length > 0
+                    ? `${orders.length} order${orders.length === 1 ? '' : 's'} placed — track live status & history`
+                    : 'View past orders and track delivery status'}
+                </div>
+              </div>
+              <span className="profile-link-chevron" aria-hidden="true">→</span>
+            </Link>
+
+            <div className="profile-link-row static">
+              <div>
+                <div className="profile-link-title">Saved Delivery Address</div>
+                <div className="profile-link-sub">
+                  {authUser.delivery_address || 'No address saved'}
+                  {authUser.city ? ` · ${authUser.city}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setIsEditing(true)}
+              >
+                Edit Address
+              </button>
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
+
+        {/* D. Account */}
+        <section className="card profile-section-card" aria-label="Account">
+          <div className="profile-section-header">
+            <h2 className="profile-section-title">Account</h2>
+          </div>
+          <div className="profile-detail-list">
+            <div className="profile-detail-row">
+              <span className="profile-detail-label">Member Since</span>
+              <span className="profile-detail-value">{formatDateTime(authUser.created_at)}</span>
+            </div>
+            <div className="profile-detail-row">
+              <span className="profile-detail-label">Last Updated</span>
+              <span className="profile-detail-value">{formatDateTime(authUser.updated_at)}</span>
+            </div>
+            {!authUser.onboarding_completed && (
+              <div className="profile-detail-row">
+                <span className="profile-detail-label">Onboarding</span>
+                <Link
+                  to={getOnboardingPathForUser(authUser)}
+                  className="auth-link"
+                >
+                  Resume Onboarding →
+                </Link>
+              </div>
+            )}
+            <div className="profile-account-footer">
+              <button
+                type="button"
+                className="btn-secondary profile-signout-btn"
+                onClick={() => {
+                  setSaveSuccess(null);
+                  setLocalError(null);
+                  logout();
+                }}
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   );

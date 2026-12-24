@@ -11,6 +11,7 @@ Usage (PowerShell):
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import sys
@@ -32,6 +33,7 @@ from app.core.exceptions import ConflictError, ForbiddenError  # noqa: E402
 from app.database.migrations import (  # noqa: E402
     MIGRATION_VERSION_005,
     MIGRATION_VERSION_006,
+    MIGRATION_VERSION_007,
     apply_migrations,
 )
 from app.database.session import Base, get_db, normalize_database_url  # noqa: E402
@@ -300,14 +302,65 @@ def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
     engine, session_factory, _db_name = isolated_pg
     _create_m1_schema_on_postgres(engine)
 
-    with session_factory() as s:
-        pg_version = s.execute(text("SELECT version()")).scalar()
+    # Seed the historical M1 schema via raw SQL (before migration 007 added image_url!)
+    restaurants_data = json.loads((REPO_ROOT / "dataset" / "restaurants.json").read_text(encoding="utf-8"))
+    dishes_data = json.loads((REPO_ROOT / "dataset" / "dishes.json").read_text(encoding="utf-8"))
+    rest_id_map: dict[str, int] = {}
+    with engine.begin() as conn:
+        pg_version = conn.execute(text("SELECT version()")).scalar()
         assert pg_version and "PostgreSQL" in pg_version
-        seed_database(s)
-        r001 = s.scalar(select(Restaurant).where(Restaurant.dataset_id == "R001"))
-        d001 = s.scalar(select(MenuItem).where(MenuItem.dataset_id == "D0001"))
-        assert r001 is not None and d001 is not None
-        r001_id, d001_id, d001_price = r001.id, d001.id, float(d001.price)
+        for r in restaurants_data:
+            rid = conn.execute(
+                text(
+                    "INSERT INTO restaurants "
+                    "(dataset_id, name, city, cuisine, cuisine_type, description, location, latitude, longitude, rating, opening_hours, is_open, price_band, is_available) "
+                    "VALUES (:did, :name, :city, :cuisine, :cuisine, :desc, :city, :lat, :lng, :rating, :hours, :is_open, :pb, :is_open) "
+                    "RETURNING id"
+                ),
+                {
+                    "did": r["id"],
+                    "name": r["name"],
+                    "city": r["city"],
+                    "cuisine": r["cuisine"],
+                    "desc": r["description"],
+                    "lat": float(r["lat"]),
+                    "lng": float(r["lng"]),
+                    "rating": float(r["rating"]),
+                    "hours": r["open_hours"],
+                    "is_open": bool(r["is_open"]),
+                    "pb": int(r["price_band"]),
+                },
+            ).scalar()
+            rest_id_map[r["id"]] = int(rid)
+
+        for d in dishes_data:
+            conn.execute(
+                text(
+                    "INSERT INTO menu_items "
+                    "(dataset_id, restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating, is_vegetarian, is_available) "
+                    "VALUES (:did, :rid, :name, :vt, :jf, :sp, CAST(:alg AS json), :price, :prep, :rating, :is_veg, TRUE)"
+                ),
+                {
+                    "did": d["id"],
+                    "rid": rest_id_map[d["restaurant_id"]],
+                    "name": d["name"],
+                    "vt": d["veg_type"],
+                    "jf": bool(d["jain_friendly"]),
+                    "sp": int(d["spice_level"]),
+                    "alg": json.dumps(list(d["allergens"])),
+                    "price": float(d["price"]),
+                    "prep": int(d["prep_minutes"]),
+                    "rating": float(d["rating"]),
+                    "is_veg": d["veg_type"] == "veg",
+                },
+            )
+
+        r001_id = rest_id_map["R001"]
+        d001_row = conn.execute(
+            text("SELECT id, price FROM menu_items WHERE dataset_id = 'D0001'")
+        ).fetchone()
+        assert d001_row is not None
+        d001_id, d001_price = int(d001_row[0]), float(d001_row[1])
 
     now = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
     with engine.begin() as conn:
@@ -366,6 +419,13 @@ def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
     applied = apply_migrations(engine)
     assert MIGRATION_VERSION_005 in applied
     assert MIGRATION_VERSION_006 in applied
+    assert MIGRATION_VERSION_007 in applied
+
+    # Verify migration 007 columns added cleanly on PostgreSQL
+    user_cols = {c["name"] for c in inspect(engine).get_columns("users")}
+    assert {"full_name", "latitude", "longitude", "food_preferences", "onboarding_completed", "onboarding_step"}.issubset(user_cols)
+    assert "image_url" in {c["name"] for c in inspect(engine).get_columns("restaurants")}
+    assert "image_url" in {c["name"] for c in inspect(engine).get_columns("menu_items")}
 
     # Re-running migrations must be a no-op
     assert apply_migrations(engine) == []

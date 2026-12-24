@@ -9,7 +9,6 @@ import {
   PlusIcon,
   ReceiptIcon,
   StoreIcon,
-  UserIcon,
 } from './Icons';
 
 export function Sidebar({ isOpen, onClose }) {
@@ -149,42 +148,6 @@ export function Sidebar({ isOpen, onClose }) {
                   <span className="nav-badge">{orders.length}</span>
                 )}
               </NavLink>
-
-              {authUser ? (
-                <NavLink
-                  to="/account"
-                  className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-                  onClick={onClose}
-                >
-                  <span className="nav-item-left">
-                    <UserIcon size={17} />
-                    Profile
-                  </span>
-                </NavLink>
-              ) : (
-                <>
-                  <NavLink
-                    to="/login"
-                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-                    onClick={onClose}
-                  >
-                    <span className="nav-item-left">
-                      <UserIcon size={17} />
-                      Sign In
-                    </span>
-                  </NavLink>
-                  <NavLink
-                    to="/signup"
-                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-                    onClick={onClose}
-                  >
-                    <span className="nav-item-left">
-                      <UserIcon size={17} />
-                      Create Account
-                    </span>
-                  </NavLink>
-                </>
-              )}
             </div>
           </nav>
 
