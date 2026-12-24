@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,7 +17,10 @@ _VARIANT_SUFFIX_RE = re.compile(r"\s*\((Regular|Large|Combo|Special)\)\s*$", re.
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-IMAGE_MANIFEST_PATH = REPO_ROOT / "dataset" / "image_manifest.json"
+DATASET_DIR = REPO_ROOT / "dataset"
+OFFICIAL_RESTAURANTS_PATH = DATASET_DIR / "restaurants.json"
+OFFICIAL_DISHES_PATH = DATASET_DIR / "dishes.json"
+IMAGE_MANIFEST_PATH = DATASET_DIR / "image_manifest.json"
 
 
 def normalize_base_dish_name(name: str) -> str:
@@ -28,6 +32,53 @@ def normalize_base_dish_name(name: str) -> str:
 def slugify_name(name: str) -> str:
     """Create a deterministic URL-safe slug from a canonical dish or cuisine name."""
     return _NON_ALNUM_RE.sub("-", (name or "").strip().lower()).strip("-")
+
+
+def is_valid_image_url(url: str | None) -> bool:
+    """Return True if url is a safe, well-formed local absolute path or http(s) URL."""
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return False
+    if cleaned.startswith("/"):
+        # Reject protocol-relative URLs (//...) and backslash path tricks
+        return not cleaned.startswith("//") and "\\" not in cleaned
+    parsed = urlparse(cleaned)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+@lru_cache(maxsize=1)
+def load_official_dataset_ids() -> tuple[frozenset[str], frozenset[str]]:
+    """Return allowlists of official dataset IDs: (R001..R120, D0001..D3000)."""
+    rest_ids: set[str] = set()
+    dish_ids: set[str] = set()
+
+    if OFFICIAL_RESTAURANTS_PATH.exists():
+        try:
+            rest_data = json.loads(OFFICIAL_RESTAURANTS_PATH.read_text(encoding="utf-8"))
+            if isinstance(rest_data, list):
+                rest_ids = {
+                    str(r["id"]).strip()
+                    for r in rest_data
+                    if isinstance(r, dict) and r.get("id")
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if OFFICIAL_DISHES_PATH.exists():
+        try:
+            dish_data = json.loads(OFFICIAL_DISHES_PATH.read_text(encoding="utf-8"))
+            if isinstance(dish_data, list):
+                dish_ids = {
+                    str(d["id"]).strip()
+                    for d in dish_data
+                    if isinstance(d, dict) and d.get("id")
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return frozenset(rest_ids), frozenset(dish_ids)
 
 
 @lru_cache(maxsize=1)
@@ -44,19 +95,22 @@ def load_image_manifest() -> dict[str, Any]:
 
 def clear_image_manifest_cache() -> None:
     load_image_manifest.cache_clear()
+    load_official_dataset_ids.cache_clear()
 
 
 def resolve_restaurant_image_url(
     dataset_id: str | None,
     stored_image_url: str | None = None,
 ) -> str | None:
-    """Return explicit DB image_url or verified manifest URL keyed by official restaurant dataset_id."""
-    if stored_image_url:
-        return stored_image_url
-    if not dataset_id:
-        return None
+    """Resolve restaurant image URL, preferring authoritative manifest mapping over stale DB URLs."""
     manifest = load_image_manifest()
-    return manifest.get("restaurants", {}).get(dataset_id)
+    if dataset_id:
+        manifest_url = manifest.get("restaurants", {}).get(dataset_id)
+        if is_valid_image_url(manifest_url):
+            return str(manifest_url).strip()
+    if is_valid_image_url(stored_image_url):
+        return str(stored_image_url).strip()
+    return None
 
 
 def resolve_dish_image_url(
@@ -64,17 +118,19 @@ def resolve_dish_image_url(
     name: str | None = None,
     stored_image_url: str | None = None,
 ) -> str | None:
-    """Return explicit DB image_url or verified manifest URL keyed by official dish dataset_id."""
-    if stored_image_url:
-        return stored_image_url
+    """Resolve dish image URL, preferring authoritative manifest mappings over stale DB URLs."""
     manifest = load_image_manifest()
     if dataset_id:
-        url = manifest.get("dishes", {}).get(dataset_id)
-        if url:
-            return url
+        manifest_url = manifest.get("dishes", {}).get(dataset_id)
+        if is_valid_image_url(manifest_url):
+            return str(manifest_url).strip()
     if name:
         base = normalize_base_dish_name(name)
-        return manifest.get("canonical_dishes", {}).get(base)
+        canon_url = manifest.get("canonical_dishes", {}).get(base)
+        if is_valid_image_url(canon_url):
+            return str(canon_url).strip()
+    if is_valid_image_url(stored_image_url):
+        return str(stored_image_url).strip()
     return None
 
 
@@ -117,8 +173,17 @@ def dish_avoids_allergens(dish_allergens: list[str] | None, excluded_allergens: 
 
 
 def get_canonical_dish_map(db: Session) -> dict[str, dict[str, Any]]:
-    """Aggregate all official menu items in the DB into canonical dish entries."""
-    rows = db.execute(
+    """Aggregate ONLY official dataset menu items (D0001-D3000) into canonical dish entries.
+
+    Legacy database rows (dataset_id IS NULL or outside the official allowlist) are
+    intentionally excluded so the catalog always reflects the exact 46 canonical
+    official dish types without deleting historical database records.
+    """
+    official_rest_ids, official_dish_ids = load_official_dataset_ids()
+    if not official_dish_ids:
+        return {}
+
+    stmt = (
         select(
             MenuItem.dataset_id,
             MenuItem.restaurant_id,
@@ -129,19 +194,24 @@ def get_canonical_dish_map(db: Session) -> dict[str, dict[str, Any]]:
             MenuItem.price,
             MenuItem.image_url,
             Restaurant.cuisine_type,
-        ).join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
-    ).all()
+        )
+        .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+        .where(MenuItem.dataset_id.in_(official_dish_ids))
+    )
+    if official_rest_ids:
+        stmt = stmt.where(Restaurant.dataset_id.in_(official_rest_ids))
 
-    manifest = load_image_manifest()
+    rows = db.execute(stmt).all()
+
     grouped: dict[str, dict[str, Any]] = {}
     for dataset_id, rest_id, name, veg_type, jain_friendly, allergens, price, img_url, cuisine in rows:
         base_name = normalize_base_dish_name(name)
         entry = grouped.get(base_name)
         if entry is None:
-            resolved_img = (
-                img_url
-                or (manifest.get("dishes", {}).get(dataset_id) if dataset_id else None)
-                or manifest.get("canonical_dishes", {}).get(base_name)
+            resolved_img = resolve_dish_image_url(
+                dataset_id=dataset_id,
+                name=name,
+                stored_image_url=img_url,
             )
             entry = {
                 "name": base_name,
@@ -174,8 +244,12 @@ def get_canonical_dish_map(db: Session) -> dict[str, dict[str, Any]]:
             entry["min_price"] = p
         if p > entry["max_price"]:
             entry["max_price"] = p
-        if not entry["image_url"] and img_url:
-            entry["image_url"] = img_url
+        if not entry["image_url"]:
+            entry["image_url"] = resolve_dish_image_url(
+                dataset_id=dataset_id,
+                name=name,
+                stored_image_url=img_url,
+            )
 
     return grouped
 
@@ -243,8 +317,6 @@ def build_preference_catalog(
                 continue
 
         if excluded:
-            # Exclude dishes where allergens present on the canonical dish overlap excluded set
-            # (Conservative: if allergen data exists on any variant of the dish, flag/exclude)
             if not entry["allergens"].isdisjoint(excluded):
                 continue
 
