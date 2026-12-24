@@ -147,6 +147,15 @@ async def test_m4_multi_item_preview_confirm_place_track_and_cancel_workflow(
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        # Provide verified allergen metadata on Spice Route Kitchen's fixture items so
+        # M5.2 authenticated discovery allows safe non-peanut items for this peanut-allergic user.
+        from app.models.entities import MenuItem, Restaurant
+
+        spice = db_session.query(Restaurant).filter_by(name="Spice Route Kitchen").one()
+        for menu_item in db_session.query(MenuItem).filter_by(restaurant_id=spice.id).all():
+            menu_item.allergens_verified = True
+        db_session.commit()
+
         _uid, headers = await mint_auth_headers(api_client)
         # Update user profile with diet, allergens, preferences, and budget
         await api_client.patch(

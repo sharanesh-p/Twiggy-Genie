@@ -115,12 +115,14 @@ def create_mcp_server(
         name="search_restaurants",
         description=(
             "Search Twiggy Genie by dish/food item query (e.g. 'fried noodles', 'chicken momos', "
-            "'vegetarian pizza') OR browse restaurants by cuisine/location/name. "
-            "When searching for a food item, returns ONLY restaurants offering relevant matching "
+            "'vegetarian pizza') OR browse restaurants by cuisine/location/name using the "
+            "authenticated user's profile restrictions. "
+            "When searching for a food item, returns ONLY restaurants offering safe matching "
             "menu items sorted with available restaurants and in-stock items first."
         ),
     )
     async def search_restaurants(
+        ctx: Context,
         search: Annotated[
             str | None,
             Field(
@@ -137,6 +139,7 @@ def create_mcp_server(
             Field(default=None, description="Optional neighborhood or city filter"),
         ] = None,
     ) -> dict[str, Any]:
+        auth_token = _extract_bearer_token(ctx)
         cleaned_search = search.strip() if search else ""
         try:
             if cleaned_search:
@@ -144,6 +147,7 @@ def create_mcp_server(
                     query=cleaned_search,
                     cuisine=cuisine,
                     location=location,
+                    auth_token=auth_token,
                 )
                 food_results = food_payload.get("results", [])
                 if food_results:
@@ -185,6 +189,7 @@ def create_mcp_server(
                     search=cleaned_search,
                     cuisine=cuisine,
                     location=location,
+                    auth_token=auth_token,
                 )
                 if not restaurants:
                     return {
@@ -210,6 +215,7 @@ def create_mcp_server(
                 search=None,
                 cuisine=cuisine,
                 location=location,
+                auth_token=auth_token,
             )
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
@@ -225,17 +231,19 @@ def create_mcp_server(
     @server.tool(
         name="get_menu",
         description=(
-            "Retrieve restaurant details and its full menu (item IDs, names, descriptions, "
+            "Retrieve restaurant details and its safety-filtered menu (item IDs, names, descriptions, "
             "categories, prices, dietary type, Jain-friendly flag, allergens, and availability) "
-            "for a given restaurant_id."
+            "for a given restaurant_id using the authenticated user's profile restrictions."
         ),
     )
     async def get_menu(
+        ctx: Context,
         restaurant_id: Annotated[int, Field(gt=0, description="Unique restaurant ID")],
     ) -> dict[str, Any]:
+        auth_token = _extract_bearer_token(ctx)
         try:
-            restaurant = await client.get_restaurant(restaurant_id)
-            menu_items = await client.get_restaurant_menu(restaurant_id)
+            restaurant = await client.get_restaurant(restaurant_id, auth_token=auth_token)
+            menu_items = await client.get_restaurant_menu(restaurant_id, auth_token=auth_token)
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
 

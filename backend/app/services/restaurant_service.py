@@ -1,5 +1,6 @@
 """Service functions for restaurant discovery, menu queries, and relevant food search."""
 
+from collections.abc import Sequence
 import re
 from typing import NamedTuple
 
@@ -301,6 +302,7 @@ def list_restaurants_with_meta(
     origin_lng: float | None = None,
     limit: int | None = None,
     offset: int = 0,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> tuple[list[dict], int]:
     """Filter restaurants using SQL + approximate ETA, sort open/highest-rated first, and paginate."""
     if min_price is not None and max_price is not None and min_price > max_price:
@@ -384,7 +386,7 @@ def list_restaurants_with_meta(
         Restaurant.id.asc(),
     )
 
-    if max_eta is None:
+    if safety_context is None and max_eta is None:
         total_count = int(
             db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         )
@@ -399,7 +401,41 @@ def list_restaurants_with_meta(
     city_centers = compute_city_centers(db)
     rest_ids = [r.id for r in restaurants]
     prep_by_rest: dict[int, int] = {}
-    if rest_ids:
+    safe_rest_ids: set[int] | None = None
+
+    if safety_context is not None:
+        if not restaurants or not safety_context.is_valid or safety_context.has_unsupported_allergens:
+            return [], 0
+
+        item_stmt = select(MenuItem).where(MenuItem.restaurant_id.in_(rest_ids))
+        if veg_type is not None:
+            vt = "egg" if veg_type.strip().lower() == "eggetarian" else veg_type.strip().lower()
+            item_stmt = item_stmt.where(MenuItem.veg_type == vt)
+        elif is_vegetarian is not None:
+            item_stmt = item_stmt.where(
+                MenuItem.veg_type == "veg" if is_vegetarian else MenuItem.veg_type != "veg"
+            )
+        if min_price is not None:
+            item_stmt = item_stmt.where(MenuItem.price >= min_price)
+        if max_price is not None:
+            item_stmt = item_stmt.where(MenuItem.price <= max_price)
+
+        safe_rest_ids = set()
+        for item in db.scalars(item_stmt).all():
+            if not evaluate_menu_item_safety(safety_context, item).safe:
+                continue
+            rid = int(item.restaurant_id)
+            safe_rest_ids.add(rid)
+            if item.prep_minutes is not None:
+                prep_val = int(item.prep_minutes)
+                prev_min = prep_by_rest.get(rid)
+                if prev_min is None or prep_val < prev_min:
+                    prep_by_rest[rid] = prep_val
+
+        restaurants = [r for r in restaurants if r.id in safe_rest_ids]
+        if not restaurants:
+            return [], 0
+    elif rest_ids:
         prep_stmt = (
             select(MenuItem.restaurant_id, func.min(MenuItem.prep_minutes))
             .where(MenuItem.restaurant_id.in_(rest_ids), MenuItem.prep_minutes.is_not(None))
@@ -479,7 +515,7 @@ def list_restaurants_with_meta(
             }
         )
 
-    if max_eta is not None:
+    if safety_context is not None or max_eta is not None:
         total_count = len(enriched)
         if limit is not None:
             enriched = enriched[offset : offset + limit]
@@ -547,6 +583,7 @@ def search_food_items(
     origin_lng: float | None = None,
     jain_friendly: bool | None = None,
     exclude_allergens: list[str] | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> list[FoodMatch]:
     """Search menu items relevant to a food query with full restaurant/dish filtering and ETA."""
     if min_price is not None and max_price is not None and min_price > max_price:
@@ -600,6 +637,13 @@ def search_food_items(
         stmt = stmt.where(MenuItem.jain_friendly.is_(jain_friendly))
 
     rows = db.execute(stmt).all()
+    if safety_context is not None:
+        rows = [
+            (item, restaurant)
+            for item, restaurant in rows
+            if evaluate_menu_item_safety(safety_context, item).safe
+        ]
+
     excluded_set = normalize_allergens(exclude_allergens)
     if excluded_set:
         rows = [
@@ -694,6 +738,16 @@ def get_restaurant(db: Session, restaurant_id: int) -> Restaurant:
     return restaurant
 
 
+def filter_menu_items_by_safety(
+    items: Sequence[MenuItem],
+    safety_context: TrustedSafetyContext | None,
+) -> list[MenuItem]:
+    """Filter authoritative MenuItem entities using the centralized safety context."""
+    if safety_context is None:
+        return list(items)
+    return [item for item in items if evaluate_menu_item_safety(safety_context, item).safe]
+
+
 def get_restaurant_menu(
     db: Session,
     restaurant_id: int,
@@ -706,6 +760,7 @@ def get_restaurant_menu(
     is_available: bool | None = None,
     spice_level: int | None = None,
     max_spice_level: int | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> list[MenuItem]:
     """Return menu items for a restaurant with dietary, price, availability, and spice filters."""
     if min_price is not None and max_price is not None and min_price > max_price:
@@ -748,7 +803,8 @@ def get_restaurant_menu(
         MenuItem.category.asc(),
         MenuItem.id.asc(),
     )
-    return list(db.scalars(stmt).all())
+    items = list(db.scalars(stmt).all())
+    return filter_menu_items_by_safety(items, safety_context)
 
 
 def serialize_restaurant_dict(

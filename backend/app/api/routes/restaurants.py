@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Path, Query, Response
 from sqlalchemy.orm import Session
 
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, get_optional_current_user
 from app.database.session import get_db
 from app.models.entities import User
 from app.schemas.common import ErrorResponse
@@ -48,8 +48,14 @@ def list_restaurants(
     origin_lng: float | None = Query(default=None, ge=-180, le=180, description="Optional customer longitude"),
     limit: int | None = Query(default=None, ge=1, le=200, description="Optional pagination page size"),
     offset: int = Query(default=0, ge=0, description="Pagination offset"),
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> list[RestaurantResponse]:
+    safety_context = (
+        safety_service.build_safety_context(current_user)
+        if current_user is not None
+        else None
+    )
     rows, total_count = restaurant_service.list_restaurants_with_meta(
         db=db,
         cuisine=cuisine,
@@ -68,6 +74,7 @@ def list_restaurants(
         origin_lng=origin_lng,
         limit=limit,
         offset=offset,
+        safety_context=safety_context,
     )
     response.headers["X-Total-Count"] = str(total_count)
     return [RestaurantResponse(**row) for row in rows]
@@ -131,8 +138,14 @@ def search_food_items(
     origin_lng: float | None = Query(default=None, ge=-180, le=180, description="Optional customer longitude"),
     jain_friendly: bool | None = Query(default=None, description="Optional Jain-friendly filter"),
     exclude_allergens: str | None = Query(default=None, max_length=250, description="Optional comma-separated allergens to exclude"),
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> FoodSearchResponse:
+    safety_context = (
+        safety_service.build_safety_context(current_user)
+        if current_user is not None
+        else None
+    )
     excluded_list = (
         [a.strip() for a in exclude_allergens.split(",") if a.strip()]
         if exclude_allergens
@@ -154,6 +167,7 @@ def search_food_items(
         origin_lng=origin_lng,
         jain_friendly=jain_friendly,
         exclude_allergens=excluded_list,
+        safety_context=safety_context,
     )
     results = [
         FoodSearchMatchResponse(
@@ -179,13 +193,23 @@ def search_food_items(
 )
 def get_restaurant(
     restaurant_id: int = Path(..., gt=0, description="Unique restaurant ID"),
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> RestaurantDetailResponse:
+    safety_context = (
+        safety_service.build_safety_context(current_user)
+        if current_user is not None
+        else None
+    )
     restaurant = restaurant_service.get_restaurant(db=db, restaurant_id=restaurant_id)
+    safe_items = restaurant_service.filter_menu_items_by_safety(
+        restaurant.menu_items,
+        safety_context,
+    )
     rest_dict = restaurant_service.serialize_restaurant_dict(restaurant)
     rest_dict["menu_items"] = [
         MenuItemResponse(**restaurant_service.serialize_menu_item_dict(item))
-        for item in restaurant.menu_items
+        for item in safe_items
     ]
     return RestaurantDetailResponse(**rest_dict)
 
@@ -211,8 +235,14 @@ def get_restaurant_menu(
     is_available: bool | None = Query(default=None, description="Filter by item availability"),
     spice_level: int | None = Query(default=None, ge=0, le=5, description="Exact spice level (0-5)"),
     max_spice_level: int | None = Query(default=None, ge=0, le=5, description="Maximum spice level (0-5)"),
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> list[MenuItemResponse]:
+    safety_context = (
+        safety_service.build_safety_context(current_user)
+        if current_user is not None
+        else None
+    )
     items = restaurant_service.get_restaurant_menu(
         db=db,
         restaurant_id=restaurant_id,
@@ -225,6 +255,7 @@ def get_restaurant_menu(
         is_available=is_available,
         spice_level=spice_level,
         max_spice_level=max_spice_level,
+        safety_context=safety_context,
     )
     return [
         MenuItemResponse(**restaurant_service.serialize_menu_item_dict(item))

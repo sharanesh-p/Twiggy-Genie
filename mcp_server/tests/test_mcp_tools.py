@@ -50,12 +50,16 @@ async def test_mcp_initialization_and_exact_eight_tool_discovery(isolated_backen
             assert tool.description and len(tool.description) > 15
             assert tool.input_schema["type"] == "object"
             props = tool.input_schema.get("properties", {})
-            assert "user_id" not in props, f"Tool '{tool.name}' must not expose user_id in schema"
+            for forbidden_arg in ("user_id", "diet", "allergens", "exclude_allergens"):
+                assert (
+                    forbidden_arg not in props
+                ), f"Tool '{tool.name}' must not expose '{forbidden_arg}' override in schema"
 
 
 @pytest.mark.anyio
-async def test_search_restaurants_and_get_menu_public_discovery(isolated_backend_app) -> None:
-    async with open_mcp_session(isolated_backend_app) as session:
+async def test_search_restaurants_and_get_menu_authenticated_discovery(isolated_backend_app) -> None:
+    token = await issue_eval_token(isolated_backend_app, diet="nonveg", city="Bengaluru", budget=800)
+    async with open_mcp_session(isolated_backend_app, auth_token=token) as session:
         all_res = await session.call_tool("search_restaurants", {})
         assert not all_res.is_error
         all_data = _parse_tool_payload(all_res)
@@ -98,7 +102,8 @@ async def test_search_restaurants_and_get_menu_public_discovery(isolated_backend
 
 @pytest.mark.anyio
 async def test_mcp_food_search_relevance_and_no_unrelated_items(isolated_backend_app) -> None:
-    async with open_mcp_session(isolated_backend_app) as session:
+    token = await issue_eval_token(isolated_backend_app, diet="nonveg", city="Bengaluru", budget=800)
+    async with open_mcp_session(isolated_backend_app, auth_token=token) as session:
         noodle_res = await session.call_tool("search_restaurants", {"search": "fried noodles"})
         assert not noodle_res.is_error
         noodle_data = _parse_tool_payload(noodle_res)
@@ -231,9 +236,12 @@ async def test_eval_token_full_mcp_flow_preview_place_track_and_cancel(isolated_
 
 @pytest.mark.anyio
 async def test_mcp_auth_errors_missing_malformed_invalid_and_expired_tokens(isolated_backend_app) -> None:
-    # Missing Authorization header
+    # Missing Authorization header — all 8 canonical tools including search_restaurants and get_menu require auth
     async with open_mcp_session(isolated_backend_app) as session:
         for tool_name, args in (
+            ("search_restaurants", {}),
+            ("search_restaurants", {"search": "dosa"}),
+            ("get_menu", {"restaurant_id": 1}),
             ("view_cart", {}),
             ("add_to_cart", {"menu_item_id": 1, "quantity": 1}),
             ("preview_order", {"delivery_address": "12 MG Road, Bengaluru"}),
@@ -250,14 +258,24 @@ async def test_mcp_auth_errors_missing_malformed_invalid_and_expired_tokens(isol
         isolated_backend_app,
         authorization_header="Basic dXNlcjpwYXNz",
     ) as session:
-        res = await session.call_tool("view_cart", {})
-        assert res.is_error
-        assert "bearer" in _error_text(res).lower()
+        for tool_name, args in (
+            ("search_restaurants", {}),
+            ("get_menu", {"restaurant_id": 1}),
+            ("view_cart", {}),
+        ):
+            res = await session.call_tool(tool_name, args)
+            assert res.is_error
+            assert "bearer" in _error_text(res).lower()
 
     # Invalid JWT signature
     async with open_mcp_session(isolated_backend_app, auth_token="not.a.valid.jwt") as session:
-        res = await session.call_tool("view_cart", {})
-        assert res.is_error
+        for tool_name, args in (
+            ("search_restaurants", {}),
+            ("get_menu", {"restaurant_id": 1}),
+            ("view_cart", {}),
+        ):
+            res = await session.call_tool(tool_name, args)
+            assert res.is_error
 
     # Expired JWT token
     from app.services.auth_service import create_access_token
@@ -267,9 +285,14 @@ async def test_mcp_auth_errors_missing_malformed_invalid_and_expired_tokens(isol
         expires_delta=timedelta(minutes=-10),
     )
     async with open_mcp_session(isolated_backend_app, auth_token=expired) as session:
-        res = await session.call_tool("view_cart", {})
-        assert res.is_error
-        assert "expired" in _error_text(res).lower()
+        for tool_name, args in (
+            ("search_restaurants", {}),
+            ("get_menu", {"restaurant_id": 1}),
+            ("view_cart", {}),
+        ):
+            res = await session.call_tool(tool_name, args)
+            assert res.is_error
+            assert "expired" in _error_text(res).lower()
 
 
 @pytest.mark.anyio
@@ -435,3 +458,118 @@ async def test_mcp_cross_user_ownership_changed_cart_and_concurrent_isolation(is
     assert cart_c["user_id"] != cart_d["user_id"]
     assert cart_c["restaurant_id"] == dosa_id
     assert cart_d["restaurant_id"] == spice_id
+
+
+@pytest.mark.anyio
+async def test_mcp_discovery_enforces_stored_profile_and_concurrent_safety_isolation(
+    tmp_path,
+) -> None:
+    """Tests 35-45: MCP search/menu enforce stored diet, allergens, unsupported coverage, and concurrent isolation."""
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from app.database.session import Base, get_db
+    from app.main import app as backend_app
+    from app.models.entities import Restaurant
+    from dataset.seed import seed_database
+
+    db_file = tmp_path / "test_mcp_m5_official.db"
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec) -> None:
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SM = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=Session)
+    with SM() as session:
+        seed_database(session)
+        r001 = session.query(Restaurant).filter_by(dataset_id="R001").one()
+        r001_id = r001.id
+        r001_name = r001.name
+
+    def _override():
+        with SM() as sess:
+            yield sess
+
+    backend_app.dependency_overrides[get_db] = _override
+    try:
+        tok_jain = await issue_eval_token(backend_app, diet="jain", city="Bengaluru")
+        tok_nonveg = await issue_eval_token(backend_app, diet="nonveg", city="Bengaluru")
+        tok_peanut = await issue_eval_token(backend_app, diet="veg", allergens=["peanut"], city="Bengaluru")
+        tok_egg_allergy = await issue_eval_token(
+            backend_app, diet="eggetarian", allergens=["egg"], city="Bengaluru"
+        )
+        tok_sesame = await issue_eval_token(backend_app, diet="veg", allergens=["sesame"], city="Bengaluru")
+
+        async def _call_search(tok: str, args: dict[str, Any]) -> dict[str, Any]:
+            async with open_mcp_session(backend_app, auth_token=tok) as sess:
+                res = await sess.call_tool("search_restaurants", args)
+                assert not res.is_error, _error_text(res)
+                return _parse_tool_payload(res)
+
+        async def _call_menu(tok: str, rest_id: int) -> dict[str, Any]:
+            async with open_mcp_session(backend_app, auth_token=tok) as sess:
+                res = await sess.call_tool("get_menu", {"restaurant_id": rest_id})
+                assert not res.is_error, _error_text(res)
+                return _parse_tool_payload(res)
+
+        # Concurrent MCP discovery + menu calls across 5 isolated safety profiles
+        (
+            jain_menu,
+            nonveg_menu,
+            peanut_menu,
+            peanut_search,
+            egg_allergy_search,
+            nonveg_egg_search,
+            sesame_browse,
+            sesame_fallback,
+            sesame_menu,
+        ) = await asyncio.gather(
+            _call_menu(tok_jain, r001_id),
+            _call_menu(tok_nonveg, r001_id),
+            _call_menu(tok_peanut, r001_id),
+            _call_search(tok_peanut, {"search": "chikki"}),
+            _call_search(tok_egg_allergy, {"search": "egg biryani"}),
+            _call_search(tok_nonveg, {"search": "egg biryani"}),
+            _call_search(tok_sesame, {}),
+            _call_search(tok_sesame, {"search": r001_name}),
+            _call_menu(tok_sesame, r001_id),
+        )
+
+        # Different diets get strictly distinct safe menus matching stored profiles
+        assert jain_menu["menu_count"] == len(jain_menu["menu_items"])
+        assert 0 < jain_menu["menu_count"] < nonveg_menu["menu_count"] == 25
+        assert all(
+            i["veg_type"] == "veg" and i["jain_friendly"] is True
+            for i in jain_menu["menu_items"]
+        )
+
+        # Peanut allergy excludes peanut items in both get_menu and food search
+        assert all("peanut" not in i["allergens"] for i in peanut_menu["menu_items"])
+        assert all("peanut" not in i["allergens"] for i in peanut_search["matching_items"])
+
+        # Egg allergy overrides eggetarian in search_restaurants (Egg Biryani excluded, unlike nonveg)
+        assert any(i["veg_type"] == "egg" for i in nonveg_egg_search["matching_items"])
+        assert all(
+            i["veg_type"] != "egg"
+            and "egg" not in i["allergens"]
+            and "egg biryani" not in i["name"].lower()
+            for i in egg_allergy_search["matching_items"]
+        )
+
+        # Unsupported allergen receives 0 results across empty browse, name fallback, and get_menu
+        assert sesame_browse["count"] == 0
+        assert sesame_browse["restaurants"] == []
+        assert sesame_fallback["count"] == 0
+        assert sesame_fallback["restaurants"] == []
+        assert sesame_menu["menu_count"] == 0
+        assert sesame_menu["menu_items"] == []
+    finally:
+        backend_app.dependency_overrides.clear()
+        engine.dispose()

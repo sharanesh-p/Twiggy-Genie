@@ -112,7 +112,7 @@ class TwiggyBackendClient:
                 return f"Validation error ({loc}): {first['msg']}" if loc else str(first["msg"])
         return f"Request rejected by commerce backend (HTTP {response.status_code})."
 
-    # Public discovery endpoints
+    # Discovery endpoints (optionally authenticated via request-scoped Bearer header)
 
     async def search_restaurants(
         self,
@@ -120,6 +120,7 @@ class TwiggyBackendClient:
         search: str | None = None,
         cuisine: str | None = None,
         location: str | None = None,
+        auth_token: str | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {}
         if search and search.strip():
@@ -128,7 +129,12 @@ class TwiggyBackendClient:
             params["cuisine"] = cuisine.strip()
         if location and location.strip():
             params["location"] = location.strip()
-        return await self._request("GET", "/api/restaurants", params=params)
+        return await self._request(
+            "GET",
+            "/api/restaurants",
+            params=params,
+            auth_token=auth_token,
+        )
 
     async def search_food_items(
         self,
@@ -136,19 +142,43 @@ class TwiggyBackendClient:
         query: str,
         cuisine: str | None = None,
         location: str | None = None,
+        auth_token: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query.strip()}
         if cuisine and cuisine.strip():
             params["cuisine"] = cuisine.strip()
         if location and location.strip():
             params["location"] = location.strip()
-        return await self._request("GET", "/api/restaurants/food-search", params=params)
+        return await self._request(
+            "GET",
+            "/api/restaurants/food-search",
+            params=params,
+            auth_token=auth_token,
+        )
 
-    async def get_restaurant(self, restaurant_id: int) -> dict[str, Any]:
-        return await self._request("GET", f"/api/restaurants/{restaurant_id}")
+    async def get_restaurant(
+        self,
+        restaurant_id: int,
+        *,
+        auth_token: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "GET",
+            f"/api/restaurants/{restaurant_id}",
+            auth_token=auth_token,
+        )
 
-    async def get_restaurant_menu(self, restaurant_id: int) -> list[dict[str, Any]]:
-        return await self._request("GET", f"/api/restaurants/{restaurant_id}/menu")
+    async def get_restaurant_menu(
+        self,
+        restaurant_id: int,
+        *,
+        auth_token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._request(
+            "GET",
+            f"/api/restaurants/{restaurant_id}/menu",
+            auth_token=auth_token,
+        )
 
     # Authenticated user-scoped commerce endpoints (JWT verified by backend)
 
