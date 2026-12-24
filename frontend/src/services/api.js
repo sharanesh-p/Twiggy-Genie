@@ -189,6 +189,8 @@ export const api = {
     maxPrice = null,
     minRating = null,
     maxEta = null,
+    originLat = null,
+    originLng = null,
     limit = null,
     offset = 0,
   } = {}) {
@@ -205,6 +207,10 @@ export const api = {
     if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
     if (minRating !== null && minRating !== '') params.set('min_rating', String(minRating));
     if (maxEta !== null && maxEta !== '') params.set('max_eta', String(maxEta));
+    if (originLat !== null && originLng !== null) {
+      params.set('origin_lat', String(originLat));
+      params.set('origin_lng', String(originLng));
+    }
     if (limit !== null) params.set('limit', String(limit));
     if (offset > 0) params.set('offset', String(offset));
     const query = params.toString();
@@ -226,6 +232,8 @@ export const api = {
     maxPrice = null,
     minRating = null,
     maxEta = null,
+    originLat = null,
+    originLng = null,
     jainFriendly = null,
     excludeAllergens = [],
   } = {}) {
@@ -240,6 +248,10 @@ export const api = {
     if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
     if (minRating !== null && minRating !== '') params.set('min_rating', String(minRating));
     if (maxEta !== null && maxEta !== '') params.set('max_eta', String(maxEta));
+    if (originLat !== null && originLng !== null) {
+      params.set('origin_lat', String(originLat));
+      params.set('origin_lng', String(originLng));
+    }
     if (jainFriendly !== null) params.set('jain_friendly', String(jainFriendly));
     if (Array.isArray(excludeAllergens) && excludeAllergens.length > 0) {
       params.set('exclude_allergens', excludeAllergens.join(','));

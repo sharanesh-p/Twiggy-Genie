@@ -360,4 +360,82 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
     expect(screen.queryByText(/No restaurants found/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Chettinad Chicken is available below/i)).toBeInTheDocument();
   });
+
+  it('forwards user coordinates for ETA and resets dedicated menu filters cleanly', async () => {
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_coords_menu');
+    window.history.pushState({}, '', '/restaurants');
+    const seenUrls = [];
+    const fetchMock = vi.fn(async (url) => {
+      const s = String(url);
+      seenUrls.push(s);
+      if (s.includes('/api/users/me')) {
+        return jsonResponse({
+          ...ONBOARDED_SEARCH_USER,
+          latitude: 12.9716,
+          longitude: 77.5946,
+        });
+      }
+      if (s.includes('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      if (s.includes('/api/cart/me')) {
+        return jsonResponse({ id: null, user_id: 'u1', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 });
+      }
+      if (s.includes('/api/orders/me')) return jsonResponse([]);
+      if (s.includes('/api/restaurants/recommendations')) {
+        return jsonResponse({
+          diet: 'veg',
+          excluded_allergens: [],
+          city: 'Chennai',
+          has_coordinates: true,
+          food_preferences: [],
+          recommended_restaurants: [],
+          recommended_dishes: [],
+        });
+      }
+      if (s.includes('/api/restaurants/10/menu')) {
+        if (s.includes('veg_type=veg')) {
+          return jsonResponse([
+            { id: 101, restaurant_id: 10, name: 'Veg Masala Dosa', price: 140, is_vegetarian: true, veg_type: 'veg', is_available: true },
+          ]);
+        }
+        return jsonResponse([
+          { id: 101, restaurant_id: 10, name: 'Veg Masala Dosa', price: 140, is_vegetarian: true, veg_type: 'veg', is_available: true },
+          { id: 102, restaurant_id: 10, name: 'Egg Dosa', price: 170, is_vegetarian: false, veg_type: 'egg', is_available: true },
+        ]);
+      }
+      if (s.includes('/api/restaurants')) {
+        return jsonResponse([
+          {
+            id: 10,
+            name: 'Madurai Spice House',
+            description: 'South Indian kitchen.',
+            cuisine_type: 'South Indian',
+            city: 'Bengaluru',
+            location: 'Bengaluru',
+            rating: 4.7,
+            is_open: true,
+            is_available: true,
+            estimated_eta_minutes: 18,
+          },
+        ]);
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<App />);
+    expect(await screen.findByText('Madurai Spice House')).toBeInTheDocument();
+    expect(seenUrls.some((u) => u.includes('origin_lat=12.9716') && u.includes('origin_lng=77.5946'))).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: /Browse Menu/i }));
+    expect(await screen.findByText('Egg Dosa')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Filter menu by dietary type/i), { target: { value: 'veg' } });
+    await waitFor(() => expect(screen.queryByText('Egg Dosa')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Reset Filters/i }));
+    expect(await screen.findByText('Egg Dosa')).toBeInTheDocument();
+    expect(screen.getByText('Veg Masala Dosa')).toBeInTheDocument();
+  });
 });

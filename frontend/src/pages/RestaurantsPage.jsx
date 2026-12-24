@@ -89,6 +89,7 @@ export function RestaurantsPage() {
     setLoading(true);
     setHasActiveDishQuery(Boolean(trimmedQuery));
 
+    const hasUserCoords = authUser?.latitude != null && authUser?.longitude != null;
     const commonParams = {
       cuisine: (filters.cuisine || '').trim(),
       city: (filters.city || '').trim(),
@@ -101,6 +102,8 @@ export function RestaurantsPage() {
       minRating:
         filters.minRating !== '' && filters.minRating != null ? Number(filters.minRating) : null,
       maxEta: filters.maxEta !== '' && filters.maxEta != null ? Number(filters.maxEta) : null,
+      originLat: hasUserCoords ? authUser.latitude : null,
+      originLng: hasUserCoords ? authUser.longitude : null,
     };
 
     try {
@@ -144,7 +147,7 @@ export function RestaurantsPage() {
         setLoading(false);
       }
     }
-  }, [setCartError]);
+  }, [authUser?.latitude, authUser?.longitude, setCartError]);
 
   useEffect(() => {
     runSearch({});
@@ -400,6 +403,8 @@ export function RestaurantsPage() {
               }}
             >
               <select
+                id="menu-veg-type"
+                name="menuVegType"
                 aria-label="Filter menu by dietary type"
                 className="text-input"
                 style={{ maxWidth: 160 }}
@@ -415,8 +420,10 @@ export function RestaurantsPage() {
                 <option value="egg">Eggetarian</option>
                 <option value="nonveg">Non-Veg</option>
               </select>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+              <label htmlFor="menu-jain-only" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
                 <input
+                  id="menu-jain-only"
+                  name="menuJainOnly"
                   type="checkbox"
                   checked={menuJainOnly}
                   onChange={(e) => {
@@ -427,8 +434,10 @@ export function RestaurantsPage() {
                 />
                 Jain-friendly
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+              <label htmlFor="menu-available-only" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
                 <input
+                  id="menu-available-only"
+                  name="menuAvailableOnly"
                   type="checkbox"
                   checked={menuAvailableOnly}
                   onChange={(e) => {
@@ -440,6 +449,8 @@ export function RestaurantsPage() {
                 Available only
               </label>
               <input
+                id="menu-max-price"
+                name="menuMaxPrice"
                 type="number"
                 min="0"
                 className="text-input"
@@ -450,6 +461,8 @@ export function RestaurantsPage() {
                 onChange={(e) => setMenuMaxPrice(e.target.value)}
               />
               <input
+                id="menu-max-spice"
+                name="menuMaxSpice"
                 type="number"
                 min="0"
                 max="5"
@@ -463,6 +476,28 @@ export function RestaurantsPage() {
               <button type="submit" className="btn-primary">
                 Apply
               </button>
+              {(menuVegType || menuJainOnly || menuAvailableOnly || menuMaxPrice || menuMaxSpice) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setMenuVegType('');
+                    setMenuJainOnly(false);
+                    setMenuMaxPrice('');
+                    setMenuMaxSpice('');
+                    setMenuAvailableOnly(false);
+                    loadSelectedMenu(selectedId, {
+                      vegType: '',
+                      jainOnly: false,
+                      maxPrice: '',
+                      maxSpice: '',
+                      availableOnly: false,
+                    });
+                  }}
+                >
+                  Reset Filters
+                </button>
+              )}
             </form>
 
             {(menuError || addFeedback || cartError) && (
@@ -646,8 +681,10 @@ export function RestaurantsPage() {
             onChange={(e) => setCity(e.target.value)}
             aria-label="Filter by city"
           />
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+          <label htmlFor="restaurant-veg-only" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
             <input
+              id="restaurant-veg-only"
+              name="vegOnly"
               type="checkbox"
               checked={vegOnly}
               onChange={(e) => setVegOnly(e.target.checked)}
@@ -655,8 +692,10 @@ export function RestaurantsPage() {
             />
             Veg only
           </label>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+          <label htmlFor="restaurant-open-only" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
             <input
+              id="restaurant-open-only"
+              name="openOnly"
               type="checkbox"
               checked={openOnly}
               onChange={(e) => setOpenOnly(e.target.checked)}
