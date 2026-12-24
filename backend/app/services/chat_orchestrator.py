@@ -115,6 +115,14 @@ def build_pending_order_summary(pending: PendingOrderConfirmation) -> PendingOrd
     )
 
 
+def _normalize_address(value: str | None) -> str | None:
+    """Collapse surrounding and internal whitespace on an optional delivery address."""
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).strip().split())
+    return cleaned or None
+
+
 def is_explicit_confirmation(message: str) -> bool:
     """Deterministically parse whether a user message expresses unambiguous order approval.
 
@@ -287,16 +295,30 @@ class ChatOrchestrator:
 
         session = self.store.get_or_create_session(request.session_id, authenticated_user_id)
 
-        if request.delivery_address and session.pending_confirmation is not None:
-            session.pending_confirmation.delivery_address = request.delivery_address
-            self.store.set_pending_confirmation(session, session.pending_confirmation)
+        normalized_request_address = _normalize_address(request.delivery_address)
+        existing_pending = session.pending_confirmation
+        existing_bound_address = (
+            _normalize_address(existing_pending.delivery_address)
+            if existing_pending is not None
+            else None
+        )
+        address_changed_on_request = bool(
+            existing_pending is not None
+            and normalized_request_address is not None
+            and existing_bound_address is not None
+            and normalized_request_address != existing_bound_address
+        )
 
-        # Determine whether this turn carries explicit user approval for a pending preview
+        # Determine whether this turn carries explicit user approval for the exact pending preview.
+        # Never mutate pending_confirmation.delivery_address in-place; if request.delivery_address
+        # changed, the old preview cannot authorize this turn.
         confirmed_fingerprint_for_turn: str | None = None
-        if session.pending_confirmation is not None and (
-            request.confirm_order or _is_explicit_text_confirmation(request.message)
+        if (
+            existing_pending is not None
+            and not address_changed_on_request
+            and (request.confirm_order or _is_explicit_text_confirmation(request.message))
         ):
-            confirmed_fingerprint_for_turn = session.pending_confirmation.cart_fingerprint
+            confirmed_fingerprint_for_turn = existing_pending.cart_fingerprint
 
         # Build LLM context from session history + current user message
         llm_messages: list[LLMMessage] = [
@@ -351,11 +373,17 @@ class ChatOrchestrator:
                     )
                     continue
 
+                if tc.name == "preview_order":
+                    if normalized_request_address is not None and len(normalized_request_address) >= 5:
+                        tool_args["delivery_address"] = normalized_request_address
+                    elif _normalize_address(tool_args.get("delivery_address")) is not None:
+                        tool_args["delivery_address"] = _normalize_address(tool_args.get("delivery_address"))
+
                 if tc.name == "place_order":
                     gate_result = await self._handle_place_order_gate(
                         session=session,
                         tool_args=tool_args,
-                        request_address=request.delivery_address,
+                        request_address=normalized_request_address,
                         confirmed_fingerprint_for_turn=confirmed_fingerprint_for_turn,
                         auth_token=auth_token,
                     )
@@ -438,9 +466,12 @@ class ChatOrchestrator:
                             confirmation_token=str(preview["confirmation_id"]),
                             cart_fingerprint=compute_cart_fingerprint(live_cart),
                             cart_snapshot=live_cart,
-                            delivery_address=preview.get("delivery_address") or tool_args.get("delivery_address"),
+                            delivery_address=_normalize_address(
+                                preview.get("delivery_address") or tool_args.get("delivery_address")
+                            ),
                         )
                         self.store.set_pending_confirmation(session, pending)
+                        confirmed_fingerprint_for_turn = None
                         requires_confirmation = True
 
                 if tc.name == "place_order" and not mcp_result.is_error:
@@ -502,33 +533,70 @@ class ChatOrchestrator:
             }
 
         current_fingerprint = compute_cart_fingerprint(live_cart)
-        candidate_address = (
-            str(tool_args.get("delivery_address") or "").strip()
-            or request_address
-            or (
-                session.pending_confirmation.delivery_address
-                if session.pending_confirmation
-                else None
-            )
-        )
-        if candidate_address and len(candidate_address.strip()) < 5:
-            candidate_address = None
-
         existing_pending = session.pending_confirmation
-        is_confirmed = (
+        bound_address = (
+            _normalize_address(existing_pending.delivery_address)
+            if existing_pending is not None
+            else None
+        )
+
+        # Authoritative address precedence:
+        # 1. Explicit structured request.delivery_address
+        # 2. Model-supplied tool_args["delivery_address"]
+        # 3. Existing pending preview's bound delivery_address
+        explicit_request_addr = _normalize_address(request_address)
+        explicit_tool_addr = _normalize_address(
+            str(tool_args["delivery_address"]) if tool_args.get("delivery_address") is not None else None
+        )
+        if explicit_request_addr is not None:
+            raw_candidate_address = explicit_request_addr
+        elif explicit_tool_addr is not None:
+            raw_candidate_address = explicit_tool_addr
+        else:
+            raw_candidate_address = bound_address
+
+        if raw_candidate_address is not None and len(raw_candidate_address) < 5:
+            return {
+                "blocked": True,
+                "payload": {
+                    "confirmation_required": bool(
+                        existing_pending is not None
+                        and bool(existing_pending.confirmation_token)
+                        and existing_pending.confirmation_token != "awaiting_address"
+                    ),
+                    "error": (
+                        "Delivery address must contain at least 5 non-whitespace characters. "
+                        "Please provide a valid delivery address."
+                    ),
+                },
+            }
+
+        candidate_address = raw_candidate_address
+
+        has_valid_pending_token = (
             existing_pending is not None
+            and bool(existing_pending.confirmation_token)
+            and existing_pending.confirmation_token != "awaiting_address"
+        )
+        address_matches_bound = (
+            candidate_address is not None
+            and bound_address is not None
+            and candidate_address == bound_address
+        )
+        is_confirmed = (
+            has_valid_pending_token
             and confirmed_fingerprint_for_turn is not None
             and confirmed_fingerprint_for_turn == current_fingerprint
-            and candidate_address is not None
-            and bool(existing_pending.confirmation_token)
+            and address_matches_bound
         )
         if is_confirmed:
             # Ensure the confirmation_id comes from the backend preview_order, never invented by LLM
             assert existing_pending is not None
+            assert candidate_address is not None
             return {
                 "blocked": False,
                 "confirmation_id": existing_pending.confirmation_token,
-                "delivery_address": candidate_address.strip(),
+                "delivery_address": candidate_address,
             }
 
         # Issue a genuine backend confirmation_id via MCP preview_order when address is available
@@ -536,7 +604,7 @@ class ChatOrchestrator:
             try:
                 preview = await self._issue_backend_preview(
                     auth_token=auth_token,
-                    delivery_address=candidate_address.strip(),
+                    delivery_address=candidate_address,
                 )
             except ValidationDomainError as exc:
                 return {
@@ -546,22 +614,29 @@ class ChatOrchestrator:
                         "error": exc.message,
                     },
                 }
+            address_was_changed = bool(bound_address is not None and candidate_address != bound_address)
             pending = PendingOrderConfirmation(
                 confirmation_token=str(preview["confirmation_id"]),
                 cart_fingerprint=current_fingerprint,
                 cart_snapshot=live_cart,
-                delivery_address=preview.get("delivery_address") or candidate_address.strip(),
+                delivery_address=_normalize_address(preview.get("delivery_address")) or candidate_address,
             )
             self.store.set_pending_confirmation(session, pending)
+            prompt_msg = (
+                "Your delivery address changed, so a fresh order preview has been generated. "
+                "Summarize the updated restaurant, items, quantities, total_amount, ETA, "
+                "and new delivery_address, and ask the user to confirm again."
+                if address_was_changed
+                else "Explicit user confirmation is required before placing the order. "
+                "Summarize the restaurant, items, quantities, total_amount, ETA, "
+                "and delivery_address, and ask the user to confirm."
+            )
             return {
                 "blocked": True,
                 "payload": {
                     "confirmation_required": True,
-                    "message": (
-                        "Explicit user confirmation is required before placing the order. "
-                        "Summarize the restaurant, items, quantities, total_amount, ETA, "
-                        "and delivery_address, and ask the user to confirm."
-                    ),
+                    "address_changed": address_was_changed,
+                    "message": prompt_msg,
                     "cart": live_cart,
                     "preview": preview,
                     "delivery_address": pending.delivery_address,
@@ -626,15 +701,21 @@ class ChatOrchestrator:
             self.store.set_pending_confirmation(session, None)
             raise ValidationDomainError("Cannot confirm order because the cart is now empty.")
 
-        delivery_address = (request.delivery_address or pending.delivery_address or "").strip()
+        delivery_address = (
+            _normalize_address(request.delivery_address)
+            or _normalize_address(pending.delivery_address)
+            or ""
+        )
         if len(delivery_address) < 5:
             raise ValidationDomainError(
                 "A valid delivery_address (at least 5 characters) is required to place the order."
             )
 
         current_fingerprint = compute_cart_fingerprint(live_cart)
-        if current_fingerprint != pending.cart_fingerprint:
-            # Cart changed since confirmation was requested — issue fresh preview & require re-approval
+        bound_address = _normalize_address(pending.delivery_address)
+        address_changed = bool(bound_address is not None and delivery_address != bound_address)
+        if current_fingerprint != pending.cart_fingerprint or address_changed:
+            # Cart or delivery address changed since preview — issue fresh preview & require re-approval
             preview = await self._issue_backend_preview(
                 auth_token=auth_token,
                 delivery_address=delivery_address,
@@ -643,11 +724,14 @@ class ChatOrchestrator:
                 confirmation_token=str(preview["confirmation_id"]),
                 cart_fingerprint=current_fingerprint,
                 cart_snapshot=live_cart,
-                delivery_address=preview.get("delivery_address") or delivery_address,
+                delivery_address=_normalize_address(preview.get("delivery_address")) or delivery_address,
             )
             self.store.set_pending_confirmation(session, refreshed)
             reply = (
-                "Your cart changed after the previous confirmation prompt. "
+                "Your delivery address changed after the previous confirmation prompt. "
+                "Please review the updated order summary and confirm again."
+                if address_changed and current_fingerprint == pending.cart_fingerprint
+                else "Your cart changed after the previous confirmation prompt. "
                 "Please review the updated cart summary and confirm again."
             )
             self.store.append_message(session, "assistant", reply)
@@ -660,17 +744,10 @@ class ChatOrchestrator:
                 pending_order=build_pending_order_summary(refreshed),
             )
 
-        # If pending confirmation was created before address was supplied or address changed,
+        # If pending confirmation was created before address was supplied,
         # obtain a genuine backend preview_order confirmation_id bound to this exact address.
         confirmation_id = pending.confirmation_token
-        if (
-            not confirmation_id
-            or confirmation_id == "awaiting_address"
-            or (
-                pending.delivery_address is not None
-                and delivery_address != pending.delivery_address.strip()
-            )
-        ):
+        if not confirmation_id or confirmation_id == "awaiting_address":
             preview = await self._issue_backend_preview(
                 auth_token=auth_token,
                 delivery_address=delivery_address,
