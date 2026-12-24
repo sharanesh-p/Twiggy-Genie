@@ -1,9 +1,9 @@
-"""Twiggy MCP Server definition and tool registrations using official Python MCP SDK (v2)."""
+"""Twiggy MCP Server exposing the 8 canonical authenticated ordering tools over Streamable HTTP."""
 
 import logging
 from typing import Annotated, Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 from starlette.requests import Request
@@ -22,15 +22,39 @@ def _require_non_empty(value: str, field_name: str) -> str:
     return cleaned
 
 
+def _extract_bearer_token(ctx: Context) -> str:
+    """Extract a request-scoped Authorization Bearer token via the official MCP SDK Context.
+
+    Never reads global mutable state, never logs token values, and never accepts
+    caller-supplied user IDs as proof of identity. The backend independently
+    verifies the JWT signature, expiry, token type, and subject.
+    """
+    headers = ctx.headers
+    if not headers:
+        raise ToolError("Authentication required. Provide an Authorization: Bearer <token> header.")
+
+    raw_auth = headers.get("authorization") or headers.get("Authorization")
+    if not raw_auth or not isinstance(raw_auth, str):
+        raise ToolError("Authentication required. Provide an Authorization: Bearer <token> header.")
+
+    parts = raw_auth.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise ToolError("Invalid Authorization header. Expected format: Bearer <token>.")
+
+    return parts[1].strip()
+
+
 def _format_restaurant_summary(restaurant: dict[str, Any]) -> dict[str, Any]:
     return {
         "restaurant_id": restaurant["id"],
         "name": restaurant["name"],
         "description": restaurant["description"],
         "cuisine_type": restaurant["cuisine_type"],
+        "city": restaurant.get("city"),
         "location": restaurant["location"],
         "rating": restaurant["rating"],
         "delivery_time": restaurant["delivery_time"],
+        "is_open": restaurant.get("is_open", restaurant["is_available"]),
         "is_available": restaurant["is_available"],
     }
 
@@ -42,7 +66,13 @@ def _format_menu_item(item: dict[str, Any]) -> dict[str, Any]:
         "description": item["description"],
         "category": item["category"],
         "price": item["price"],
+        "veg_type": item.get("veg_type"),
         "is_vegetarian": item["is_vegetarian"],
+        "jain_friendly": item.get("jain_friendly"),
+        "spice_level": item.get("spice_level"),
+        "allergens": item.get("allergens") or [],
+        "prep_minutes": item.get("prep_minutes"),
+        "rating": item.get("rating"),
         "is_available": item["is_available"],
     }
 
@@ -50,7 +80,7 @@ def _format_menu_item(item: dict[str, Any]) -> dict[str, Any]:
 def create_mcp_server(
     backend_client: TwiggyBackendClient | None = None,
 ) -> MCPServer:
-    """Create and configure the Twiggy MCP Server with all commerce tools."""
+    """Create and configure the Twiggy MCP Server with the 8 required competition tools."""
     settings = get_mcp_settings()
     client = backend_client or TwiggyBackendClient(
         base_url=settings.backend_base_url,
@@ -61,9 +91,10 @@ def create_mcp_server(
         name=settings.mcp_server_name,
         version=settings.mcp_server_version,
         instructions=(
-            "Use these tools to search restaurants, browse menus, manage a user's food cart, "
-            "place orders, and track order statuses in Twiggy Genie. Always pass user_id for "
-            "cart and order operations."
+            "Use these tools to search restaurants and dishes, browse menus, manage the "
+            "authenticated user's cart, preview orders, place confirmed orders, track orders, "
+            "and cancel eligible orders in Twiggy Genie. Authentication is carried via the "
+            "request's Authorization Bearer token; never supply user_id arguments."
         ),
         log_level=settings.log_level,
     )
@@ -130,6 +161,7 @@ def create_mcp_server(
                             {
                                 "restaurant_id": rest["id"],
                                 "restaurant_name": rest["name"],
+                                "restaurant_is_open": rest.get("is_open", rest["is_available"]),
                                 "restaurant_is_available": rest["is_available"],
                                 "restaurant_rating": rest["rating"],
                                 "restaurant_delivery_time": rest["delivery_time"],
@@ -191,13 +223,14 @@ def create_mcp_server(
         }
 
     @server.tool(
-        name="get_restaurant_menu",
+        name="get_menu",
         description=(
             "Retrieve restaurant details and its full menu (item IDs, names, descriptions, "
-            "categories, prices, vegetarian status, and availability) for a given restaurant_id."
+            "categories, prices, dietary type, Jain-friendly flag, allergens, and availability) "
+            "for a given restaurant_id."
         ),
     )
-    async def get_restaurant_menu(
+    async def get_menu(
         restaurant_id: Annotated[int, Field(gt=0, description="Unique restaurant ID")],
     ) -> dict[str, Any]:
         try:
@@ -216,32 +249,36 @@ def create_mcp_server(
     @server.tool(
         name="add_to_cart",
         description=(
-            "Add a menu item from a specific restaurant to a user's cart. "
-            "Enforces restaurant/item availability, positive quantity, and single-restaurant carts."
+            "Add a menu item to the authenticated user's cart. "
+            "Enforces restaurant/item availability, positive quantity (1-50), and single-restaurant carts."
         ),
     )
     async def add_to_cart(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
-        restaurant_id: Annotated[int, Field(gt=0, description="Restaurant ID that offers the menu item")],
         menu_item_id: Annotated[int, Field(gt=0, description="Menu item ID to add")],
-        quantity: Annotated[int, Field(gt=0, le=50, description="Quantity to add (must be greater than 0)")],
+        quantity: Annotated[int, Field(gt=0, le=50, description="Quantity to add (must be between 1 and 50)")],
+        ctx: Context,
+        restaurant_id: Annotated[
+            int | None,
+            Field(default=None, gt=0, description="Optional restaurant ID to verify dish ownership"),
+        ] = None,
     ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
+        token = _extract_bearer_token(ctx)
         try:
-            restaurant = await client.get_restaurant(restaurant_id)
-            if not restaurant.get("is_available", False):
-                raise ToolError(
-                    f"Restaurant '{restaurant.get('name', restaurant_id)}' is currently unavailable."
-                )
-            menu_items = restaurant.get("menu_items", [])
-            if not any(item["id"] == menu_item_id for item in menu_items):
-                raise ToolError(
-                    f"Menu item {menu_item_id} does not belong to restaurant {restaurant_id}."
-                )
+            if restaurant_id is not None:
+                restaurant = await client.get_restaurant(restaurant_id)
+                if not restaurant.get("is_open", True) or not restaurant.get("is_available", False):
+                    raise ToolError(
+                        f"Restaurant '{restaurant.get('name', restaurant_id)}' is currently closed/unavailable."
+                    )
+                menu_items = restaurant.get("menu_items", [])
+                if not any(item["id"] == menu_item_id for item in menu_items):
+                    raise ToolError(
+                        f"Menu item {menu_item_id} does not belong to restaurant {restaurant_id}."
+                    )
             cart = await client.add_cart_item(
-                user_id=cleaned_user_id,
                 menu_item_id=menu_item_id,
                 quantity=quantity,
+                auth_token=token,
             )
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
@@ -253,15 +290,13 @@ def create_mcp_server(
         }
 
     @server.tool(
-        name="get_cart",
-        description="Retrieve the current shopping cart and backend-calculated total for a user.",
+        name="view_cart",
+        description="Retrieve the current shopping cart and backend-calculated total for the authenticated user.",
     )
-    async def get_cart(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
-    ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
+    async def view_cart(ctx: Context) -> dict[str, Any]:
+        token = _extract_bearer_token(ctx)
         try:
-            cart = await client.get_cart(cleaned_user_id)
+            cart = await client.get_cart(auth_token=token)
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
 
@@ -271,77 +306,83 @@ def create_mcp_server(
         }
 
     @server.tool(
-        name="update_cart_item",
+        name="preview_order",
         description=(
-            "Update the quantity of an existing cart item for the requesting user. "
-            "Enforces ownership and availability."
+            "Validate the authenticated user's live cart, estimate approximate delivery ETA, "
+            "and generate a single-use expiring confirmation_id required before calling place_order."
         ),
     )
-    async def update_cart_item(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
-        cart_item_id: Annotated[int, Field(gt=0, description="Cart item ID to update")],
-        quantity: Annotated[int, Field(gt=0, le=50, description="New quantity (must be greater than 0)")],
+    async def preview_order(
+        delivery_address: Annotated[
+            str,
+            Field(min_length=5, max_length=300, description="Full delivery address (at least 5 characters)"),
+        ],
+        ctx: Context,
+        origin_lat: Annotated[
+            float | None,
+            Field(default=None, ge=-90, le=90, description="Optional customer latitude for ETA"),
+        ] = None,
+        origin_lng: Annotated[
+            float | None,
+            Field(default=None, ge=-180, le=180, description="Optional customer longitude for ETA"),
+        ] = None,
     ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
+        token = _extract_bearer_token(ctx)
+        cleaned_address = _require_non_empty(delivery_address, "delivery_address")
+        if len(cleaned_address) < 5:
+            raise ToolError("delivery_address must contain at least 5 non-whitespace characters.")
         try:
-            cart = await client.update_cart_item(
-                user_id=cleaned_user_id,
-                cart_item_id=cart_item_id,
-                quantity=quantity,
+            preview = await client.preview_order(
+                delivery_address=cleaned_address,
+                auth_token=token,
+                origin_lat=origin_lat,
+                origin_lng=origin_lng,
             )
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
 
         return {
             "success": True,
-            "message": "Cart item updated successfully.",
-            "cart": cart,
-        }
-
-    @server.tool(
-        name="remove_cart_item",
-        description="Remove an item from the requesting user's cart.",
-    )
-    async def remove_cart_item(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
-        cart_item_id: Annotated[int, Field(gt=0, description="Cart item ID to remove")],
-    ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
-        try:
-            cart = await client.remove_cart_item(
-                user_id=cleaned_user_id,
-                cart_item_id=cart_item_id,
-            )
-        except BackendClientError as exc:
-            raise ToolError(exc.message) from exc
-
-        return {
-            "success": True,
-            "message": "Cart item removed successfully.",
-            "cart": cart,
+            "preview": preview,
+            "confirmation_id": preview.get("confirmation_id"),
         }
 
     @server.tool(
         name="place_order",
         description=(
-            "Place an order from the user's active cart to a delivery address. "
-            "Preserves item/price snapshots and clears the cart upon success."
+            "Place an order from the authenticated user's active cart using a valid, single-use "
+            "confirmation_id obtained from preview_order. Revalidates restaurant/item availability "
+            "and DB pricing atomically, then clears the cart upon success."
         ),
     )
     async def place_order(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
-        delivery_address: Annotated[
+        confirmation_id: Annotated[
             str,
-            Field(min_length=5, max_length=300, description="Full delivery address (at least 5 characters)"),
+            Field(
+                min_length=8,
+                max_length=100,
+                description="Single-use confirmation_id returned by preview_order",
+            ),
         ],
+        ctx: Context,
+        delivery_address: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=300,
+                description="Optional address verification (must match preview_order address if provided)",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
-        cleaned_address = _require_non_empty(delivery_address, "delivery_address")
-        if len(cleaned_address) < 5:
+        token = _extract_bearer_token(ctx)
+        cleaned_confirmation_id = _require_non_empty(confirmation_id, "confirmation_id")
+        cleaned_address = delivery_address.strip() if delivery_address else None
+        if cleaned_address is not None and len(cleaned_address) < 5:
             raise ToolError("delivery_address must contain at least 5 non-whitespace characters.")
         try:
             order = await client.create_order(
-                user_id=cleaned_user_id,
+                confirmation_id=cleaned_confirmation_id,
+                auth_token=token,
                 delivery_address=cleaned_address,
             )
         except BackendClientError as exc:
@@ -354,19 +395,19 @@ def create_mcp_server(
         }
 
     @server.tool(
-        name="get_order_status",
+        name="track_order",
         description=(
-            "Retrieve order details and current status for a specific order_id "
-            "belonging to the requesting user_id."
+            "Retrieve order details, current status, and status history for a specific order_id "
+            "belonging to the authenticated user."
         ),
     )
-    async def get_order_status(
+    async def track_order(
         order_id: Annotated[int, Field(gt=0, description="Unique order ID")],
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="Requesting user or session identifier")],
+        ctx: Context,
     ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
+        token = _extract_bearer_token(ctx)
         try:
-            order = await client.get_order(order_id=order_id, user_id=cleaned_user_id)
+            order = await client.get_order(order_id=order_id, auth_token=token)
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
 
@@ -376,22 +417,34 @@ def create_mcp_server(
         }
 
     @server.tool(
-        name="get_user_orders",
-        description="List all orders placed by the specified user_id, ordered newest first.",
+        name="cancel_order",
+        description=(
+            "Cancel an eligible order belonging to the authenticated user "
+            "(only permitted in PLACED or ACCEPTED status)."
+        ),
     )
-    async def get_user_orders(
-        user_id: Annotated[str, Field(min_length=1, max_length=100, description="User or session identifier")],
+    async def cancel_order(
+        order_id: Annotated[int, Field(gt=0, description="Unique order ID")],
+        ctx: Context,
+        note: Annotated[
+            str | None,
+            Field(default=None, max_length=255, description="Optional cancellation reason"),
+        ] = None,
     ) -> dict[str, Any]:
-        cleaned_user_id = _require_non_empty(user_id, "user_id")
+        token = _extract_bearer_token(ctx)
         try:
-            orders = await client.list_user_orders(cleaned_user_id)
+            order = await client.cancel_order(
+                order_id=order_id,
+                auth_token=token,
+                note=note,
+            )
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc
 
         return {
             "success": True,
-            "count": len(orders),
-            "orders": orders,
+            "message": f"Order #{order.get('id')} cancelled.",
+            "order": order,
         }
 
     return server

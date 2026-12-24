@@ -239,25 +239,22 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
     expect(await screen.findByText(/already exists/i)).toBeInTheDocument();
 
-    // Valid registration with all profile fields & eggetarian diet
+    // Verify the 5 profile/onboarding fields were removed from Create Account
+    expect(screen.queryByLabelText(/^City$/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Dietary Preference/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Allergens/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Default Food Budget/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Delivery Address/i)).not.toBeInTheDocument();
+
+    // Valid registration submits credentials only and redirects into onboarding Step 1 (Personal Details)
     fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'newbie@example.com' } });
-    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Chennai' } });
-    fireEvent.change(screen.getByLabelText(/Dietary Preference/i), { target: { value: 'eggetarian' } });
-    fireEvent.change(screen.getByLabelText(/Allergens/i), { target: { value: ' Peanut , dairy , peanut ' } });
-    fireEvent.change(screen.getByLabelText(/Default Food Budget/i), { target: { value: '750' } });
-    fireEvent.change(screen.getByLabelText(/Delivery Address/i), { target: { value: '10 Anna Salai, Chennai' } });
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
 
-    // Valid registration redirects into onboarding Step 1 (Personal Details)
     expect(await screen.findByRole('heading', { name: /Tell us about yourself/i })).toBeInTheDocument();
     expect(window.localStorage.getItem('twiggy_genie_access_token')).toBe('jwt_signup_ok');
     expect(submittedPayload).toMatchObject({
       email: 'newbie@example.com',
-      city: 'Chennai',
-      diet: 'eggetarian',
-      allergens: ['peanut', 'dairy'],
-      default_budget: 750,
-      delivery_address: '10 Anna Salai, Chennai',
+      password: 'StrongPass!123',
     });
 
     // Simulated refresh restores authenticated profile on /account

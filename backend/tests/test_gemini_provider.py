@@ -12,7 +12,7 @@ from app.services.llm_provider import (
     GeminiLLMProvider,
     OpenAICompatibleLLMProvider,
 )
-from tests.test_ai_chat import open_wired_chat_client
+from tests.test_ai_chat import mint_auth_headers, open_wired_chat_client
 
 
 @pytest.fixture()
@@ -92,9 +92,11 @@ async def test_gemini_preserves_thought_signature_with_real_mcp_execution(
         db_session,
         llm_factory=lambda _s: provider,
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "gem-user-1", "message": "Find South Indian restaurants"},
+            json={"message": "Find South Indian restaurants"},
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -138,7 +140,7 @@ async def test_gemini_multiple_tool_calls_and_multiple_iterations_preserve_all_s
                         genai_types.Part(
                             function_call=genai_types.FunctionCall(
                                 id="call_b",
-                                name="get_restaurant_menu",
+                                name="get_menu",
                                 args={"restaurant_id": 2},
                             ),
                             thought_signature=sig_multi_b,
@@ -156,7 +158,7 @@ async def test_gemini_multiple_tool_calls_and_multiple_iterations_preserve_all_s
             assert len(contents[2].parts) == 2
             assert contents[2].parts[0].function_response.name == "search_restaurants"
             assert contents[2].parts[0].function_response.id == "call_a"
-            assert contents[2].parts[1].function_response.name == "get_restaurant_menu"
+            assert contents[2].parts[1].function_response.name == "get_menu"
             assert contents[2].parts[1].function_response.id == "call_b"
 
             menu_items = contents[2].parts[1].function_response.response["menu_items"]
@@ -213,27 +215,29 @@ async def test_gemini_multiple_tool_calls_and_multiple_iterations_preserve_all_s
         db_session,
         llm_factory=lambda _s: provider,
     ) as (api_client, _store):
+        user_id, headers = await mint_auth_headers(api_client)
         resp = await api_client.post(
             "/api/chat",
             json={
-                "user_id": "gem-multi-user",
                 "message": "Check South Indian food and add 2 Mysore Masala Dosas",
             },
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
         assert [t["tool_name"] for t in data["tool_calls"]] == [
             "search_restaurants",
-            "get_restaurant_menu",
+            "get_menu",
             "add_to_cart",
         ]
-        # Session user_id ownership enforced
-        assert data["tool_calls"][2]["arguments"]["user_id"] == "gem-multi-user"
+        # Verify model-supplied user_id was stripped before MCP execution
+        assert "user_id" not in data["tool_calls"][2]["arguments"]
         assert "280" in data["reply"]
         assert len(recorded_requests) == 3
 
-        # Verify real DB cart updated
-        cart = (await api_client.get("/api/cart/gem-multi-user")).json()
+        # Verify real DB cart updated for authenticated user
+        cart = (await api_client.get("/api/cart/me", headers=headers)).json()
+        assert cart["user_id"] == user_id
         assert cart["item_count"] == 2
         assert cart["total_amount"] == 280.0
 
@@ -290,21 +294,24 @@ async def test_gemini_order_confirmation_safeguard_and_confirmed_placement(
         db_session,
         llm_factory=lambda _s: provider,
     ) as (api_client, _store):
-        # Seed cart via REST
+        _uid, headers = await mint_auth_headers(api_client)
+        _other_id, other_headers = await mint_auth_headers(api_client)
+        # Seed cart via authenticated REST
         menu = (await api_client.get("/api/restaurants/2/menu")).json()
         item = next(i for i in menu if i["is_available"])
         await api_client.post(
             "/api/cart/items",
-            json={"user_id": "gem-order-user", "menu_item_id": item["id"], "quantity": 1},
+            json={"menu_item_id": item["id"], "quantity": 1},
+            headers=headers,
         )
 
         # Gemini tries place_order -> blocked by confirmation gate
         chat_resp = await api_client.post(
             "/api/chat",
             json={
-                "user_id": "gem-order-user",
                 "message": "Order now to 12 Indiranagar, Bengaluru",
             },
+            headers=headers,
         )
         assert chat_resp.status_code == 200
         chat_data = chat_resp.json()
@@ -317,10 +324,10 @@ async def test_gemini_order_confirmation_safeguard_and_confirmed_placement(
             "/api/chat/confirm",
             json={
                 "session_id": chat_data["session_id"],
-                "user_id": "gem-order-user",
                 "confirm": True,
                 "delivery_address": "12 Indiranagar, Bengaluru",
             },
+            headers=headers,
         )
         assert confirm_resp.status_code == 200
         order = confirm_resp.json()["order"]
@@ -329,7 +336,7 @@ async def test_gemini_order_confirmation_safeguard_and_confirmed_placement(
         # Cross-user order access remains forbidden
         forbidden = await api_client.get(
             f"/api/orders/{order['id']}",
-            params={"user_id": "other-user"},
+            headers=other_headers,
         )
         assert forbidden.status_code == 403
 
@@ -386,9 +393,11 @@ async def test_openai_compatible_provider_unchanged(
         db_session,
         llm_factory=lambda _s: provider,
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "oai-user", "message": "Find Italian restaurants"},
+            json={"message": "Find Italian restaurants"},
+            headers=headers,
         )
         assert resp.status_code == 200
         assert resp.json()["reply"] == "Found Bella Napoli Pizzeria!"

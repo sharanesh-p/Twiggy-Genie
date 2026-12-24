@@ -18,7 +18,11 @@ class BackendClientError(Exception):
 
 
 class TwiggyBackendClient:
-    """Thin REST client wrapping Twiggy Commerce Backend endpoints."""
+    """Thin REST client wrapping Twiggy Commerce Backend endpoints.
+
+    Authentication tokens are strictly request-scoped and passed only via the
+    Authorization header — never stored globally, logged, or placed in query/body.
+    """
 
     def __init__(
         self,
@@ -37,7 +41,14 @@ class TwiggyBackendClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        auth_token: str | None = None,
     ) -> Any:
+        headers: dict[str, str] = {}
+        if auth_token:
+            cleaned = auth_token.strip()
+            if cleaned:
+                headers["Authorization"] = f"Bearer {cleaned}"
+
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
@@ -49,27 +60,33 @@ class TwiggyBackendClient:
                     url=path,
                     params=params,
                     json=json_body,
+                    headers=headers,
                 )
+        except httpx.TimeoutException as exc:
+            logger.warning("Backend timeout for %s %s", method, path)
+            raise BackendClientError(
+                "Twiggy Commerce Backend request timed out. Please try again."
+            ) from exc
         except httpx.RequestError as exc:
-            logger.error("Backend connection failure for %s %s: %s", method, path, exc)
+            logger.error("Backend connection failure for %s %s: %s", method, path, type(exc).__name__)
             raise BackendClientError(
                 "Unable to reach Twiggy Commerce Backend. Ensure the backend service is running."
             ) from exc
 
         if 200 <= response.status_code < 300:
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as exc:
+                logger.error("Malformed JSON response from %s %s", method, path)
+                raise BackendClientError(
+                    "Twiggy Commerce Backend returned an unexpected response format."
+                ) from exc
 
         if 400 <= response.status_code < 500:
             detail = self._extract_error_detail(response)
             raise BackendClientError(detail, status_code=response.status_code)
 
-        logger.error(
-            "Backend server error %s for %s %s: %s",
-            response.status_code,
-            method,
-            path,
-            response.text,
-        )
+        logger.error("Backend server error %s for %s %s", response.status_code, method, path)
         raise BackendClientError(
             "Twiggy Commerce Backend encountered an internal error. Please try again later.",
             status_code=response.status_code,
@@ -82,6 +99,9 @@ class TwiggyBackendClient:
         except ValueError:
             return f"Request rejected by commerce backend (HTTP {response.status_code})."
 
+        if not isinstance(payload, dict):
+            return f"Request rejected by commerce backend (HTTP {response.status_code})."
+
         detail = payload.get("detail")
         if isinstance(detail, str) and detail.strip():
             return detail.strip()
@@ -91,6 +111,8 @@ class TwiggyBackendClient:
                 loc = ".".join(str(part) for part in first.get("loc", []))
                 return f"Validation error ({loc}): {first['msg']}" if loc else str(first["msg"])
         return f"Request rejected by commerce backend (HTTP {response.status_code})."
+
+    # Public discovery endpoints
 
     async def search_restaurants(
         self,
@@ -128,74 +150,94 @@ class TwiggyBackendClient:
     async def get_restaurant_menu(self, restaurant_id: int) -> list[dict[str, Any]]:
         return await self._request("GET", f"/api/restaurants/{restaurant_id}/menu")
 
+    # Authenticated user-scoped commerce endpoints (JWT verified by backend)
+
     async def add_cart_item(
         self,
         *,
-        user_id: str,
         menu_item_id: int,
         quantity: int,
+        auth_token: str,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
             "/api/cart/items",
             json_body={
-                "user_id": user_id,
                 "menu_item_id": menu_item_id,
                 "quantity": quantity,
             },
+            auth_token=auth_token,
         )
 
-    async def get_cart(self, user_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/api/cart/{user_id}")
-
-    async def update_cart_item(
-        self,
-        *,
-        user_id: str,
-        cart_item_id: int,
-        quantity: int,
-    ) -> dict[str, Any]:
+    async def get_cart(self, *, auth_token: str) -> dict[str, Any]:
         return await self._request(
-            "PATCH",
-            f"/api/cart/items/{cart_item_id}",
-            json_body={"user_id": user_id, "quantity": quantity},
+            "GET",
+            "/api/cart/me",
+            auth_token=auth_token,
         )
 
-    async def remove_cart_item(
+    async def preview_order(
         self,
         *,
-        user_id: str,
-        cart_item_id: int,
+        delivery_address: str,
+        auth_token: str,
+        origin_lat: float | None = None,
+        origin_lng: float | None = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {"delivery_address": delivery_address}
+        if origin_lat is not None:
+            body["origin_lat"] = origin_lat
+        if origin_lng is not None:
+            body["origin_lng"] = origin_lng
         return await self._request(
-            "DELETE",
-            f"/api/cart/items/{cart_item_id}",
-            params={"user_id": user_id},
+            "POST",
+            "/api/orders/preview",
+            json_body=body,
+            auth_token=auth_token,
         )
 
     async def create_order(
         self,
         *,
-        user_id: str,
-        delivery_address: str,
+        confirmation_id: str,
+        auth_token: str,
+        delivery_address: str | None = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {"confirmation_id": confirmation_id}
+        if delivery_address and delivery_address.strip():
+            body["delivery_address"] = delivery_address.strip()
         return await self._request(
             "POST",
             "/api/orders",
-            json_body={"user_id": user_id, "delivery_address": delivery_address},
+            json_body=body,
+            auth_token=auth_token,
         )
 
     async def get_order(
         self,
         *,
         order_id: int,
-        user_id: str,
+        auth_token: str,
     ) -> dict[str, Any]:
         return await self._request(
             "GET",
             f"/api/orders/{order_id}",
-            params={"user_id": user_id},
+            auth_token=auth_token,
         )
 
-    async def list_user_orders(self, user_id: str) -> list[dict[str, Any]]:
-        return await self._request("GET", f"/api/orders/user/{user_id}")
+    async def cancel_order(
+        self,
+        *,
+        order_id: int,
+        auth_token: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if note and note.strip():
+            body["note"] = note.strip()
+        return await self._request(
+            "POST",
+            f"/api/orders/{order_id}/cancel",
+            json_body=body or None,
+            auth_token=auth_token,
+        )

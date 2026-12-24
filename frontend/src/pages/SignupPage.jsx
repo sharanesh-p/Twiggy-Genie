@@ -6,7 +6,6 @@ import {
   buildSafeFromState,
   EMAIL_PATTERN,
   getOnboardingPathForUser,
-  parseAllergensInput,
   resolveAuthRedirectTarget,
 } from '../utils/authRedirect';
 
@@ -20,11 +19,6 @@ export function SignupPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const [city, setCity] = useState('');
-  const [deliveryAddress, setDeliveryAddress] = useState('');
-  const [diet, setDiet] = useState('veg');
-  const [allergensText, setAllergensText] = useState('');
-  const [defaultBudget, setDefaultBudget] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [localError, setLocalError] = useState(null);
 
@@ -63,8 +57,6 @@ export function SignupPage() {
 
     const errors = {};
     const trimmedEmail = email.trim();
-    const trimmedCity = city.trim();
-    const trimmedAddress = deliveryAddress.trim();
 
     if (!trimmedEmail) {
       errors.email = 'Please enter your email address.';
@@ -88,25 +80,6 @@ export function SignupPage() {
       errors.confirmPassword = 'Passwords do not match.';
     }
 
-    if (trimmedCity.length > 100) {
-      errors.city = 'City must be 100 characters or fewer.';
-    }
-
-    if (trimmedAddress && trimmedAddress.length < 5) {
-      errors.deliveryAddress = 'Delivery address must be at least 5 characters if provided.';
-    } else if (trimmedAddress.length > 300) {
-      errors.deliveryAddress = 'Delivery address must be 300 characters or fewer.';
-    }
-
-    if (defaultBudget !== '') {
-      const budgetNum = Number(defaultBudget);
-      if (Number.isNaN(budgetNum) || budgetNum <= 0) {
-        errors.defaultBudget = 'Default budget must be greater than 0.';
-      } else if (budgetNum > 100000) {
-        errors.defaultBudget = 'Default budget must be ₹1,00,000 or less.';
-      }
-    }
-
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       setLocalError(Object.values(errors)[0]);
@@ -117,11 +90,6 @@ export function SignupPage() {
     const res = await register({
       email: trimmedEmail,
       password,
-      city: trimmedCity,
-      deliveryAddress: trimmedAddress || null,
-      diet,
-      allergens: parseAllergensInput(allergensText),
-      defaultBudget: defaultBudget === '' ? null : Number(defaultBudget),
     });
 
     if (res?.ok) {
@@ -135,13 +103,13 @@ export function SignupPage() {
 
   return (
     <main className="auth-standalone-shell" aria-label="Create a Twiggy Genie account">
-      <section className="auth-standalone-card wide">
+      <section className="auth-standalone-card">
         <div className="auth-header-brand">
           <Link to="/" aria-label="Twiggy Genie home" style={{ display: 'inline-flex' }}>
             <GenieLogoIcon size={44} />
           </Link>
           <h1>Create your Twiggy Genie account</h1>
-          <p>Save your dining preferences, allergens, budget, and delivery address</p>
+          <p>Sign up with your email to get started — you&apos;ll personalize your profile next</p>
         </div>
 
         {displayedError && (
@@ -181,203 +149,85 @@ export function SignupPage() {
               )}
             </div>
 
-            <div className="form-row-2col">
-              <div>
-                <label className="field-label" htmlFor="signup-password">
-                  Password (min 8 characters)
-                </label>
-                <div className="password-field-wrap">
-                  <input
-                    id="signup-password"
-                    name="password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    maxLength={128}
-                    className="text-input"
-                    placeholder="At least 8 characters"
-                    value={password}
-                    aria-invalid={Boolean(fieldErrors.password)}
-                    aria-describedby={fieldErrors.password ? 'signup-password-err' : undefined}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      clearFieldError('password');
-                    }}
-                    disabled={authLoading}
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle-btn"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    disabled={authLoading}
-                  >
-                    {showPassword ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
-                  </button>
-                </div>
-                {fieldErrors.password && (
-                  <div id="signup-password-err" className="field-error-text">
-                    {fieldErrors.password}
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <label className="field-label" htmlFor="signup-confirm-password">
-                  Confirm Password
-                </label>
-                <div className="password-field-wrap">
-                  <input
-                    id="signup-confirm-password"
-                    name="confirmPassword"
-                    type={showConfirmPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    maxLength={128}
-                    className="text-input"
-                    placeholder="Re-enter your password"
-                    value={confirmPassword}
-                    aria-invalid={Boolean(fieldErrors.confirmPassword)}
-                    aria-describedby={
-                      fieldErrors.confirmPassword ? 'signup-confirm-password-err' : undefined
-                    }
-                    onChange={(e) => {
-                      setConfirmPassword(e.target.value);
-                      clearFieldError('confirmPassword');
-                    }}
-                    disabled={authLoading}
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle-btn"
-                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                    onClick={() => setShowConfirmPassword((prev) => !prev)}
-                    disabled={authLoading}
-                  >
-                    {showConfirmPassword ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
-                  </button>
-                </div>
-                {fieldErrors.confirmPassword && (
-                  <div id="signup-confirm-password-err" className="field-error-text">
-                    {fieldErrors.confirmPassword}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="form-row-2col">
-              <div>
-                <label className="field-label" htmlFor="signup-city">
-                  City
-                </label>
+            <div>
+              <label className="field-label" htmlFor="signup-password">
+                Password (min 8 characters)
+              </label>
+              <div className="password-field-wrap">
                 <input
-                  id="signup-city"
-                  name="city"
-                  type="text"
-                  autoComplete="address-level2"
-                  maxLength={100}
+                  id="signup-password"
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  maxLength={128}
                   className="text-input"
-                  placeholder="e.g., Bengaluru"
-                  value={city}
-                  aria-invalid={Boolean(fieldErrors.city)}
+                  placeholder="At least 8 characters"
+                  value={password}
+                  aria-invalid={Boolean(fieldErrors.password)}
+                  aria-describedby={fieldErrors.password ? 'signup-password-err' : undefined}
                   onChange={(e) => {
-                    setCity(e.target.value);
-                    clearFieldError('city');
+                    setPassword(e.target.value);
+                    clearFieldError('password');
                   }}
                   disabled={authLoading}
+                  required
                 />
-                {fieldErrors.city && (
-                  <div className="field-error-text">{fieldErrors.city}</div>
-                )}
-              </div>
-
-              <div>
-                <label className="field-label" htmlFor="signup-diet">
-                  Dietary Preference
-                </label>
-                <select
-                  id="signup-diet"
-                  name="diet"
-                  className="text-input"
-                  value={diet}
-                  onChange={(e) => setDiet(e.target.value)}
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword((prev) => !prev)}
                   disabled={authLoading}
                 >
-                  <option value="veg">Veg</option>
-                  <option value="nonveg">Non-Veg</option>
-                  <option value="jain">Jain</option>
-                  <option value="eggetarian">Eggetarian</option>
-                </select>
+                  {showPassword ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
+                </button>
               </div>
-            </div>
-
-            <div className="form-row-2col">
-              <div>
-                <label className="field-label" htmlFor="signup-allergens">
-                  Allergens (comma-separated)
-                </label>
-                <input
-                  id="signup-allergens"
-                  name="allergens"
-                  type="text"
-                  maxLength={255}
-                  className="text-input"
-                  placeholder="e.g., peanut, dairy"
-                  value={allergensText}
-                  onChange={(e) => setAllergensText(e.target.value)}
-                  disabled={authLoading}
-                />
-              </div>
-
-              <div>
-                <label className="field-label" htmlFor="signup-budget">
-                  Default Food Budget (INR)
-                </label>
-                <input
-                  id="signup-budget"
-                  name="defaultBudget"
-                  type="number"
-                  min="1"
-                  max="100000"
-                  step="any"
-                  className="text-input"
-                  placeholder="e.g., 500"
-                  value={defaultBudget}
-                  aria-invalid={Boolean(fieldErrors.defaultBudget)}
-                  onChange={(e) => {
-                    setDefaultBudget(e.target.value);
-                    clearFieldError('defaultBudget');
-                  }}
-                  disabled={authLoading}
-                />
-                {fieldErrors.defaultBudget && (
-                  <div className="field-error-text">{fieldErrors.defaultBudget}</div>
-                )}
-              </div>
+              {fieldErrors.password && (
+                <div id="signup-password-err" className="field-error-text">
+                  {fieldErrors.password}
+                </div>
+              )}
             </div>
 
             <div>
-              <label className="field-label" htmlFor="signup-address">
-                Delivery Address (optional)
+              <label className="field-label" htmlFor="signup-confirm-password">
+                Confirm Password
               </label>
-              <input
-                id="signup-address"
-                name="deliveryAddress"
-                type="text"
-                autoComplete="street-address"
-                maxLength={300}
-                className="text-input"
-                placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
-                value={deliveryAddress}
-                aria-invalid={Boolean(fieldErrors.deliveryAddress)}
-                onChange={(e) => {
-                  setDeliveryAddress(e.target.value);
-                  clearFieldError('deliveryAddress');
-                }}
-                disabled={authLoading}
-              />
-              {fieldErrors.deliveryAddress && (
-                <div className="field-error-text">{fieldErrors.deliveryAddress}</div>
+              <div className="password-field-wrap">
+                <input
+                  id="signup-confirm-password"
+                  name="confirmPassword"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  maxLength={128}
+                  className="text-input"
+                  placeholder="Re-enter your password"
+                  value={confirmPassword}
+                  aria-invalid={Boolean(fieldErrors.confirmPassword)}
+                  aria-describedby={
+                    fieldErrors.confirmPassword ? 'signup-confirm-password-err' : undefined
+                  }
+                  onChange={(e) => {
+                    setConfirmPassword(e.target.value);
+                    clearFieldError('confirmPassword');
+                  }}
+                  disabled={authLoading}
+                  required
+                />
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                  onClick={() => setShowConfirmPassword((prev) => !prev)}
+                  disabled={authLoading}
+                >
+                  {showConfirmPassword ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
+                </button>
+              </div>
+              {fieldErrors.confirmPassword && (
+                <div id="signup-confirm-password-err" className="field-error-text">
+                  {fieldErrors.confirmPassword}
+                </div>
               )}
             </div>
 

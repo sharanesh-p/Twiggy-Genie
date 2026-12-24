@@ -19,7 +19,7 @@ from app.database.session import normalize_database_url  # noqa: E402
 from app.services.llm_provider import BaseLLMProvider, LLMMessage, LLMResponse, LLMToolCall  # noqa: E402
 from app.services.mcp_client import MCPToolDefinition  # noqa: E402
 from src.server import create_mcp_server  # noqa: E402
-from tests.test_ai_chat import ScriptedLLMProvider, open_wired_chat_client  # noqa: E402
+from tests.test_ai_chat import ScriptedLLMProvider, mint_auth_headers, open_wired_chat_client  # noqa: E402
 
 
 @pytest.fixture()
@@ -77,10 +77,10 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
 
     mock_llm = ScriptedLLMProvider(
         [
-            # Natural-language request -> get_restaurant_menu -> add_to_cart
+            # Natural-language request -> get_menu -> add_to_cart
             LLMResponse(
                 tool_calls=[
-                    LLMToolCall(id="e2e_menu", name="get_restaurant_menu", arguments={"restaurant_id": 2})
+                    LLMToolCall(id="e2e_menu", name="get_menu", arguments={"restaurant_id": 2})
                 ]
             ),
             step_ai_add,
@@ -104,6 +104,8 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        user_id, headers = await mint_auth_headers(api_client)
+        _other_id, other_headers = await mint_auth_headers(api_client)
         # 1-4: Load restaurants, select Dosa Darbar, load menu
         restaurants = (await api_client.get("/api/restaurants")).json()
         dosa = next(r for r in restaurants if r["name"] == "Dosa Darbar")
@@ -111,17 +113,17 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
         masala_dosa = next(i for i in menu if i["name"] == "Mysore Masala Dosa")
         vada_combo = next(i for i in menu if i["name"] == "Idli Vada Combo")
 
-        # 5-6: Add items via REST, change quantity, remove one item
-        cart_1 = (
-            await api_client.post(
-                "/api/cart/items",
-                json={"user_id": user_id, "menu_item_id": masala_dosa["id"], "quantity": 1},
-            )
-        ).json()
+        # 5-6: Add items via authenticated REST, change quantity, remove one item
+        await api_client.post(
+            "/api/cart/items",
+            json={"menu_item_id": masala_dosa["id"], "quantity": 1},
+            headers=headers,
+        )
         cart_2 = (
             await api_client.post(
                 "/api/cart/items",
-                json={"user_id": user_id, "menu_item_id": vada_combo["id"], "quantity": 1},
+                json={"menu_item_id": vada_combo["id"], "quantity": 1},
+                headers=headers,
             )
         ).json()
         dosa_cart_item_id = cart_2["items"][0]["id"]
@@ -129,27 +131,29 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
 
         await api_client.patch(
             f"/api/cart/items/{dosa_cart_item_id}",
-            json={"user_id": user_id, "quantity": 2},
+            json={"quantity": 2},
+            headers=headers,
         )
         await api_client.delete(
             f"/api/cart/items/{vada_cart_item_id}",
-            params={"user_id": user_id},
+            headers=headers,
         )
 
-        # 7-8: Natural-language AI request invokes real MCP tools
+        # 7-8: Natural-language AI request invokes real authenticated MCP tools
         chat_add = await api_client.post(
             "/api/chat",
-            json={"user_id": user_id, "message": "Also add a Madras Filter Coffee from Dosa Darbar"},
+            json={"message": "Also add a Madras Filter Coffee from Dosa Darbar"},
+            headers=headers,
         )
         assert chat_add.status_code == 200
         chat_add_data = chat_add.json()
         assert [t["tool_name"] for t in chat_add_data["tool_calls"]] == [
-            "get_restaurant_menu",
+            "get_menu",
             "add_to_cart",
         ]
 
         # 9: Retrieve live cart
-        live_cart = (await api_client.get(f"/api/cart/{user_id}")).json()
+        live_cart = (await api_client.get("/api/cart/me", headers=headers)).json()
         assert live_cart["item_count"] == 3
         expected_total = round(masala_dosa["price"] * 2 + 60.0, 2)
         assert live_cart["total_amount"] == expected_total
@@ -158,10 +162,10 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
         chat_order = await api_client.post(
             "/api/chat",
             json={
-                "user_id": user_id,
                 "session_id": chat_add_data["session_id"],
                 "message": "Place my order to 14 Residency Road, Bengaluru",
             },
+            headers=headers,
         )
         assert chat_order.status_code == 200
         assert chat_order.json()["requires_confirmation"] is True
@@ -172,10 +176,10 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
             "/api/chat/confirm",
             json={
                 "session_id": chat_add_data["session_id"],
-                "user_id": user_id,
                 "confirm": True,
                 "delivery_address": "14 Residency Road, Bengaluru",
             },
+            headers=headers,
         )
         assert confirm_resp.status_code == 200
         confirmed_order = confirm_resp.json()["order"]
@@ -183,7 +187,7 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
         assert confirmed_order["total_amount"] == expected_total
 
         # 13-15: Retrieve order from My Orders & order detail with ownership check
-        orders_list = (await api_client.get(f"/api/orders/user/{user_id}")).json()
+        orders_list = (await api_client.get("/api/orders/me", headers=headers)).json()
         assert len(orders_list) == 1
         assert orders_list[0]["id"] == confirmed_order["id"]
         assert orders_list[0]["total_amount"] == expected_total
@@ -191,12 +195,12 @@ async def test_complete_end_to_end_user_journey(test_db_engine, db_session: Sess
 
         detail_ok = await api_client.get(
             f"/api/orders/{confirmed_order['id']}",
-            params={"user_id": user_id},
+            headers=headers,
         )
         assert detail_ok.status_code == 200
         detail_forbidden = await api_client.get(
             f"/api/orders/{confirmed_order['id']}",
-            params={"user_id": "another-user"},
+            headers=other_headers,
         )
         assert detail_forbidden.status_code == 403
 
@@ -227,10 +231,12 @@ async def test_llm_provider_error_and_missing_session_handling(
             mcp_server_url="http://127.0.0.1:8001/mcp",
         ),
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         # LLM outage returns 502 without leaking secret
         fail_resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "u-fail", "message": "Hello"},
+            json={"message": "Hello"},
+            headers=headers,
         )
         assert fail_resp.status_code == 502
         assert "sk-secret-must-never-leak" not in fail_resp.text
@@ -238,12 +244,13 @@ async def test_llm_provider_error_and_missing_session_handling(
         # Missing/expired session returns 404 on both history and confirm endpoints
         missing_hist = await api_client.get(
             "/api/chat/sessions/sess_missing_999",
-            params={"user_id": "u-fail"},
+            headers=headers,
         )
         assert missing_hist.status_code == 404
 
         missing_confirm = await api_client.post(
             "/api/chat/confirm",
-            json={"session_id": "sess_missing_999", "user_id": "u-fail", "confirm": True},
+            json={"session_id": "sess_missing_999", "confirm": True},
+            headers=headers,
         )
         assert missing_confirm.status_code == 404

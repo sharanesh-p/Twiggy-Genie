@@ -1,11 +1,13 @@
 """Conversational AI, confirmation, health, and session history REST endpoints."""
 
 from fastapi import APIRouter, Depends, Path, Query
-from sqlalchemy.orm import Session  # noqa: F401
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.api.dependencies.auth import get_current_user
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import ConfigurationError, ForbiddenError, UnauthorizedError
 from app.database.session import SessionLocal
+from app.models.entities import User
 from app.schemas.chat import (
     ChatHealthResponse,
     ChatRequest,
@@ -21,6 +23,16 @@ from app.services.llm_provider import create_llm_provider, validate_llm_configur
 from app.services.mcp_client import MCPClient
 
 router = APIRouter(prefix="/chat", tags=["Chat & AI Assistant"])
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _extract_raw_bearer(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> str:
+    """Return the validated Bearer JWT string for request-scoped MCP forwarding."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise UnauthorizedError("Authentication required. Provide a Bearer token.")
+    return credentials.credentials
 
 
 def get_conversation_store(
@@ -61,19 +73,28 @@ def get_chat_orchestrator(
     summary="Send a natural-language chat message",
     description=(
         "Send a natural-language food-ordering request to Twiggy Genie. "
-        "Dynamically discovers and invokes Twiggy MCP tools and enforces explicit "
-        "order confirmation before placing orders."
+        "Dynamically discovers and invokes Twiggy MCP tools with request-scoped Bearer "
+        "authentication and enforces preview + explicit confirmation before placing orders."
     ),
     responses={
-        403: {"model": ErrorResponse, "description": "Session belongs to another user"},
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Session belongs to another user or user_id mismatch"},
         503: {"model": ErrorResponse, "description": "LLM not configured or MCP server unavailable"},
     },
 )
 async def chat_with_genie(
     payload: ChatRequest,
+    current_user: User = Depends(get_current_user),
+    auth_token: str = Depends(_extract_raw_bearer),
     orchestrator: ChatOrchestrator = Depends(get_chat_orchestrator),
 ) -> ChatResponse:
-    return await orchestrator.handle_chat(payload)
+    if payload.user_id is not None and payload.user_id.strip() != current_user.user_id:
+        raise ForbiddenError("Supplied user_id does not match authenticated user.")
+    return await orchestrator.handle_chat(
+        payload,
+        authenticated_user_id=current_user.user_id,
+        auth_token=auth_token,
+    )
 
 
 @router.post(
@@ -82,20 +103,29 @@ async def chat_with_genie(
     summary="Confirm or cancel a pending order",
     description=(
         "Explicitly approve or cancel a pending order summary. Validates that the live cart "
-        "has not changed since confirmation was requested and requires a valid delivery address."
+        "has not changed since preview was generated and forwards the real confirmation_id to MCP."
     ),
     responses={
         400: {"model": ErrorResponse, "description": "Missing pending order, empty cart, or invalid address"},
-        403: {"model": ErrorResponse, "description": "Session belongs to another user"},
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Session belongs to another user or user_id mismatch"},
         404: {"model": ErrorResponse, "description": "Session not found"},
         503: {"model": ErrorResponse, "description": "MCP server unavailable"},
     },
 )
 async def confirm_order(
     payload: ConfirmOrderRequest,
+    current_user: User = Depends(get_current_user),
+    auth_token: str = Depends(_extract_raw_bearer),
     orchestrator: ChatOrchestrator = Depends(get_chat_orchestrator),
 ) -> ConfirmOrderResponse:
-    return await orchestrator.confirm_pending_order(payload)
+    if payload.user_id is not None and payload.user_id.strip() != current_user.user_id:
+        raise ForbiddenError("Supplied user_id does not match authenticated user.")
+    return await orchestrator.confirm_pending_order(
+        payload,
+        authenticated_user_id=current_user.user_id,
+        auth_token=auth_token,
+    )
 
 
 @router.get(
@@ -140,13 +170,24 @@ async def chat_health(
     summary="Retrieve conversation history",
     description="Retrieve stored conversation turns and pending order state for an owned session.",
     responses={
-        403: {"model": ErrorResponse, "description": "Session belongs to another user"},
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Session belongs to another user or user_id mismatch"},
         404: {"model": ErrorResponse, "description": "Session not found"},
     },
 )
 def get_chat_session_history(
     session_id: str = Path(..., min_length=1, max_length=100, description="Conversation session ID"),
-    user_id: str = Query(..., min_length=1, max_length=100, description="Requesting user ID"),
+    user_id: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Deprecated optional field; must match authenticated JWT subject if provided",
+    ),
+    current_user: User = Depends(get_current_user),
     orchestrator: ChatOrchestrator = Depends(get_chat_orchestrator),
 ) -> SessionHistoryResponse:
-    return orchestrator.get_session_history(session_id=session_id, user_id=user_id)
+    if user_id is not None and user_id.strip() != current_user.user_id:
+        raise ForbiddenError("Supplied user_id does not match authenticated user.")
+    return orchestrator.get_session_history(
+        session_id=session_id,
+        user_id=current_user.user_id,
+    )

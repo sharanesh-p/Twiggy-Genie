@@ -1,22 +1,26 @@
-"""End-to-end tests for Twiggy MCP Server discovery, tools, and error handling over Streamable HTTP."""
+"""Comprehensive M3 tests for the 8 canonical Twiggy MCP tools over Streamable HTTP."""
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
+import httpx
+import jwt
 import pytest
 
-from tests.conftest import open_mcp_session
+from app.core.config import get_settings
+from tests.conftest import issue_eval_token, open_mcp_session
 
 EXPECTED_TOOLS = {
     "search_restaurants",
-    "get_restaurant_menu",
+    "get_menu",
     "add_to_cart",
-    "get_cart",
-    "update_cart_item",
-    "remove_cart_item",
+    "view_cart",
+    "preview_order",
     "place_order",
-    "get_order_status",
-    "get_user_orders",
+    "track_order",
+    "cancel_order",
 }
 
 
@@ -34,21 +38,23 @@ def _error_text(result: Any) -> str:
 
 
 @pytest.mark.anyio
-async def test_mcp_initialization_and_tool_discovery(isolated_backend_app) -> None:
+async def test_mcp_initialization_and_exact_eight_tool_discovery(isolated_backend_app) -> None:
     async with open_mcp_session(isolated_backend_app) as session:
         assert session.initialize_result.server_info.name == "Twiggy Genie MCP Server"
 
         tools_result = await session.list_tools()
         discovered_names = {tool.name for tool in tools_result.tools}
-        assert EXPECTED_TOOLS == discovered_names
+        assert discovered_names == EXPECTED_TOOLS
 
         for tool in tools_result.tools:
-            assert tool.description
+            assert tool.description and len(tool.description) > 15
             assert tool.input_schema["type"] == "object"
+            props = tool.input_schema.get("properties", {})
+            assert "user_id" not in props, f"Tool '{tool.name}' must not expose user_id in schema"
 
 
 @pytest.mark.anyio
-async def test_search_restaurants_and_get_menu(isolated_backend_app) -> None:
+async def test_search_restaurants_and_get_menu_public_discovery(isolated_backend_app) -> None:
     async with open_mcp_session(isolated_backend_app) as session:
         all_res = await session.call_tool("search_restaurants", {})
         assert not all_res.is_error
@@ -67,17 +73,27 @@ async def test_search_restaurants_and_get_menu(isolated_backend_app) -> None:
         assert dosa["name"] == "Dosa Darbar"
         assert "rating" in dosa and "delivery_time" in dosa and "is_available" in dosa
 
-        menu_res = await session.call_tool(
-            "get_restaurant_menu",
-            {"restaurant_id": dosa["restaurant_id"]},
-        )
+        menu_res = await session.call_tool("get_menu", {"restaurant_id": dosa["restaurant_id"]})
         assert not menu_res.is_error
         menu_data = _parse_tool_payload(menu_res)
         assert menu_data["restaurant"]["name"] == "Dosa Darbar"
         assert menu_data["menu_count"] >= 8
         first_item = menu_data["menu_items"][0]
-        for key in ("menu_item_id", "name", "description", "category", "price", "is_vegetarian", "is_available"):
+        for key in (
+            "menu_item_id",
+            "name",
+            "description",
+            "category",
+            "price",
+            "is_vegetarian",
+            "allergens",
+            "is_available",
+        ):
             assert key in first_item
+
+        bad_rest = await session.call_tool("get_menu", {"restaurant_id": 99999})
+        assert bad_rest.is_error
+        assert "not found" in _error_text(bad_rest).lower()
 
 
 @pytest.mark.anyio
@@ -104,32 +120,33 @@ async def test_mcp_food_search_relevance_and_no_unrelated_items(isolated_backend
 
 
 @pytest.mark.anyio
-async def test_full_cart_and_order_flow_via_mcp(isolated_backend_app) -> None:
-    user_id = "mcp-user-1"
-    async with open_mcp_session(isolated_backend_app) as session:
-        # Discover Spice Route Kitchen
+async def test_eval_token_full_mcp_flow_preview_place_track_and_cancel(isolated_backend_app) -> None:
+    token = await issue_eval_token(isolated_backend_app, diet="eggetarian", city="Bengaluru", budget=800)
+
+    async with open_mcp_session(isolated_backend_app, auth_token=token) as session:
+        # 1. Search restaurant & menu
         rest_res = await session.call_tool("search_restaurants", {"search": "Spice Route"})
         spice = _parse_tool_payload(rest_res)["restaurants"][0]
-
-        menu_res = await session.call_tool(
-            "get_restaurant_menu",
-            {"restaurant_id": spice["restaurant_id"]},
-        )
-        avail_items = [
-            i for i in _parse_tool_payload(menu_res)["menu_items"] if i["is_available"]
-        ]
+        menu_res = await session.call_tool("get_menu", {"restaurant_id": spice["restaurant_id"]})
+        avail_items = [i for i in _parse_tool_payload(menu_res)["menu_items"] if i["is_available"]]
         item_a, item_b = avail_items[0], avail_items[1]
 
-        # Empty cart initially
-        empty_cart_res = await session.call_tool("get_cart", {"user_id": user_id})
-        assert not empty_cart_res.is_error
-        assert _parse_tool_payload(empty_cart_res)["cart"]["items"] == []
+        # 2. Empty cart
+        empty_cart = _parse_tool_payload(await session.call_tool("view_cart", {}))["cart"]
+        assert empty_cart["items"] == []
 
-        # Add items
+        # 3. Preview on empty cart fails
+        empty_preview = await session.call_tool(
+            "preview_order",
+            {"delivery_address": "221B Indiranagar 100ft Road, Bengaluru"},
+        )
+        assert empty_preview.is_error
+        assert "empty" in _error_text(empty_preview).lower()
+
+        # 4. Add items & view cart
         add_1 = await session.call_tool(
             "add_to_cart",
             {
-                "user_id": user_id,
                 "restaurant_id": spice["restaurant_id"],
                 "menu_item_id": item_a["menu_item_id"],
                 "quantity": 2,
@@ -139,91 +156,140 @@ async def test_full_cart_and_order_flow_via_mcp(isolated_backend_app) -> None:
         add_2 = await session.call_tool(
             "add_to_cart",
             {
-                "user_id": user_id,
                 "restaurant_id": spice["restaurant_id"],
                 "menu_item_id": item_b["menu_item_id"],
                 "quantity": 1,
             },
         )
         assert not add_2.is_error
-        cart = _parse_tool_payload(add_2)["cart"]
-        assert len(cart["items"]) == 2
-        cart_item_b_id = cart["items"][1]["id"]
+        cart = _parse_tool_payload(await session.call_tool("view_cart", {}))["cart"]
+        assert cart["item_count"] == 3
+        expected_total = round(item_a["price"] * 2 + item_b["price"] * 1, 2)
+        assert cart["total_amount"] == expected_total
 
-        # Update quantity
-        upd = await session.call_tool(
-            "update_cart_item",
-            {"user_id": user_id, "cart_item_id": cart_item_b_id, "quantity": 3},
+        # 5. Invented confirmation_id is rejected
+        fake_place = await session.call_tool(
+            "place_order",
+            {"confirmation_id": "conf_invented_by_llm_999"},
         )
-        assert not upd.is_error
-        upd_cart = _parse_tool_payload(upd)["cart"]
-        assert upd_cart["total_amount"] == round(item_a["price"] * 2 + item_b["price"] * 3, 2)
+        assert fake_place.is_error
+        assert "invalid" in _error_text(fake_place).lower()
 
-        # Remove second item
-        rem = await session.call_tool(
-            "remove_cart_item",
-            {"user_id": user_id, "cart_item_id": cart_item_b_id},
+        # 6. Real preview_order generates backend confirmation_id
+        prev_res = await session.call_tool(
+            "preview_order",
+            {"delivery_address": "221B Indiranagar 100ft Road, Bengaluru"},
         )
-        assert not rem.is_error
-        rem_cart = _parse_tool_payload(rem)["cart"]
-        assert len(rem_cart["items"]) == 1
-        assert rem_cart["total_amount"] == round(item_a["price"] * 2, 2)
+        assert not prev_res.is_error
+        prev_data = _parse_tool_payload(prev_res)
+        conf_id = prev_data["confirmation_id"]
+        assert conf_id and prev_data["preview"]["total_amount"] == expected_total
 
-        # Place order
-        order_res = await session.call_tool(
+        # 7. Place order using real confirmation_id
+        place_res = await session.call_tool(
             "place_order",
             {
-                "user_id": user_id,
+                "confirmation_id": conf_id,
                 "delivery_address": "221B Indiranagar 100ft Road, Bengaluru",
             },
         )
-        assert not order_res.is_error
-        order = _parse_tool_payload(order_res)["order"]
+        assert not place_res.is_error
+        order = _parse_tool_payload(place_res)["order"]
         assert order["order_status"] == "PLACED"
-        assert order["total_amount"] == round(item_a["price"] * 2, 2)
+        assert order["total_amount"] == expected_total
 
-        # Cart cleared after order placement
-        cart_after = _parse_tool_payload(
-            await session.call_tool("get_cart", {"user_id": user_id})
-        )["cart"]
+        # 8. Reusing the same confirmation_id is rejected (no duplicate order)
+        dup_res = await session.call_tool("place_order", {"confirmation_id": conf_id})
+        assert dup_res.is_error
+        assert "already been used" in _error_text(dup_res).lower()
+
+        # 9. Cart cleared after placement
+        cart_after = _parse_tool_payload(await session.call_tool("view_cart", {}))["cart"]
         assert cart_after["items"] == []
 
-        # Order status retrieval
-        status_res = await session.call_tool(
-            "get_order_status",
-            {"order_id": order["id"], "user_id": user_id},
-        )
-        assert not status_res.is_error
-        assert _parse_tool_payload(status_res)["order"]["id"] == order["id"]
+        # 10. Track order returns full status and history
+        track_res = await session.call_tool("track_order", {"order_id": order["id"]})
+        assert not track_res.is_error
+        tracked = _parse_tool_payload(track_res)["order"]
+        assert tracked["id"] == order["id"]
+        assert tracked["order_status"] == "PLACED"
+        assert len(tracked["status_history"]) >= 1
 
-        # Order history retrieval
-        hist_res = await session.call_tool("get_user_orders", {"user_id": user_id})
-        assert not hist_res.is_error
-        hist = _parse_tool_payload(hist_res)
-        assert hist["count"] == 1
-        assert hist["orders"][0]["id"] == order["id"]
+        # 11. Cancel eligible order succeeds
+        cancel_res = await session.call_tool(
+            "cancel_order",
+            {"order_id": order["id"], "note": "Changed my mind"},
+        )
+        assert not cancel_res.is_error
+        cancelled = _parse_tool_payload(cancel_res)["order"]
+        assert cancelled["order_status"] == "CANCELLED"
+
+        # 12. Cancelling an already-cancelled order is rejected
+        cancel_again = await session.call_tool("cancel_order", {"order_id": order["id"]})
+        assert cancel_again.is_error
 
 
 @pytest.mark.anyio
-async def test_mcp_error_handling_invalid_unavailable_and_ownership(isolated_backend_app) -> None:
+async def test_mcp_auth_errors_missing_malformed_invalid_and_expired_tokens(isolated_backend_app) -> None:
+    # Missing Authorization header
     async with open_mcp_session(isolated_backend_app) as session:
-        # Invalid restaurant ID
-        bad_rest = await session.call_tool("get_restaurant_menu", {"restaurant_id": 99999})
-        assert bad_rest.is_error
-        assert "not found" in _error_text(bad_rest).lower()
+        for tool_name, args in (
+            ("view_cart", {}),
+            ("add_to_cart", {"menu_item_id": 1, "quantity": 1}),
+            ("preview_order", {"delivery_address": "12 MG Road, Bengaluru"}),
+            ("place_order", {"confirmation_id": "conf_dummy_12345"}),
+            ("track_order", {"order_id": 1}),
+            ("cancel_order", {"order_id": 1}),
+        ):
+            res = await session.call_tool(tool_name, args)
+            assert res.is_error, f"Expected auth failure for {tool_name}"
+            assert "authentication" in _error_text(res).lower()
 
-        # Unavailable restaurant & unavailable item
+    # Malformed Authorization header
+    async with open_mcp_session(
+        isolated_backend_app,
+        authorization_header="Basic dXNlcjpwYXNz",
+    ) as session:
+        res = await session.call_tool("view_cart", {})
+        assert res.is_error
+        assert "bearer" in _error_text(res).lower()
+
+    # Invalid JWT signature
+    async with open_mcp_session(isolated_backend_app, auth_token="not.a.valid.jwt") as session:
+        res = await session.call_tool("view_cart", {})
+        assert res.is_error
+
+    # Expired JWT token
+    from app.services.auth_service import create_access_token
+
+    expired = create_access_token(
+        "usr_expired",
+        expires_delta=timedelta(minutes=-10),
+    )
+    async with open_mcp_session(isolated_backend_app, auth_token=expired) as session:
+        res = await session.call_tool("view_cart", {})
+        assert res.is_error
+        assert "expired" in _error_text(res).lower()
+
+
+@pytest.mark.anyio
+async def test_mcp_cross_user_ownership_changed_cart_and_concurrent_isolation(isolated_backend_app) -> None:
+    token_a = await issue_eval_token(isolated_backend_app, diet="veg", city="Bengaluru")
+    token_b = await issue_eval_token(isolated_backend_app, diet="nonveg", city="Chennai")
+
+    async with open_mcp_session(isolated_backend_app, auth_token=token_a) as session_a:
         all_restaurants = _parse_tool_payload(
-            await session.call_tool("search_restaurants", {})
+            await session_a.call_tool("search_restaurants", {})
         )["restaurants"]
         closed_rest = next(r for r in all_restaurants if not r["is_available"])
         closed_menu = _parse_tool_payload(
-            await session.call_tool("get_restaurant_menu", {"restaurant_id": closed_rest["restaurant_id"]})
+            await session_a.call_tool("get_menu", {"restaurant_id": closed_rest["restaurant_id"]})
         )["menu_items"]
-        add_closed = await session.call_tool(
+
+        # Closed restaurant rejected
+        add_closed = await session_a.call_tool(
             "add_to_cart",
             {
-                "user_id": "err-user",
                 "restaurant_id": closed_rest["restaurant_id"],
                 "menu_item_id": closed_menu[0]["menu_item_id"],
                 "quantity": 1,
@@ -234,44 +300,34 @@ async def test_mcp_error_handling_invalid_unavailable_and_ownership(isolated_bac
 
         spice = next(r for r in all_restaurants if r["name"] == "Spice Route Kitchen")
         spice_menu = _parse_tool_payload(
-            await session.call_tool("get_restaurant_menu", {"restaurant_id": spice["restaurant_id"]})
+            await session_a.call_tool("get_menu", {"restaurant_id": spice["restaurant_id"]})
         )["menu_items"]
         unavail_item = next(i for i in spice_menu if not i["is_available"])
         avail_item = next(i for i in spice_menu if i["is_available"])
 
-        add_unavail_item = await session.call_tool(
+        # Unavailable dish rejected
+        add_unavail = await session_a.call_tool(
             "add_to_cart",
-            {
-                "user_id": "err-user",
-                "restaurant_id": spice["restaurant_id"],
-                "menu_item_id": unavail_item["menu_item_id"],
-                "quantity": 1,
-            },
+            {"menu_item_id": unavail_item["menu_item_id"], "quantity": 1},
         )
-        assert add_unavail_item.is_error
-        assert "unavailable" in _error_text(add_unavail_item).lower()
+        assert add_unavail.is_error
+        assert "unavailable" in _error_text(add_unavail).lower()
 
-        # Invalid quantity (<= 0)
-        bad_qty = await session.call_tool(
+        # Invalid quantity (<= 0) rejected
+        bad_qty = await session_a.call_tool(
             "add_to_cart",
-            {
-                "user_id": "err-user",
-                "restaurant_id": spice["restaurant_id"],
-                "menu_item_id": avail_item["menu_item_id"],
-                "quantity": 0,
-            },
+            {"menu_item_id": avail_item["menu_item_id"], "quantity": 0},
         )
         assert bad_qty.is_error
 
-        # Mismatched restaurant_id and menu_item_id
+        # Mismatched restaurant_id and menu_item_id rejected
         dosa = next(r for r in all_restaurants if r["name"] == "Dosa Darbar")
         dosa_menu = _parse_tool_payload(
-            await session.call_tool("get_restaurant_menu", {"restaurant_id": dosa["restaurant_id"]})
+            await session_a.call_tool("get_menu", {"restaurant_id": dosa["restaurant_id"]})
         )["menu_items"]
-        mismatch = await session.call_tool(
+        mismatch = await session_a.call_tool(
             "add_to_cart",
             {
-                "user_id": "err-user",
                 "restaurant_id": spice["restaurant_id"],
                 "menu_item_id": dosa_menu[0]["menu_item_id"],
                 "quantity": 1,
@@ -280,23 +336,21 @@ async def test_mcp_error_handling_invalid_unavailable_and_ownership(isolated_bac
         assert mismatch.is_error
         assert "does not belong" in _error_text(mismatch).lower()
 
-        # Cross-restaurant cart conflict & cross-user cart/order ownership enforcement
-        ok_add = await session.call_tool(
+        # User A adds item, previews, then mutates cart -> old confirmation_id rejected
+        ok_add = await session_a.call_tool(
             "add_to_cart",
             {
-                "user_id": "owner-mcp",
                 "restaurant_id": spice["restaurant_id"],
                 "menu_item_id": avail_item["menu_item_id"],
                 "quantity": 1,
             },
         )
         assert not ok_add.is_error
-        cart_item_id = _parse_tool_payload(ok_add)["cart"]["items"][0]["id"]
 
-        mix_err = await session.call_tool(
+        # Mixed-restaurant conflict rejected
+        mix_err = await session_a.call_tool(
             "add_to_cart",
             {
-                "user_id": "owner-mcp",
                 "restaurant_id": dosa["restaurant_id"],
                 "menu_item_id": dosa_menu[0]["menu_item_id"],
                 "quantity": 1,
@@ -305,30 +359,79 @@ async def test_mcp_error_handling_invalid_unavailable_and_ownership(isolated_bac
         assert mix_err.is_error
         assert "another restaurant" in _error_text(mix_err).lower()
 
-        cross_cart_upd = await session.call_tool(
-            "update_cart_item",
-            {"user_id": "intruder-mcp", "cart_item_id": cart_item_id, "quantity": 2},
-        )
-        assert cross_cart_upd.is_error
-        assert "does not belong" in _error_text(cross_cart_upd).lower()
-
-        cross_cart_del = await session.call_tool(
-            "remove_cart_item",
-            {"user_id": "intruder-mcp", "cart_item_id": cart_item_id},
-        )
-        assert cross_cart_del.is_error
-        assert "does not belong" in _error_text(cross_cart_del).lower()
-
-        placed = _parse_tool_payload(
-            await session.call_tool(
-                "place_order",
-                {"user_id": "owner-mcp", "delivery_address": "88 Residency Road, Bengaluru"},
+        stale_preview = _parse_tool_payload(
+            await session_a.call_tool(
+                "preview_order",
+                {"delivery_address": "88 Residency Road, Bengaluru"},
             )
+        )["confirmation_id"]
+
+        # Modify cart after preview -> invalidates stale_preview
+        await session_a.call_tool(
+            "add_to_cart",
+            {"menu_item_id": avail_item["menu_item_id"], "quantity": 1},
+        )
+        stale_place = await session_a.call_tool("place_order", {"confirmation_id": stale_preview})
+        assert stale_place.is_error
+        assert "changed" in _error_text(stale_place).lower()
+
+        # Fresh preview succeeds and places User A's order
+        fresh_preview = _parse_tool_payload(
+            await session_a.call_tool(
+                "preview_order",
+                {"delivery_address": "88 Residency Road, Bengaluru"},
+            )
+        )["confirmation_id"]
+        order_a = _parse_tool_payload(
+            await session_a.call_tool("place_order", {"confirmation_id": fresh_preview})
         )["order"]
 
-        cross_order = await session.call_tool(
-            "get_order_status",
-            {"order_id": placed["id"], "user_id": "intruder-mcp"},
+        # User B tries to use User A's order ID / preview / cart concurrently
+        async with open_mcp_session(isolated_backend_app, auth_token=token_b) as session_b:
+            cart_b = _parse_tool_payload(await session_b.call_tool("view_cart", {}))["cart"]
+            assert cart_b["items"] == []
+
+            cross_track = await session_b.call_tool("track_order", {"order_id": order_a["id"]})
+            assert cross_track.is_error
+            assert "does not belong" in _error_text(cross_track).lower()
+
+            cross_cancel = await session_b.call_tool("cancel_order", {"order_id": order_a["id"]})
+            assert cross_cancel.is_error
+            assert "does not belong" in _error_text(cross_cancel).lower()
+
+            # Cross-user preview reuse rejected
+            await session_b.call_tool(
+                "add_to_cart",
+                {"menu_item_id": dosa_menu[0]["menu_item_id"], "quantity": 1},
+            )
+            cross_place = await session_b.call_tool("place_order", {"confirmation_id": fresh_preview})
+            assert cross_place.is_error
+
+    # Verify concurrent requests with separate tokens never leak tokens across sessions
+    async def _add_and_read(tok: str, item_id: int) -> dict[str, Any]:
+        async with open_mcp_session(isolated_backend_app, auth_token=tok) as sess:
+            await sess.call_tool("add_to_cart", {"menu_item_id": item_id, "quantity": 1})
+            return _parse_tool_payload(await sess.call_tool("view_cart", {}))["cart"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=isolated_backend_app),
+        base_url="http://test-backend",
+    ) as client:
+        dosa_id = (await client.get("/api/restaurants", params={"search": "Dosa Darbar"})).json()[0]["id"]
+        dosa_item_id = next(
+            i["id"] for i in (await client.get(f"/api/restaurants/{dosa_id}/menu")).json() if i["is_available"]
         )
-        assert cross_order.is_error
-        assert "does not belong" in _error_text(cross_order).lower()
+        spice_id = (await client.get("/api/restaurants", params={"search": "Spice Route"})).json()[0]["id"]
+        spice_item_id = next(
+            i["id"] for i in (await client.get(f"/api/restaurants/{spice_id}/menu")).json() if i["is_available"]
+        )
+
+    tok_c = await issue_eval_token(isolated_backend_app, diet="veg")
+    tok_d = await issue_eval_token(isolated_backend_app, diet="nonveg")
+    cart_c, cart_d = await asyncio.gather(
+        _add_and_read(tok_c, dosa_item_id),
+        _add_and_read(tok_d, spice_item_id),
+    )
+    assert cart_c["user_id"] != cart_d["user_id"]
+    assert cart_c["restaurant_id"] == dosa_id
+    assert cart_d["restaurant_id"] == spice_id

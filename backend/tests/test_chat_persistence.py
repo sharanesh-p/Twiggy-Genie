@@ -22,7 +22,7 @@ from app.services.conversation_store import (  # noqa: E402
     PendingOrderConfirmation,
 )
 from app.services.llm_provider import GeminiLLMProvider, LLMResponse  # noqa: E402
-from tests.test_ai_chat import ScriptedLLMProvider, open_wired_chat_client  # noqa: E402
+from tests.test_ai_chat import ScriptedLLMProvider, mint_auth_headers, open_wired_chat_client  # noqa: E402
 
 
 @pytest.fixture()
@@ -134,18 +134,22 @@ async def test_pending_confirmation_and_history_survive_restart_and_cart_change_
         db_session,
         llm_factory=lambda _s: provider_1,
     ) as (api_client_1, _store_1):
+        user_id, headers = await mint_auth_headers(api_client_1)
+        _intruder_id, intruder_headers = await mint_auth_headers(api_client_1)
         menu = (await api_client_1.get("/api/restaurants/2/menu")).json()
         item_a = next(i for i in menu if i["is_available"])
         item_b = [i for i in menu if i["is_available"] and i["id"] != item_a["id"]][0]
 
         await api_client_1.post(
             "/api/cart/items",
-            json={"user_id": user_id, "menu_item_id": item_a["id"], "quantity": 1},
+            json={"menu_item_id": item_a["id"], "quantity": 1},
+            headers=headers,
         )
 
         chat_resp = await api_client_1.post(
             "/api/chat",
-            json={"user_id": user_id, "message": "Place my order to 100 Indiranagar, Bengaluru"},
+            json={"message": "Place my order to 100 Indiranagar, Bengaluru"},
+            headers=headers,
         )
         assert chat_resp.status_code == 200
         chat_data = chat_resp.json()
@@ -180,7 +184,7 @@ async def test_pending_confirmation_and_history_survive_restart_and_cart_change_
         # 1. History & pending confirmation survived restart
         hist_resp = await api_client_2.get(
             f"/api/chat/sessions/{session_id}",
-            params={"user_id": user_id},
+            headers=headers,
         )
         assert hist_resp.status_code == 200
         hist = hist_resp.json()
@@ -191,18 +195,20 @@ async def test_pending_confirmation_and_history_survive_restart_and_cart_change_
         # 2. Another user cannot access the persisted session
         forbidden_resp = await api_client_2.get(
             f"/api/chat/sessions/{session_id}",
-            params={"user_id": "intruder-user"},
+            headers=intruder_headers,
         )
         assert forbidden_resp.status_code == 403
 
         # 3. Changing cart after restart invalidates earlier confirmation
         await api_client_2.post(
             "/api/cart/items",
-            json={"user_id": user_id, "menu_item_id": item_b["id"], "quantity": 1},
+            json={"menu_item_id": item_b["id"], "quantity": 1},
+            headers=headers,
         )
         stale_confirm = await api_client_2.post(
             "/api/chat/confirm",
-            json={"session_id": session_id, "user_id": user_id, "confirm": True},
+            json={"session_id": session_id, "confirm": True},
+            headers=headers,
         )
         assert stale_confirm.status_code == 200
         assert stale_confirm.json()["confirmed"] is False
@@ -212,7 +218,8 @@ async def test_pending_confirmation_and_history_survive_restart_and_cart_change_
         # 4. Valid confirmation of updated cart creates real order & clears pending state
         ok_confirm = await api_client_2.post(
             "/api/chat/confirm",
-            json={"session_id": session_id, "user_id": user_id, "confirm": True},
+            json={"session_id": session_id, "confirm": True},
+            headers=headers,
         )
         assert ok_confirm.status_code == 200
         ok_data = ok_confirm.json()
@@ -223,7 +230,8 @@ async def test_pending_confirmation_and_history_survive_restart_and_cart_change_
         # 5. Follow-up chat sees persisted history after restart
         follow_up = await api_client_2.post(
             "/api/chat",
-            json={"user_id": user_id, "session_id": session_id, "message": "Thanks!"},
+            json={"session_id": session_id, "message": "Thanks!"},
+            headers=headers,
         )
         assert follow_up.status_code == 200
         assert follow_up.json()["requires_confirmation"] is False

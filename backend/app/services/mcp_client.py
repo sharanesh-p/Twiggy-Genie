@@ -48,15 +48,26 @@ class MCPClient:
         self.timeout = timeout
         self._http_client_factory = http_client_factory
 
-    def _create_http_client(self) -> httpx2.AsyncClient:
+    def _create_http_client(self, auth_token: str | None = None) -> httpx2.AsyncClient:
+        headers: dict[str, str] = {}
+        if auth_token:
+            cleaned = auth_token.strip()
+            if cleaned:
+                headers["Authorization"] = f"Bearer {cleaned}"
         if self._http_client_factory is not None:
-            return self._http_client_factory()
-        return httpx2.AsyncClient(timeout=httpx2.Timeout(self.timeout))
+            client = self._http_client_factory()
+            if headers:
+                client.headers.update(headers)
+            return client
+        return httpx2.AsyncClient(
+            timeout=httpx2.Timeout(self.timeout),
+            headers=headers,
+        )
 
-    async def list_tools(self) -> list[MCPToolDefinition]:
+    async def list_tools(self, *, auth_token: str | None = None) -> list[MCPToolDefinition]:
         """Connect to the MCP server over Streamable HTTP and discover available tools."""
         try:
-            async with self._create_http_client() as http_client:
+            async with self._create_http_client(auth_token=auth_token) as http_client:
                 async with streamable_http_client(
                     self.server_url,
                     http_client=http_client,
@@ -87,10 +98,16 @@ class MCPClient:
         self,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        auth_token: str | None = None,
     ) -> MCPToolCallResult:
-        """Invoke a discovered MCP tool over Streamable HTTP and return structured results."""
+        """Invoke a discovered MCP tool over Streamable HTTP and return structured results.
+
+        If auth_token is supplied, it is attached strictly to the request-scoped HTTP
+        client's Authorization header and is never logged or persisted globally.
+        """
         try:
-            async with self._create_http_client() as http_client:
+            async with self._create_http_client(auth_token=auth_token) as http_client:
                 async with streamable_http_client(
                     self.server_url,
                     http_client=http_client,

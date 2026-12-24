@@ -78,8 +78,41 @@ def isolated_backend_app(tmp_path: Path) -> Generator[object, None, None]:
     engine.dispose()
 
 
+async def issue_eval_token(
+    isolated_backend_app,
+    *,
+    diet: str = "veg",
+    allergens: list[str] | None = None,
+    city: str = "Bengaluru",
+    budget: float = 500,
+) -> str:
+    """Create a fresh evaluation user via POST /api/eval/token and return its exact Bearer JWT."""
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=isolated_backend_app),
+        base_url="http://test-backend",
+    ) as client:
+        resp = await client.post(
+            "/api/eval/token",
+            json={
+                "diet": diet,
+                "allergens": allergens or [],
+                "city": city,
+                "budget": budget,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert list(body.keys()) == ["token"]
+        return str(body["token"])
+
+
 @asynccontextmanager
-async def open_mcp_session(isolated_backend_app) -> AsyncGenerator[ClientSession, None]:
+async def open_mcp_session(
+    isolated_backend_app,
+    *,
+    auth_token: str | None = None,
+    authorization_header: str | None = None,
+) -> AsyncGenerator[ClientSession, None]:
     """Create an MCPServer backed by the isolated FastAPI app and connect via Streamable HTTP."""
     backend_client = TwiggyBackendClient(
         base_url="http://test-backend",
@@ -91,11 +124,17 @@ async def open_mcp_session(isolated_backend_app) -> AsyncGenerator[ClientSession
         host="127.0.0.1",
     )
 
+    headers = {"Host": "127.0.0.1:8001"}
+    if authorization_header is not None:
+        headers["Authorization"] = authorization_header
+    elif auth_token is not None:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
     async with starlette_app.router.lifespan_context(starlette_app):
         async with httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=starlette_app),
             base_url="http://127.0.0.1:8001",
-            headers={"Host": "127.0.0.1:8001"},
+            headers=headers,
         ) as http_client:
             async with streamable_http_client(
                 "http://127.0.0.1:8001/mcp",

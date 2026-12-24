@@ -16,7 +16,11 @@ def _clean_non_empty(value: str, field_name: str) -> str:
 class ChatRequest(BaseModel):
     """Natural-language message request to the Twiggy Genie assistant."""
 
-    user_id: str = Field(..., min_length=1, max_length=100, description="User or session owner identifier")
+    user_id: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Deprecated optional field; must match authenticated JWT subject if provided",
+    )
     message: str = Field(..., min_length=1, max_length=2000, description="User natural-language message")
     session_id: str | None = Field(default=None, max_length=100, description="Optional conversation session ID")
     delivery_address: str | None = Field(
@@ -31,8 +35,11 @@ class ChatRequest(BaseModel):
 
     @field_validator("user_id")
     @classmethod
-    def check_user_id(cls, value: str) -> str:
-        return _clean_non_empty(value, "user_id")
+    def check_user_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("message")
     @classmethod
@@ -104,7 +111,11 @@ class ConfirmOrderRequest(BaseModel):
     """Explicit confirmation or cancellation request for a pending order."""
 
     session_id: str = Field(..., min_length=1, max_length=100, description="Conversation session ID")
-    user_id: str = Field(..., min_length=1, max_length=100, description="User identifier owning the session")
+    user_id: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Deprecated optional field; must match authenticated JWT subject if provided",
+    )
     confirm: bool = Field(..., description="True to confirm and place the order; False to cancel confirmation")
     delivery_address: str | None = Field(
         default=None,
@@ -119,8 +130,11 @@ class ConfirmOrderRequest(BaseModel):
 
     @field_validator("user_id")
     @classmethod
-    def check_user_id(cls, value: str) -> str:
-        return _clean_non_empty(value, "user_id")
+    def check_user_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("delivery_address")
     @classmethod

@@ -73,6 +73,25 @@ def _last_tool_json(messages: list[LLMMessage]) -> dict[str, Any]:
     return {}
 
 
+async def mint_auth_headers(
+    api_client: httpx.AsyncClient,
+    *,
+    diet: str = "veg",
+    city: str = "Bengaluru",
+) -> tuple[str, dict[str, str]]:
+    """Issue a real evaluation JWT via POST /api/eval/token and return (user_id, auth_headers)."""
+    resp = await api_client.post(
+        "/api/eval/token",
+        json={"diet": diet, "allergens": [], "city": city, "budget": 1000},
+    )
+    assert resp.status_code == 200, resp.text
+    token = resp.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    me = await api_client.get("/api/users/me", headers=headers)
+    assert me.status_code == 200, me.text
+    return me.json()["user_id"], headers
+
+
 @asynccontextmanager
 async def open_wired_chat_client(
     test_db_engine,
@@ -230,12 +249,15 @@ async def test_chat_missing_api_key_returns_503_and_health_reports_mcp(
         assert health["status"] == "degraded"
         assert health["llm_configured"] is False
         assert health["mcp_connected"] is True
-        assert len(health["discovered_tools"]) == 9
+        assert len(health["discovered_tools"]) == 8
         assert "search_restaurants" in health["discovered_tools"]
+        assert "preview_order" in health["discovered_tools"]
 
+        user_id, headers = await mint_auth_headers(api_client)
         chat_resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "u1", "message": "Find South Indian food"},
+            json={"user_id": user_id, "message": "Find South Indian food"},
+            headers=headers,
         )
         assert chat_resp.status_code == 503
         assert "LLM_API_KEY" in chat_resp.json()["detail"]
@@ -246,13 +268,13 @@ async def test_natural_language_search_menu_multi_tool_cart_and_update(
     test_db_engine,
     db_session: Session,
 ) -> None:
-    # Single turn with multiple MCP tool calls: search_restaurants -> get_restaurant_menu -> add_to_cart
+    # Single turn with multiple canonical MCP tool calls: search_restaurants -> get_menu -> add_to_cart
     def step_get_menu(msgs: list[LLMMessage], _tools: list[MCPToolDefinition]) -> LLMResponse:
         search_data = _last_tool_json(msgs)
         dosa_id = search_data["restaurants"][0]["restaurant_id"]
         return LLMResponse(
             tool_calls=[
-                LLMToolCall(id="tc2", name="get_restaurant_menu", arguments={"restaurant_id": dosa_id})
+                LLMToolCall(id="tc2", name="get_menu", arguments={"restaurant_id": dosa_id})
             ]
         )
 
@@ -268,7 +290,7 @@ async def test_natural_language_search_menu_multi_tool_cart_and_update(
                     id="tc3",
                     name="add_to_cart",
                     arguments={
-                        "user_id": "spoofed-other-user",  # Orchestrator must overwrite with session user_id!
+                        "user_id": "spoofed-other-user",  # Orchestrator strips user_id; JWT governs identity
                         "restaurant_id": rest_id,
                         "menu_item_id": masala_dosa["menu_item_id"],
                         "quantity": 2,
@@ -286,15 +308,15 @@ async def test_natural_language_search_menu_multi_tool_cart_and_update(
             )
         )
 
-    def step_update_cart(msgs: list[LLMMessage], _tools: list[MCPToolDefinition]) -> LLMResponse:
+    def step_add_more(msgs: list[LLMMessage], _tools: list[MCPToolDefinition]) -> LLMResponse:
         cart_data = _last_tool_json(msgs)["cart"]
-        cart_item_id = cart_data["items"][0]["id"]
+        item_id = cart_data["items"][0]["menu_item_id"]
         return LLMResponse(
             tool_calls=[
                 LLMToolCall(
                     id="tc5",
-                    name="update_cart_item",
-                    arguments={"user_id": "u-nl", "cart_item_id": cart_item_id, "quantity": 3},
+                    name="add_to_cart",
+                    arguments={"menu_item_id": item_id, "quantity": 1},
                 )
             ]
         )
@@ -320,13 +342,13 @@ async def test_natural_language_search_menu_multi_tool_cart_and_update(
             step_get_menu,
             step_add_to_cart,
             step_final_add_reply,
-            # Turn 2: get_cart -> update_cart_item
+            # Turn 2: view_cart -> add_to_cart (+1)
             LLMResponse(
                 tool_calls=[
-                    LLMToolCall(id="tc4", name="get_cart", arguments={"user_id": "u-nl"})
+                    LLMToolCall(id="tc4", name="view_cart", arguments={})
                 ]
             ),
-            step_update_cart,
+            step_add_more,
             step_final_update_reply,
         ]
     )
@@ -336,42 +358,45 @@ async def test_natural_language_search_menu_multi_tool_cart_and_update(
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        user_id, headers = await mint_auth_headers(api_client)
         turn1 = await api_client.post(
             "/api/chat",
-            json={"user_id": "u-nl", "message": "Find South Indian food and add 2 Mysore Masala Dosas"},
+            json={"message": "Find South Indian food and add 2 Mysore Masala Dosas"},
+            headers=headers,
         )
         assert turn1.status_code == 200
         body1 = turn1.json()
         assert [t["tool_name"] for t in body1["tool_calls"]] == [
             "search_restaurants",
-            "get_restaurant_menu",
+            "get_menu",
             "add_to_cart",
         ]
-        # Verify user_id spoofing by LLM was neutralized
-        assert body1["tool_calls"][2]["arguments"]["user_id"] == "u-nl"
+        # Verify user_id spoofing by LLM was stripped before MCP execution
+        assert "user_id" not in body1["tool_calls"][2]["arguments"]
         assert "280.0" in body1["reply"]
 
-        # Verify actual DB cart was mutated via REST API
-        rest_cart = (await api_client.get("/api/cart/u-nl")).json()
+        # Verify actual DB cart was mutated via authenticated REST API
+        rest_cart = (await api_client.get("/api/cart/me", headers=headers)).json()
+        assert rest_cart["user_id"] == user_id
         assert rest_cart["item_count"] == 2
         assert rest_cart["total_amount"] == 280.0
 
-        # Turn 2: quantity update in same session
+        # Turn 2: add another dosa in same session
         turn2 = await api_client.post(
             "/api/chat",
             json={
-                "user_id": "u-nl",
                 "session_id": body1["session_id"],
                 "message": "Make that 3 dosas instead",
             },
+            headers=headers,
         )
         assert turn2.status_code == 200
         body2 = turn2.json()
-        assert [t["tool_name"] for t in body2["tool_calls"]] == ["get_cart", "update_cart_item"]
+        assert [t["tool_name"] for t in body2["tool_calls"]] == ["view_cart", "add_to_cart"]
         assert "420.0" in body2["reply"]
 
-        # Verify LLM discovered all 9 tools
-        assert len(mock_llm.recorded_calls[0][1]) == 9
+        # Verify LLM discovered all 8 canonical tools
+        assert len(mock_llm.recorded_calls[0][1]) == 8
 
 
 @pytest.mark.anyio
@@ -390,7 +415,7 @@ async def test_mcp_tool_error_propagation_to_llm(
                 tool_calls=[
                     LLMToolCall(
                         id="tc_bad",
-                        name="get_restaurant_menu",
+                        name="get_menu",
                         arguments={"restaurant_id": 99999},
                     )
                 ]
@@ -404,9 +429,11 @@ async def test_mcp_tool_error_propagation_to_llm(
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "u-err", "message": "Show menu for restaurant 99999"},
+            json={"message": "Show menu for restaurant 99999"},
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -472,6 +499,7 @@ async def test_order_confirmation_gate_prevents_unconfirmed_and_stale_orders(
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         restaurants = (await api_client.get("/api/restaurants")).json()
         dosa = next(r for r in restaurants if r["name"] == "Dosa Darbar")
         menu = (await api_client.get(f"/api/restaurants/{dosa['id']}/menu")).json()
@@ -480,13 +508,15 @@ async def test_order_confirmation_gate_prevents_unconfirmed_and_stale_orders(
 
         await api_client.post(
             "/api/cart/items",
-            json={"user_id": "u-safe", "menu_item_id": item1["id"], "quantity": 1},
+            json={"menu_item_id": item1["id"], "quantity": 1},
+            headers=headers,
         )
 
-        # Turn 1: Unconfirmed place_order must be blocked by server gate
+        # Turn 1: Unconfirmed place_order must be blocked by server gate (and issue real preview)
         t1 = await api_client.post(
             "/api/chat",
-            json={"user_id": "u-safe", "message": "Place my order to 42 MG Road, Bengaluru"},
+            json={"message": "Place my order to 42 MG Road, Bengaluru"},
+            headers=headers,
         )
         assert t1.status_code == 200
         d1 = t1.json()
@@ -495,25 +525,24 @@ async def test_order_confirmation_gate_prevents_unconfirmed_and_stale_orders(
         assert d1["pending_order"] is not None
         assert d1["tool_calls"][0]["blocked_for_confirmation"] is True
 
-        # Confirming without delivery_address on /confirm when cleared or missing fails;
-        # first test that NO order exists in DB yet
-        orders_before = (await api_client.get("/api/orders/user/u-safe")).json()
+        # Confirm NO order exists in DB yet
+        orders_before = (await api_client.get("/api/orders/me", headers=headers)).json()
         assert orders_before == []
 
-        # Modify cart outside or via chat -> invalidates prior confirmation!
-        # Let's mutate cart via REST API to test stale fingerprint detection on /api/chat/confirm
+        # Mutate cart via REST API -> stale fingerprint detection on /api/chat/confirm
         await api_client.post(
             "/api/cart/items",
-            json={"user_id": "u-safe", "menu_item_id": item2["id"], "quantity": 1},
+            json={"menu_item_id": item2["id"], "quantity": 1},
+            headers=headers,
         )
         stale_confirm = await api_client.post(
             "/api/chat/confirm",
             json={
                 "session_id": d1["session_id"],
-                "user_id": "u-safe",
                 "confirm": True,
                 "delivery_address": "42 MG Road, Bengaluru",
             },
+            headers=headers,
         )
         assert stale_confirm.status_code == 200
         stale_data = stale_confirm.json()
@@ -527,10 +556,10 @@ async def test_order_confirmation_gate_prevents_unconfirmed_and_stale_orders(
             "/api/chat/confirm",
             json={
                 "session_id": d1["session_id"],
-                "user_id": "u-safe",
                 "confirm": True,
                 "delivery_address": "42 MG Road, Bengaluru",
             },
+            headers=headers,
         )
         assert ok_confirm.status_code == 200
         ok_data = ok_confirm.json()
@@ -549,17 +578,28 @@ async def test_confirmed_natural_language_order_and_missing_address(
             # Turn 1: LLM tries place_order without delivery address
             LLMResponse(
                 tool_calls=[
-                    LLMToolCall(id="tc_no_addr", name="place_order", arguments={"user_id": "u-addr"})
+                    LLMToolCall(id="tc_no_addr", name="place_order", arguments={})
                 ]
             ),
-            LLMResponse(text="Please share your delivery address and confirm your order."),
-            # Turn 2: User provides address and confirms -> place_order succeeds
+            LLMResponse(text="Please share your delivery address before I can preview your order."),
+            # Turn 2: User provides address -> server gate issues real backend preview & asks to confirm
+            LLMResponse(
+                tool_calls=[
+                    LLMToolCall(
+                        id="tc_prev_addr",
+                        name="place_order",
+                        arguments={"delivery_address": "99 Koramangala, Bengaluru"},
+                    )
+                ]
+            ),
+            LLMResponse(text="Please review and confirm your order to 99 Koramangala, Bengaluru."),
+            # Turn 3: User explicitly confirms real preview -> place_order succeeds
             LLMResponse(
                 tool_calls=[
                     LLMToolCall(
                         id="tc_ok_addr",
                         name="place_order",
-                        arguments={"user_id": "u-addr", "delivery_address": "99 Koramangala, Bengaluru"},
+                        arguments={"delivery_address": "99 Koramangala, Bengaluru"},
                     )
                 ]
             ),
@@ -574,19 +614,22 @@ async def test_confirmed_natural_language_order_and_missing_address(
         db_session,
         llm_factory=lambda _s: mock_llm,
     ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
         restaurants = (await api_client.get("/api/restaurants")).json()
         dosa = next(r for r in restaurants if r["name"] == "Dosa Darbar")
         menu = (await api_client.get(f"/api/restaurants/{dosa['id']}/menu")).json()
         item = next(i for i in menu if i["is_available"])
         await api_client.post(
             "/api/cart/items",
-            json={"user_id": "u-addr", "menu_item_id": item["id"], "quantity": 1},
+            json={"menu_item_id": item["id"], "quantity": 1},
+            headers=headers,
         )
 
         # Turn 1: blocked (missing address + confirmation)
         t1 = await api_client.post(
             "/api/chat",
-            json={"user_id": "u-addr", "message": "Place my order"},
+            json={"message": "Place my order"},
+            headers=headers,
         )
         assert t1.status_code == 200
         assert t1.json()["requires_confirmation"] is True
@@ -595,25 +638,41 @@ async def test_confirmed_natural_language_order_and_missing_address(
         # Attempting /confirm without address returns 400
         bad_confirm = await api_client.post(
             "/api/chat/confirm",
-            json={"session_id": t1.json()["session_id"], "user_id": "u-addr", "confirm": True},
+            json={"session_id": t1.json()["session_id"], "confirm": True},
+            headers=headers,
         )
         assert bad_confirm.status_code == 400
         assert "delivery_address" in bad_confirm.json()["detail"]
 
-        # Turn 2: Natural language confirmation with delivery address executes place_order
+        # Turn 2: Address provided -> server gate issues real preview_order confirmation_id and still requires explicit approval
         t2 = await api_client.post(
             "/api/chat",
             json={
-                "user_id": "u-addr",
                 "session_id": t1.json()["session_id"],
-                "message": "Yes, confirm and deliver to 99 Koramangala, Bengaluru",
+                "message": "Deliver to 99 Koramangala, Bengaluru",
             },
+            headers=headers,
         )
         assert t2.status_code == 200
         d2 = t2.json()
-        assert d2["order"] is not None
-        assert d2["order"]["order_status"] == "PLACED"
-        assert d2["requires_confirmation"] is False
+        assert d2["order"] is None
+        assert d2["requires_confirmation"] is True
+        assert d2["pending_order"]["confirmation_token"] not in ("", "awaiting_address")
+
+        # Turn 3: Explicit confirmation of the verified preview executes place_order
+        t3 = await api_client.post(
+            "/api/chat",
+            json={
+                "session_id": t1.json()["session_id"],
+                "message": "Yes, confirm and place it",
+            },
+            headers=headers,
+        )
+        assert t3.status_code == 200
+        d3 = t3.json()
+        assert d3["order"] is not None
+        assert d3["order"]["order_status"] == "PLACED"
+        assert d3["requires_confirmation"] is False
 
 
 @pytest.mark.anyio
@@ -635,27 +694,38 @@ async def test_session_history_isolation_and_history_limit(
         llm_factory=lambda _s: mock_llm,
         max_history=4,
     ) as (api_client, _store):
-        r1 = await api_client.post("/api/chat", json={"user_id": "alice", "message": "Msg 1"})
+        alice_id, alice_headers = await mint_auth_headers(api_client)
+        _bob_id, bob_headers = await mint_auth_headers(api_client)
+        r1 = await api_client.post("/api/chat", json={"message": "Msg 1"}, headers=alice_headers)
         sess_id = r1.json()["session_id"]
-        await api_client.post("/api/chat", json={"user_id": "alice", "session_id": sess_id, "message": "Msg 2"})
-        await api_client.post("/api/chat", json={"user_id": "alice", "session_id": sess_id, "message": "Msg 3"})
+        await api_client.post("/api/chat", json={"session_id": sess_id, "message": "Msg 2"}, headers=alice_headers)
+        await api_client.post("/api/chat", json={"session_id": sess_id, "message": "Msg 3"}, headers=alice_headers)
 
         # History limit of 4 messages retains last 2 turns (Msg 2, Reply 2, Msg 3, Reply 3)
-        hist = await api_client.get(f"/api/chat/sessions/{sess_id}", params={"user_id": "alice"})
+        hist = await api_client.get(f"/api/chat/sessions/{sess_id}", headers=alice_headers)
         assert hist.status_code == 200
         messages = hist.json()["messages"]
         assert len(messages) == 4
         assert [m["content"] for m in messages] == ["Msg 2", "Reply 2", "Msg 3", "Reply 3"]
 
         # Another user cannot read or hijack Alice's session
-        bob_read = await api_client.get(f"/api/chat/sessions/{sess_id}", params={"user_id": "bob"})
+        bob_read = await api_client.get(f"/api/chat/sessions/{sess_id}", headers=bob_headers)
         assert bob_read.status_code == 403
 
         bob_chat = await api_client.post(
             "/api/chat",
-            json={"user_id": "bob", "session_id": sess_id, "message": "Steal session"},
+            json={"session_id": sess_id, "message": "Steal session"},
+            headers=bob_headers,
         )
         assert bob_chat.status_code == 403
+
+        # User-id spoofing mismatch in body is rejected
+        spoof_chat = await api_client.post(
+            "/api/chat",
+            json={"user_id": alice_id, "message": "Spoof Alice"},
+            headers=bob_headers,
+        )
+        assert spoof_chat.status_code == 403
 
 
 @pytest.mark.anyio
@@ -688,9 +758,11 @@ async def test_mcp_server_unavailable_returns_503_and_degraded_health(
         assert health["mcp_connected"] is False
         assert health["status"] == "degraded"
 
+        _uid, headers = await mint_auth_headers(api_client)
         chat_resp = await api_client.post(
             "/api/chat",
-            json={"user_id": "u1", "message": "Hello"},
+            json={"message": "Hello"},
+            headers=headers,
         )
         assert chat_resp.status_code == 503
         assert "unavailable" in chat_resp.json()["detail"].lower()

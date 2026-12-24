@@ -628,7 +628,11 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     fireEvent.change(screen.getByLabelText(/^Confirm Password$/i), {
       target: { value: 'StrongPass!123' },
     });
-    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Bengaluru' } });
+    expect(screen.queryByLabelText(/^City$/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Dietary Preference/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Allergens/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Default Food Budget/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Delivery Address/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
 
     expect(await screen.findByRole('heading', { name: /Tell us about yourself/i })).toBeInTheDocument();
