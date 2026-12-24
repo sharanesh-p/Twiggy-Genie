@@ -1,17 +1,50 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { formatINR } from '../utils/formatters';
+import { extractVariantSuffix, normalizeBaseDishName } from '../utils/menuGrouping';
 import { FoodImage } from './FoodImage';
 import { ClockIcon, DietaryDot, StarIcon } from './Icons';
 
 export function MenuItemCard({
-  item,
+  item: singleItem,
+  familyGroup = null,
   restaurantName,
   onAskGenieAdd,
   onDirectAdd,
   disabled = false,
   adding = false,
+  addingItemId = null,
 }) {
+  const variants = useMemo(() => {
+    if (familyGroup?.variants?.length) {
+      return familyGroup.variants;
+    }
+    return singleItem ? [singleItem] : [];
+  }, [familyGroup, singleItem]);
+
+  const [selectedVariantId, setSelectedVariantId] = useState(() => {
+    const firstAvail = variants.find((v) => v.is_available);
+    return (firstAvail ?? variants[0])?.id ?? (firstAvail ?? variants[0])?.menu_item_id ?? null;
+  });
+
+  useEffect(() => {
+    const exists = variants.some((v) => (v.id ?? v.menu_item_id) === selectedVariantId);
+    if (!exists && variants.length > 0) {
+      const firstAvail = variants.find((v) => v.is_available);
+      const next = firstAvail ?? variants[0];
+      setSelectedVariantId(next.id ?? next.menu_item_id);
+    }
+  }, [variants, selectedVariantId]);
+
+  const item =
+    variants.find((v) => (v.id ?? v.menu_item_id) === selectedVariantId) ||
+    variants[0];
+
+  if (!item) return null;
+
   const menuItemId = item.menu_item_id ?? item.id;
+  const isAddingThis = adding || (addingItemId !== null && addingItemId === menuItemId);
+  const displayTitle = familyGroup?.baseName || normalizeBaseDishName(item.name) || item.name;
+  const singleVariantSuffix = variants.length === 1 ? extractVariantSuffix(item.name) : null;
   const vegTypeLabel =
     item.veg_type === 'egg'
       ? 'Egg'
@@ -37,9 +70,12 @@ export function MenuItemCard({
             <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
             <div style={{ minWidth: 0 }}>
               <h4 className="card-title" style={{ fontSize: '0.94rem', overflowWrap: 'anywhere' }}>
-                {item.name}
+                {displayTitle}
               </h4>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {singleVariantSuffix && (
+                  <span className="menu-variant-single-pill">{singleVariantSuffix}</span>
+                )}
                 {item.category && (
                   <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                     {item.category}
@@ -61,6 +97,42 @@ export function MenuItemCard({
           <span className="price-tag">{formatINR(item.price)}</span>
         </div>
       </div>
+
+      {variants.length > 1 && (
+        <div className="menu-variant-section">
+          <div className="menu-variant-label">Select option ({variants.length}):</div>
+          <div
+            className="menu-variant-group"
+            role="radiogroup"
+            aria-label={`Options for ${displayTitle}`}
+          >
+            {variants.map((variant) => {
+              const vId = variant.menu_item_id ?? variant.id;
+              const selected = vId === menuItemId;
+              const optionText =
+                variant.optionLabel ||
+                (variant.variantSuffix
+                  ? `${variant.variantSuffix} · ${formatINR(variant.price)}`
+                  : formatINR(variant.price));
+              return (
+                <button
+                  key={vId}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`menu-variant-pill ${selected ? 'selected' : ''} ${!variant.is_available ? 'out-of-stock' : ''}`.trim()}
+                  onClick={() => setSelectedVariantId(vId)}
+                >
+                  <span>{optionText}</span>
+                  {!variant.is_available && (
+                    <span className="menu-variant-oos">Unavailable</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {item.description && (
         <p className="card-desc" style={{ overflowWrap: 'anywhere' }}>{item.description}</p>
@@ -112,10 +184,10 @@ export function MenuItemCard({
               type="button"
               className="btn-primary"
               style={{ padding: '6px 11px', fontSize: '0.78rem' }}
-              disabled={disabled || adding || !item.is_available}
+              disabled={disabled || isAddingThis || !item.is_available}
               onClick={() => onDirectAdd(menuItemId)}
             >
-              {adding ? 'Adding...' : '+ Add'}
+              {isAddingThis ? 'Adding...' : '+ Add'}
             </button>
           )}
         </div>

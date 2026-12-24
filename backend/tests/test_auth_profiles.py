@@ -479,3 +479,97 @@ def test_user_migration_003_and_004_upgrade_preserves_existing_users_and_dataset
 
     assert "users" in set(inspect(engine).get_table_names())
     engine.dispose()
+
+
+def test_city_address_consistency_validation_on_register_and_profile_update(
+    client: TestClient,
+) -> None:
+    expected_err = (
+        "The delivery address mentions Bengaluru, but your selected city is Chennai. "
+        "Please correct one of these fields."
+    )
+
+    # 1. Conflicting official city during registration is rejected cleanly with 400
+    bad_reg = client.post(
+        "/api/auth/register",
+        json=_register_payload(
+            email="mismatch_reg@example.com",
+            city="Chennai",
+            delivery_address="42 MG Road, Bengaluru",
+        ),
+    )
+    assert bad_reg.status_code == 400
+    assert bad_reg.json()["detail"] == expected_err
+
+    # Case-insensitive + punctuation variant also caught
+    bad_reg_case = client.post(
+        "/api/auth/register",
+        json=_register_payload(
+            email="mismatch_case@example.com",
+            city="hyderabad",
+            delivery_address="  42 MG ROAD,  BENGALURU!! ",
+        ),
+    )
+    assert bad_reg_case.status_code == 400
+    assert "Bengaluru" in bad_reg_case.json()["detail"]
+
+    # 2. Matching official city is accepted
+    ok_reg = client.post(
+        "/api/auth/register",
+        json=_register_payload(
+            email="chennai_ok@example.com",
+            city="Chennai",
+            delivery_address="18 Marina Beach Road, Chennai",
+        ),
+    )
+    assert ok_reg.status_code == 201
+    token = ok_reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 3. Updating profile to conflicting address rejects with 400 and preserves DB state
+    bad_patch = client.patch(
+        "/api/users/me",
+        headers=headers,
+        json={"city": "Chennai", "delivery_address": "42 MG Road, Bengaluru"},
+    )
+    assert bad_patch.status_code == 400
+    assert bad_patch.json()["detail"] == expected_err
+
+    profile_after_fail = client.get("/api/users/me", headers=headers).json()
+    assert profile_after_fail["city"] == "Chennai"
+    assert profile_after_fail["delivery_address"] == "18 Marina Beach Road, Chennai"
+
+    # 4. Street-only address without conflicting official city is allowed
+    street_only = client.patch(
+        "/api/users/me",
+        headers=headers,
+        json={"city": "Chennai", "delivery_address": "42 MG Road, Indiranagar"},
+    )
+    assert street_only.status_code == 200
+    assert street_only.json()["delivery_address"] == "42 MG Road, Indiranagar"
+
+    # 5. Substring false-positive check: "Puner Road" must NOT trigger "Pune" conflict
+    substring_ok = client.patch(
+        "/api/users/me",
+        headers=headers,
+        json={"city": "Chennai", "delivery_address": "12 Puner Road, T Nagar"},
+    )
+    assert substring_ok.status_code == 200
+
+    # 6. Custom non-official city skips official-city conflict restriction
+    custom_city_ok = client.patch(
+        "/api/users/me",
+        headers=headers,
+        json={"city": "Coimbatore", "delivery_address": "42 MG Road, Bengaluru"},
+    )
+    assert custom_city_ok.status_code == 200
+    assert custom_city_ok.json()["city"] == "Coimbatore"
+
+    # 7. Unrelated PATCH field (full_name) succeeds without touching city/address
+    unrelated_patch = client.patch(
+        "/api/users/me",
+        headers=headers,
+        json={"full_name": "Karthik R"},
+    )
+    assert unrelated_patch.status_code == 200
+    assert unrelated_patch.json()["full_name"] == "Karthik R"

@@ -1231,6 +1231,64 @@ textarea {
   white-space: nowrap;
 }
 
+.menu-variant-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.menu-variant-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.menu-variant-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.menu-variant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.menu-variant-pill.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.menu-variant-pill.out-of-stock {
+  opacity: 0.65;
+  text-decoration: line-through;
+}
+
+.menu-variant-oos {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--danger);
+}
+
+.menu-variant-single-pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
 /* Order Confirmation Card */
 .confirm-card {
   width: 100%;

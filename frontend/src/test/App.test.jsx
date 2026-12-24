@@ -597,10 +597,11 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
         const body = JSON.parse(options.body);
         currentProfile = {
           ...currentProfile,
-          city: body.city,
-          diet: body.diet,
-          allergens: body.allergens,
-          default_budget: body.default_budget,
+          city: body.city ?? currentProfile.city,
+          delivery_address: body.delivery_address ?? currentProfile.delivery_address,
+          diet: body.diet ?? currentProfile.diet,
+          allergens: body.allergens ?? currentProfile.allergens,
+          default_budget: body.default_budget ?? currentProfile.default_budget,
         };
         return jsonResponse(currentProfile);
       }
@@ -647,9 +648,16 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     expect(screen.getAllByText('meera@example.com').length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole('button', { name: /^Edit Profile$/i }));
 
-    // Edit profile
+    // Edit profile — changing City to Chennai while address still says Bengaluru triggers consistency validation first
     fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Chennai' } });
     fireEvent.change(screen.getByLabelText(/Dietary Preference/i), { target: { value: 'jain' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Profile/i }));
+    expect(
+      await screen.findByText(/The delivery address mentions Bengaluru, but your selected city is Chennai/i)
+    ).toBeInTheDocument();
+
+    // Updating Delivery Address to Chennai clears the conflict and saves
+    fireEvent.change(screen.getByLabelText(/Delivery Address/i), { target: { value: '12 Marina Beach Rd, Chennai' } });
     fireEvent.click(screen.getByRole('button', { name: /Save Profile/i }));
     expect(await screen.findByText(/Profile updated successfully/i)).toBeInTheDocument();
 

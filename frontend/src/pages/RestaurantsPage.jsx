@@ -7,6 +7,7 @@ import { RestaurantCard } from '../components/RestaurantCard';
 import { useApp } from '../context/AppContext';
 import { api } from '../services/api';
 import { getOnboardingPathForUser } from '../utils/authRedirect';
+import { groupMenuItemsByFamily } from '../utils/menuGrouping';
 
 function mapFoodMatchToCardItem(match) {
   const rest = match.restaurant || {};
@@ -529,13 +530,13 @@ export function RestaurantsPage() {
               </div>
             ) : (
               <div className="grid-cards">
-                {menuItems.map((item) => (
+                {groupMenuItemsByFamily(menuItems).map((group) => (
                   <MenuItemCard
-                    key={item.id}
-                    item={item}
+                    key={group.key}
+                    familyGroup={group}
                     restaurantName={selectedRestaurant.name}
                     disabled={!selectedRestOpen}
-                    adding={addingItemId === item.id}
+                    addingItemId={addingItemId}
                     onDirectAdd={(id) => handleDirectAdd(id, 1)}
                     onAskGenieAdd={handleAskGenieAdd}
                   />

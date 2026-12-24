@@ -25,6 +25,48 @@ from app.services.safety_service import (
 
 _VARIANT_SUFFIX_RE = re.compile(r"\s*\((Regular|Large|Combo|Special)\)\s*$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+OFFICIAL_CITIES: tuple[str, ...] = (
+    "Bengaluru",
+    "Chennai",
+    "Delhi",
+    "Hyderabad",
+    "Mumbai",
+    "Pune",
+)
+
+
+def find_official_city(city: str | None) -> str | None:
+    """Return canonical official city name when city matches an official city (case/space-insensitive)."""
+    cleaned = " ".join(str(city or "").strip().split()).lower()
+    if not cleaned:
+        return None
+    for official in OFFICIAL_CITIES:
+        if cleaned == official.lower():
+            return official
+    return None
+
+
+def validate_city_address_consistency(
+    city: str | None,
+    delivery_address: str | None,
+) -> None:
+    """Reject official city selections whose delivery address explicitly names a different official city."""
+    canonical_city = find_official_city(city)
+    if canonical_city is None:
+        return
+    raw_addr = " ".join(str(delivery_address or "").strip().split())
+    if not raw_addr:
+        return
+
+    for official in OFFICIAL_CITIES:
+        if official == canonical_city:
+            continue
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(official)}(?![A-Za-z0-9])", re.IGNORECASE)
+        if pattern.search(raw_addr):
+            raise ValidationDomainError(
+                f"The delivery address mentions {official}, but your selected city is {canonical_city}. "
+                "Please correct one of these fields."
+            )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DATASET_DIR = REPO_ROOT / "dataset"

@@ -8,11 +8,13 @@ import {
   EGG_ALLERGY_CHIP_BLOCKED_MSG,
   EGG_ALLERGY_DIET_DISABLED_MSG,
   EGG_ALLERGY_EXISTING_CONFLICT_MSG,
+  findOfficialCity,
   getOnboardingPathForUser,
   hasEggAllergy,
   hasEggDietAllergyConflict,
   OFFICIAL_ALLERGEN_OPTIONS,
   OFFICIAL_CITIES,
+  validateCityAddressConsistency,
 } from '../utils/authRedirect';
 
 const STEPS = [
@@ -30,11 +32,14 @@ export function OnboardingPage() {
   const [diet, setDiet] = useState('veg');
   const [allergens, setAllergens] = useState([]);
   const [foodPreferences, setFoodPreferences] = useState([]);
-  const [city, setCity] = useState('');
+  const [cityMode, setCityMode] = useState('official'); // 'official' | 'custom'
+  const [selectedOfficialCity, setSelectedOfficialCity] = useState('');
+  const [customCity, setCustomCity] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [coords, setCoords] = useState(null);
   const [geoStatus, setGeoStatus] = useState(null); // { type: 'loading'|'success'|'error', text }
   const [errorMsg, setErrorMsg] = useState(null);
+  const [locationConsistencyError, setLocationConsistencyError] = useState(null);
   const [dietConflictMsg, setDietConflictMsg] = useState(null);
 
   useEffect(() => {
@@ -43,7 +48,21 @@ export function OnboardingPage() {
       setDiet(authUser.diet || 'veg');
       setAllergens(Array.isArray(authUser.allergens) ? authUser.allergens : []);
       setFoodPreferences(Array.isArray(authUser.food_preferences) ? authUser.food_preferences : []);
-      setCity(authUser.city || '');
+      const savedCity = (authUser.city || '').trim();
+      const matchedOfficial = findOfficialCity(savedCity);
+      if (matchedOfficial) {
+        setCityMode('official');
+        setSelectedOfficialCity(matchedOfficial);
+        setCustomCity('');
+      } else if (savedCity) {
+        setCityMode('custom');
+        setSelectedOfficialCity('');
+        setCustomCity(savedCity);
+      } else {
+        setCityMode('official');
+        setSelectedOfficialCity('');
+        setCustomCity('');
+      }
       setDeliveryAddress(authUser.delivery_address || '');
       if (authUser.latitude != null && authUser.longitude != null) {
         setCoords({ latitude: authUser.latitude, longitude: authUser.longitude });
@@ -196,21 +215,34 @@ export function OnboardingPage() {
     e.preventDefault();
     if (authLoading) return;
     setErrorMsg(null);
+    setLocationConsistencyError(null);
 
-    const cleanedCity = city.trim();
+    const cleanedCustom = customCity.trim();
+    const effectiveCity = cityMode === 'custom' ? cleanedCustom : selectedOfficialCity;
     const cleanedAddress = deliveryAddress.trim();
 
-    if (!cleanedCity && !coords) {
-      setErrorMsg('Please enable device location or enter your city manually.');
+    if (cityMode === 'custom' && !cleanedCustom) {
+      setLocationConsistencyError('Please enter your custom city name.');
+      return;
+    }
+
+    if (!effectiveCity && !coords) {
+      setLocationConsistencyError('Please enable device location or select your city.');
       return;
     }
     if (cleanedAddress && cleanedAddress.length < 5) {
-      setErrorMsg('Delivery address must be at least 5 characters if provided.');
+      setLocationConsistencyError('Delivery address must be at least 5 characters if provided.');
+      return;
+    }
+
+    const consistencyErr = validateCityAddressConsistency(effectiveCity, cleanedAddress);
+    if (consistencyErr) {
+      setLocationConsistencyError(consistencyErr);
       return;
     }
 
     const res = await updateProfile({
-      city: cleanedCity || authUser.city || '',
+      city: effectiveCity || authUser.city || '',
       deliveryAddress: cleanedAddress || null,
       ...(coords ? { latitude: coords.latitude, longitude: coords.longitude } : {}),
       onboardingCompleted: true,
@@ -219,7 +251,7 @@ export function OnboardingPage() {
     if (res?.ok) {
       navigate('/restaurants', { replace: true });
     } else {
-      setErrorMsg(res?.error || 'Could not save location and complete onboarding.');
+      setLocationConsistencyError(res?.error || 'Could not save location and complete onboarding.');
     }
   };
 
@@ -444,47 +476,62 @@ export function OnboardingPage() {
               <span>or Enter Your Location Manually</span>
             </div>
 
-            <div className="form-row-2col">
-              <div>
-                <label className="field-label" htmlFor="onb-city">
-                  City
-                </label>
-                <select
-                  id="onb-city"
-                  className="text-input"
-                  value={OFFICIAL_CITIES.includes(city) ? city : city ? '__custom__' : ''}
-                  onChange={(e) => {
-                    if (e.target.value !== '__custom__') setCity(e.target.value);
-                  }}
-                  disabled={authLoading}
-                >
-                  <option value="">Select city</option>
-                  {OFFICIAL_CITIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                  {city && !OFFICIAL_CITIES.includes(city) && (
-                    <option value="__custom__">{city}</option>
-                  )}
-                </select>
-              </div>
+            <div>
+              <label className="field-label" htmlFor="onb-city">
+                City
+              </label>
+              <select
+                id="onb-city"
+                name="citySelect"
+                className="text-input"
+                value={cityMode === 'custom' ? '__other__' : selectedOfficialCity}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLocationConsistencyError(null);
+                  setErrorMsg(null);
+                  if (val === '__other__') {
+                    setCityMode('custom');
+                    setSelectedOfficialCity('');
+                  } else {
+                    setCityMode('official');
+                    setSelectedOfficialCity(val);
+                    setCustomCity('');
+                  }
+                }}
+                disabled={authLoading}
+              >
+                <option value="">Select city</option>
+                {OFFICIAL_CITIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+                <option value="__other__">Other city</option>
+              </select>
+            </div>
+
+            {cityMode === 'custom' && (
               <div>
                 <label className="field-label" htmlFor="onb-city-custom">
-                  Or type another city
+                  Custom City
                 </label>
                 <input
                   id="onb-city-custom"
+                  name="customCity"
                   type="text"
                   maxLength={100}
                   className="text-input"
-                  placeholder="e.g., Bengaluru"
-                  value={city}
-                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="Enter your city name"
+                  value={customCity}
+                  onChange={(e) => {
+                    setCustomCity(e.target.value);
+                    if (locationConsistencyError) setLocationConsistencyError(null);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
                   disabled={authLoading}
                 />
               </div>
-            </div>
+            )}
 
             <div>
               <label className="field-label" htmlFor="onb-address">
@@ -492,14 +539,24 @@ export function OnboardingPage() {
               </label>
               <input
                 id="onb-address"
+                name="deliveryAddress"
                 type="text"
                 maxLength={300}
                 className="text-input"
                 placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
                 value={deliveryAddress}
-                onChange={(e) => setDeliveryAddress(e.target.value)}
+                onChange={(e) => {
+                  setDeliveryAddress(e.target.value);
+                  if (locationConsistencyError) setLocationConsistencyError(null);
+                  if (errorMsg) setErrorMsg(null);
+                }}
                 disabled={authLoading}
               />
+              {locationConsistencyError && (
+                <div className="field-error-text" role="alert" style={{ marginTop: 6 }}>
+                  {locationConsistencyError}
+                </div>
+              )}
             </div>
 
             <div className="onboarding-actions">

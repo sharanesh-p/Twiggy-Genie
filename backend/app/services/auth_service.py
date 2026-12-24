@@ -22,6 +22,7 @@ from app.schemas.auth import (
 )
 from app.services.preference_catalog import (
     validate_and_normalize_food_preferences,
+    validate_city_address_consistency,
     validate_diet_allergen_compatibility,
 )
 
@@ -109,6 +110,7 @@ def decode_and_verify_token(
 def register_user(db: Session, payload: RegisterRequest) -> tuple[User, str]:
     """Register a new user with unique email and Argon2id password hash."""
     validate_diet_allergen_compatibility(payload.diet, payload.allergens)
+    validate_city_address_consistency(payload.city, payload.delivery_address)
 
     existing = db.scalar(select(User).where(User.email == payload.email))
     if existing is not None:
@@ -205,6 +207,15 @@ def update_user_profile(
     )
     if not user.is_eval and ("diet" in fields_set or "allergens" in fields_set):
         validate_diet_allergen_compatibility(effective_diet, effective_allergens)
+
+    effective_city = payload.city if ("city" in fields_set and payload.city is not None) else user.city
+    effective_address = (
+        payload.delivery_address
+        if "delivery_address" in fields_set
+        else user.delivery_address
+    )
+    if not user.is_eval and ("city" in fields_set or "delivery_address" in fields_set):
+        validate_city_address_consistency(effective_city, effective_address)
 
     if "full_name" in fields_set:
         user.full_name = payload.full_name

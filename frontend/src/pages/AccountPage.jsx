@@ -11,6 +11,7 @@ import {
   hasEggAllergy,
   hasEggDietAllergyConflict,
   OFFICIAL_ALLERGEN_OPTIONS,
+  validateCityAddressConsistency,
 } from '../utils/authRedirect';
 import { formatDateTime, formatINR } from '../utils/formatters';
 
@@ -143,6 +144,11 @@ export function AccountPage() {
     }
     if (deliveryAddress.trim() && deliveryAddress.trim().length < 5) {
       setLocalError('Delivery address must be at least 5 characters if provided.');
+      return;
+    }
+    const cityAddrErr = validateCityAddressConsistency(city, deliveryAddress);
+    if (cityAddrErr) {
+      setLocalError(cityAddrErr);
       return;
     }
     if (defaultBudget !== '' && Number(defaultBudget) <= 0) {

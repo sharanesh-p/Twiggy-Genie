@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { FoodImage } from '../components/FoodImage';
@@ -185,7 +185,7 @@ describe('Onboarding flow, preference catalog, geolocation fallback, and food im
     fireEvent.click(screen.getByRole('button', { name: /Enable Device Location/i }));
     expect(await screen.findByText(/permission was denied/i)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText(/Or type another city/i), { target: { value: 'Bengaluru' } });
+    fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Bengaluru' } });
     fireEvent.change(screen.getByLabelText(/Delivery Address/i), { target: { value: '12 MG Road, Bengaluru' } });
     fireEvent.click(screen.getByRole('button', { name: /Finish & Explore Food/i }));
 
@@ -247,5 +247,155 @@ describe('Onboarding flow, preference catalog, geolocation fallback, and food im
       <FoodImage src={null} alt="South Kitchen" variant="restaurant" showFallbackLabel />
     );
     expect(screen.getByText('South Kitchen')).toBeInTheDocument();
+  });
+});
+
+describe('M7.3.1 location form state and city/address validation', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.history.pushState({}, '', '/onboarding/location');
+    vi.restoreAllMocks();
+  });
+
+  function setupLocationFetch(initialProfile = {}) {
+    let savedProfile = {
+      user_id: 'usr_loc_1',
+      email: 'loc@example.com',
+      full_name: 'Karthik',
+      city: 'Bengaluru',
+      delivery_address: '42 MG Road, Indiranagar',
+      latitude: null,
+      longitude: null,
+      diet: 'veg',
+      allergens: [],
+      food_preferences: ['Masala Dosa'],
+      default_budget: null,
+      is_eval: false,
+      onboarding_completed: false,
+      onboarding_step: 3,
+      ...initialProfile,
+    };
+    const patchCalls = [];
+    const fetchMock = vi.fn(async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('/api/users/me') && (!opts.method || opts.method === 'GET')) {
+        return jsonResponse(savedProfile);
+      }
+      if (s.includes('/api/users/me') && opts.method === 'PATCH') {
+        const body = JSON.parse(opts.body || '{}');
+        patchCalls.push(body);
+        savedProfile = { ...savedProfile, ...body };
+        return jsonResponse(savedProfile);
+      }
+      if (s.includes('/api/preferences/catalog')) {
+        return jsonResponse({ total_dishes: 0, filtered_dishes: 0, items: [] });
+      }
+      if (s.includes('/api/restaurants')) {
+        return jsonResponse([]);
+      }
+      if (s.includes('/api/cart/me')) {
+        return jsonResponse({ id: null, user_id: 'usr_loc_1', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 });
+      }
+      if (s.includes('/api/orders/me')) return jsonResponse([]);
+      if (s.includes('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_loc_test');
+    return { getProfile: () => savedProfile, patchCalls };
+  }
+
+  it('uses a single official dropdown control, supports Other city mode cleanly, and resets custom text on switch back', async () => {
+    setupLocationFetch({ city: 'Chennai', delivery_address: '' });
+    render(<App />);
+
+    const citySelect = await screen.findByLabelText(/^City$/i);
+    await waitFor(() => expect(citySelect).toHaveValue('Chennai'));
+    expect(screen.queryByLabelText(/Custom City/i)).not.toBeInTheDocument();
+
+    fireEvent.change(citySelect, { target: { value: 'Bengaluru' } });
+    expect(citySelect).toHaveValue('Bengaluru');
+    expect(screen.queryByLabelText(/Custom City/i)).not.toBeInTheDocument();
+
+    fireEvent.change(citySelect, { target: { value: '__other__' } });
+    expect(citySelect).toHaveValue('__other__');
+    const customInput = await screen.findByLabelText(/Custom City/i);
+    fireEvent.change(customInput, { target: { value: 'Coimbatore' } });
+    expect(customInput).toHaveValue('Coimbatore');
+    expect(citySelect).toHaveValue('__other__');
+
+    // Switching back to an official city clears custom city text and hides the field
+    fireEvent.change(citySelect, { target: { value: 'Mumbai' } });
+    expect(screen.queryByLabelText(/Custom City/i)).not.toBeInTheDocument();
+
+    fireEvent.change(citySelect, { target: { value: '__other__' } });
+    expect(await screen.findByLabelText(/Custom City/i)).toHaveValue('');
+  });
+
+  it('blocks empty custom city submission cleanly without hitting the backend', async () => {
+    const { patchCalls } = setupLocationFetch({ city: 'Chennai', delivery_address: '18 Marina Beach Road' });
+    render(<App />);
+
+    const citySelect = await screen.findByLabelText(/^City$/i);
+    fireEvent.change(citySelect, { target: { value: '__other__' } });
+    await screen.findByLabelText(/Custom City/i);
+    fireEvent.click(screen.getByRole('button', { name: /Finish & Explore Food/i }));
+
+    expect(await screen.findByText(/Please enter your custom city name/i)).toBeInTheDocument();
+    expect(patchCalls).toHaveLength(0);
+  });
+
+  it('restores official vs custom city state across page reload', async () => {
+    setupLocationFetch({ city: 'Coimbatore', delivery_address: '10 Race Course Road' });
+    const first = render(<App />);
+    const customInput = await screen.findByLabelText(/Custom City/i);
+    expect(screen.getByLabelText(/^City$/i)).toHaveValue('__other__');
+    expect(customInput).toHaveValue('Coimbatore');
+    first.unmount();
+
+    setupLocationFetch({ city: 'Hyderabad', delivery_address: '12 Jubilee Hills' });
+    render(<App />);
+    const citySelect = await screen.findByLabelText(/^City$/i);
+    await waitFor(() => expect(citySelect).toHaveValue('Hyderabad'));
+    expect(screen.queryByLabelText(/Custom City/i)).not.toBeInTheDocument();
+  });
+
+  it('rejects city/address official city mismatch, accepts matching city and street-only addresses', async () => {
+    const { patchCalls, getProfile } = setupLocationFetch({ city: 'Chennai', delivery_address: '' });
+    render(<App />);
+
+    const citySelect = await screen.findByLabelText(/^City$/i);
+    const addrInput = screen.getByLabelText(/Delivery Address/i);
+    const submitBtn = screen.getByRole('button', { name: /Finish & Explore Food/i });
+
+    // Mismatched city in address
+    fireEvent.change(citySelect, { target: { value: 'Chennai' } });
+    fireEvent.change(addrInput, { target: { value: '42 MG Road, Bengaluru' } });
+    fireEvent.click(submitBtn);
+
+    expect(
+      await screen.findByText(
+        'The delivery address mentions Bengaluru, but your selected city is Chennai. Please correct one of these fields.'
+      )
+    ).toBeInTheDocument();
+    expect(patchCalls).toHaveLength(0);
+
+    // Street-only address without another city passes
+    fireEvent.change(addrInput, { target: { value: '42 MG Road, Indiranagar' } });
+    fireEvent.click(submitBtn);
+    await vi.waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(getProfile().city).toBe('Chennai');
+    expect(getProfile().delivery_address).toBe('42 MG Road, Indiranagar');
+
+    // Explicit matching city passes cleanly too
+    window.history.pushState({}, '', '/onboarding/location');
+    setupLocationFetch({ city: 'Chennai', delivery_address: '18 Marina Beach, Chennai' });
+    render(<App />);
+    const submitBtn2 = (await screen.findAllByRole('button', { name: /Finish & Explore Food/i })).at(-1);
+    fireEvent.click(submitBtn2);
+    expect(screen.queryByText(/mentions .* but your selected city is/i)).not.toBeInTheDocument();
   });
 });

@@ -26,6 +26,43 @@ export const OFFICIAL_CITIES = [
   'Pune',
 ];
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function findOfficialCity(city) {
+  const cleaned = String(city || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!cleaned) return null;
+  for (const official of OFFICIAL_CITIES) {
+    if (cleaned === official.toLowerCase()) {
+      return official;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate consistency between selected city and delivery address.
+ * Rejects when an official city is selected and the address explicitly names a different official city.
+ * Permits street/locality-only addresses and custom cities without unsupported claims.
+ */
+export function validateCityAddressConsistency(city, deliveryAddress) {
+  const canonicalCity = findOfficialCity(city);
+  if (!canonicalCity) return null;
+
+  const cleanedAddr = String(deliveryAddress || '').trim().replace(/\s+/g, ' ');
+  if (!cleanedAddr) return null;
+
+  for (const official of OFFICIAL_CITIES) {
+    if (official === canonicalCity) continue;
+    const pattern = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(official)}(?![A-Za-z0-9])`, 'i');
+    if (pattern.test(cleanedAddr)) {
+      return `The delivery address mentions ${official}, but your selected city is ${canonicalCity}. Please correct one of these fields.`;
+    }
+  }
+  return null;
+}
+
 export const EGG_ALLERGY_DIET_DISABLED_MSG =
   'Eggetarian includes eggs and is incompatible with your declared egg allergy. Choose another dietary preference.';
 

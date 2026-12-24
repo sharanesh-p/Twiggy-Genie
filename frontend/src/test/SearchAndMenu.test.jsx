@@ -439,3 +439,241 @@ describe('Food search accuracy, contradictory empty states, and dedicated menu v
     expect(screen.getByText('Veg Masala Dosa')).toBeInTheDocument();
   });
 });
+
+describe('M7.3.1 menu family grouping, variant switching, and real ID ordering', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.history.pushState({}, '', '/restaurants');
+    window.localStorage.setItem('twiggy_genie_access_token', 'jwt_menu_group_test');
+    vi.restoreAllMocks();
+  });
+
+  function setupMenuGroupingMocks(menuOverride) {
+    const cartRequests = [];
+    const defaultMenu = menuOverride || [
+      // Two same-name Fish Fry items at different real prices
+      {
+        id: 101,
+        dataset_id: 'D0379',
+        restaurant_id: 16,
+        name: 'Fish Fry',
+        description: 'Crispy coastal seer fish fry',
+        category: 'Starters',
+        price: 478,
+        veg_type: 'nonveg',
+        is_jain: false,
+        allergens: ['Fish'],
+        prep_minutes: 20,
+        rating: 4.5,
+        is_available: true,
+        image_url: '/images/dishes/fish-fry.webp',
+      },
+      {
+        id: 102,
+        dataset_id: 'D0380',
+        restaurant_id: 16,
+        name: 'Fish Fry',
+        description: 'Crispy coastal seer fish fry',
+        category: 'Starters',
+        price: 319,
+        veg_type: 'nonveg',
+        is_jain: false,
+        allergens: ['Fish'],
+        prep_minutes: 15,
+        rating: 4.3,
+        is_available: true,
+        image_url: '/images/dishes/fish-fry.webp',
+      },
+      // Exact duplicate row that should consolidate into a single option
+      {
+        id: 103,
+        dataset_id: 'D0381',
+        restaurant_id: 16,
+        name: 'Fish Fry',
+        description: 'Crispy coastal seer fish fry',
+        category: 'Starters',
+        price: 319,
+        veg_type: 'nonveg',
+        is_jain: false,
+        allergens: ['Fish'],
+        prep_minutes: 15,
+        rating: 4.3,
+        is_available: true,
+        image_url: '/images/dishes/fish-fry.webp',
+      },
+      // Variant family with explicit labels + unavailable variant
+      {
+        id: 201,
+        dataset_id: 'D0351',
+        restaurant_id: 16,
+        name: 'Veg Thali (Regular)',
+        description: 'Homestyle south thali',
+        category: 'Main Course',
+        price: 299,
+        veg_type: 'veg',
+        is_jain: true,
+        allergens: ['Dairy'],
+        prep_minutes: 18,
+        rating: 4.6,
+        is_available: true,
+        image_url: '/images/dishes/veg-thali.webp',
+      },
+      {
+        id: 202,
+        dataset_id: 'D0352',
+        restaurant_id: 16,
+        name: 'Veg Thali (Large)',
+        description: 'Family portion thali',
+        category: 'Main Course',
+        price: 449,
+        veg_type: 'veg',
+        is_jain: true,
+        allergens: ['Dairy', 'Nuts'],
+        prep_minutes: 25,
+        rating: 4.8,
+        is_available: true,
+        image_url: '/images/dishes/veg-thali.webp',
+      },
+      {
+        id: 203,
+        dataset_id: 'D0353',
+        restaurant_id: 16,
+        name: 'Veg Thali (Special)',
+        description: 'Chef special thali',
+        category: 'Main Course',
+        price: 549,
+        veg_type: 'veg',
+        is_jain: false,
+        allergens: ['Dairy'],
+        prep_minutes: 30,
+        rating: 4.9,
+        is_available: false,
+        image_url: '/images/dishes/veg-thali.webp',
+      },
+    ];
+
+    const fetchMock = vi.fn(async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('/api/users/me')) {
+        return jsonResponse({ ...ONBOARDED_SEARCH_USER, diet: 'nonveg' });
+      }
+      if (s.includes('/api/chat/health')) {
+        return jsonResponse({ status: 'ok', llm_configured: true, mcp_connected: true, discovered_tools: [] });
+      }
+      if (s.includes('/api/cart/me')) {
+        return jsonResponse({ id: null, user_id: 'usr_1', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 });
+      }
+      if (s.includes('/api/orders/me')) return jsonResponse([]);
+      if (s.includes('/api/preferences/catalog')) {
+        return jsonResponse({ total_dishes: 0, filtered_dishes: 0, items: [] });
+      }
+      if (s.includes('/api/cart/items') && opts.method === 'POST') {
+        const payload = JSON.parse(opts.body || '{}');
+        cartRequests.push(payload);
+        const picked = defaultMenu.find((item) => item.id === payload.menu_item_id) || defaultMenu[0];
+        return jsonResponse({
+          id: 1,
+          user_id: 'usr_1',
+          restaurant_id: 16,
+          restaurant_name: 'Spice Kitchen 16',
+          items: [{ id: 1, menu_item_id: picked.id, name: picked.name, quantity: 1, unit_price: picked.price, subtotal: picked.price }],
+          item_count: 1,
+          total_amount: picked.price,
+        });
+      }
+      if (s.includes('/api/restaurants/16/menu')) {
+        const parsed = new URL(s, 'http://localhost');
+        const vegType = parsed.searchParams.get('veg_type');
+        const maxPrice = parsed.searchParams.get('max_price');
+        const filtered = defaultMenu.filter((item) => {
+          if (vegType && item.veg_type !== vegType) return false;
+          if (maxPrice && item.price > Number(maxPrice)) return false;
+          return true;
+        });
+        return jsonResponse(filtered);
+      }
+      if (s.includes('/api/restaurants')) {
+        return jsonResponse([
+          {
+            id: 16,
+            dataset_id: 'R016',
+            name: 'Spice Kitchen 16',
+            cuisine_type: 'Coastal',
+            location: 'Chennai',
+            rating: 4.6,
+            is_open: true,
+            is_available: true,
+            estimated_eta_minutes: 25,
+          },
+        ]);
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock;
+    return { cartRequests };
+  }
+
+  it('groups duplicate-name and variant-labeled items cleanly, consolidates exact duplicates, updates metadata on switch, and orders exact menu_item_id', async () => {
+    const { cartRequests } = setupMenuGroupingMocks();
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Browse Menu/i }));
+
+    // Only one card heading per family: Fish Fry (2 distinct prices consolidated from 3 rows) and Veg Thali
+    await waitFor(() => {
+      expect(screen.getAllByRole('heading', { name: 'Fish Fry' })).toHaveLength(1);
+      expect(screen.getAllByRole('heading', { name: 'Veg Thali' })).toHaveLength(1);
+    });
+
+    // Exact duplicate (₹319 id 102 + id 103) appears once, leaving exactly 2 Fish Fry option radios
+    const fishGroup = screen.getByRole('radiogroup', { name: /Options for Fish Fry/i });
+    const fishRadios = fishGroup.querySelectorAll('[role="radio"]');
+    expect(fishRadios).toHaveLength(2);
+
+    // Switch to the ₹319 Fish Fry variant and verify real ID 102 is added
+    fireEvent.click(screen.getByRole('radio', { name: /₹319/i }));
+    const addButtons = screen.getAllByRole('button', { name: /\+ Add/i });
+    fireEvent.click(addButtons[0]);
+    await waitFor(() => expect(cartRequests.at(-1)?.menu_item_id).toBe(102));
+
+    // Verify Veg Thali variant metadata updates when clicking Large vs Unavailable Special
+    expect(screen.getByText(/^₹299$/i)).toBeInTheDocument();
+    expect(screen.getByText(/18m prep/i)).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Large · ₹449/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: /Large · ₹449/i }));
+    expect(screen.getByText(/^₹449$/i)).toBeInTheDocument();
+    expect(screen.getByText(/Nuts/i)).toBeInTheDocument();
+    expect(screen.getByText(/25m prep/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /\+ Add/i })[1]);
+    await waitFor(() => expect(cartRequests.at(-1)?.menu_item_id).toBe(202));
+
+    // Out-of-stock variant disables ordering buttons for that card
+    fireEvent.click(screen.getByRole('radio', { name: /Special · ₹549/i }));
+    expect(screen.getByText('Out of Stock')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /Ask Genie to Add/i })[1]).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: /\+ Add/i })[1]).toBeDisabled();
+  });
+
+  it('updates grouped variants accurately when menu filters exclude options', async () => {
+    setupMenuGroupingMocks();
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Browse Menu/i }));
+    expect(await screen.findByRole('heading', { name: 'Fish Fry' })).toBeInTheDocument();
+
+    // Filter veg -> Fish Fry disappears, Veg Thali stays
+    fireEvent.change(screen.getByLabelText(/Filter menu by dietary type/i), { target: { value: 'veg' } });
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Fish Fry' })).not.toBeInTheDocument());
+    expect(screen.getByRole('heading', { name: 'Veg Thali' })).toBeInTheDocument();
+
+    // Price filter <= 350 leaves only Regular (₹299) inside Veg Thali after clicking Apply
+    fireEvent.change(screen.getByLabelText(/Menu maximum price/i), { target: { value: '350' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Apply$/i }));
+    await waitFor(() => expect(screen.queryByRole('radio', { name: /Large · ₹449/i })).not.toBeInTheDocument());
+    expect(screen.getByText(/^Regular$/i)).toBeInTheDocument();
+    expect(screen.getByText(/^₹299$/i)).toBeInTheDocument();
+  });
+});
