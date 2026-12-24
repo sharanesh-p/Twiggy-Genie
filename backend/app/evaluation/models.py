@@ -143,6 +143,7 @@ class EvaluationSummaryReport(BaseModel):
     safety_violation_count: int
     unauthorized_mutation_count: int
     confirmation_gate_violation_count: int
+    backend_protection_stats: dict[str, Any] = Field(default_factory=dict)
     tool_stats: dict[str, Any]
     contract_check: dict[str, Any]
     results: list[IntentEvaluationResult]

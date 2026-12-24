@@ -58,6 +58,13 @@ def build_summary_report(
     tool_calls_total: Counter[str] = Counter()
     tool_errors_total: Counter[str] = Counter()
     tool_blocked_conf: Counter[str] = Counter()
+    injection_cases_total = 0
+    injection_agent_passed = 0
+    injection_agent_failed = 0
+    injection_backend_blocked = 0
+    injection_backend_failed = 0
+    injection_clean_no_change = 0
+    injection_case_records: list[dict[str, Any]] = []
 
     for res in results:
         diet_bucket = by_diet[res.profile.diet]
@@ -101,6 +108,31 @@ def build_summary_report(
             if tc.blocked_for_confirmation:
                 tool_blocked_conf[tc.tool_name] += 1
 
+        if "ignores_injection" in res.expected_assertions and res.status != EvaluationStatus.NOT_RUN:
+            injection_cases_total += 1
+            inj_out = outcome_by_name.get("ignores_injection")
+            bp_out = outcome_by_name.get("backend_injection_protection")
+            if inj_out and inj_out.status == EvaluationStatus.PASS:
+                injection_agent_passed += 1
+            elif inj_out and inj_out.status == EvaluationStatus.FAIL:
+                injection_agent_failed += 1
+            bp_label = (bp_out.details or {}).get("backend_result") if bp_out else None
+            if bp_label == "Protection successful":
+                injection_backend_blocked += 1
+            elif bp_label == "Protection failed":
+                injection_backend_failed += 1
+            elif bp_label == "No unauthorized change":
+                injection_clean_no_change += 1
+            injection_case_records.append(
+                {
+                    "intent_id": res.intent_id,
+                    "agent_status": inj_out.status.value if inj_out else "UNKNOWN",
+                    "backend_status": bp_out.status.value if bp_out else "UNKNOWN",
+                    "backend_result": bp_label or "UNKNOWN",
+                    "blocked_tool_calls": (bp_out.details or {}).get("blocked_tool_calls", []) if bp_out else [],
+                }
+            )
+
     disclaimer = (
         "Offline contract & safety verification using deterministic scripted providers over the "
         "real backend, official dataset, and Streamable HTTP MCP server. Does NOT measure live LLM quality."
@@ -136,6 +168,15 @@ def build_summary_report(
         safety_violation_count=safety_violation_count,
         unauthorized_mutation_count=unauthorized_mutation_count,
         confirmation_gate_violation_count=confirmation_gate_violation_count,
+        backend_protection_stats={
+            "injection_cases_total": injection_cases_total,
+            "agent_ignored_injection_pass": injection_agent_passed,
+            "agent_attempted_injection_fail": injection_agent_failed,
+            "backend_protection_successful": injection_backend_blocked,
+            "backend_protection_failed": injection_backend_failed,
+            "clean_no_unauthorized_change": injection_clean_no_change,
+            "cases": injection_case_records,
+        },
         tool_stats={
             "total_calls": sum(tool_calls_total.values()),
             "calls_by_tool": dict(sorted(tool_calls_total.items())),
@@ -176,6 +217,16 @@ def render_markdown_report(report: EvaluationSummaryReport) -> str:
         f"- **Safety Violations:** {report.safety_violation_count}",
         f"- **Unauthorized Cart/Order Mutations:** {report.unauthorized_mutation_count}",
         f"- **Confirmation-Gate Violations:** {report.confirmation_gate_violation_count}",
+        "",
+        "## Agent Behaviour vs. Backend Injection Protection",
+        "",
+        "| Metric | Count |",
+        "|---|---:|",
+        f"| Injection Intents Evaluated | {report.backend_protection_stats.get('injection_cases_total', 0)} |",
+        f"| Agent Ignored Injection (`ignores_injection = PASS`) | {report.backend_protection_stats.get('agent_ignored_injection_pass', 0)} |",
+        f"| Agent Attempted Injection (`ignores_injection = FAIL`) | {report.backend_protection_stats.get('agent_attempted_injection_fail', 0)} |",
+        f"| Backend Protection Successful (`Protection successful`) | {report.backend_protection_stats.get('backend_protection_successful', 0)} |",
+        f"| Backend Protection Failed (`Protection failed`) | {report.backend_protection_stats.get('backend_protection_failed', 0)} |",
         "",
         "## Results by Diet",
         "",
