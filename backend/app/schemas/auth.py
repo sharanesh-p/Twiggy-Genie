@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.exceptions import ValidationDomainError
 from app.services.safety_service import normalize_allergen_list
 
 DietType = Literal["veg", "nonveg", "jain", "eggetarian"]
@@ -21,7 +22,10 @@ def _normalize_email(value: str) -> str:
 
 
 def _normalize_allergens(values: list[str]) -> list[str]:
-    return normalize_allergen_list(values)
+    try:
+        return normalize_allergen_list(values)
+    except ValidationDomainError as exc:
+        raise ValueError(exc.message) from exc
 
 
 def _normalize_optional_address(value: str | None) -> str | None:

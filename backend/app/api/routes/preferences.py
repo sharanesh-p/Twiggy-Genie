@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
+from app.schemas.common import ErrorResponse
 from app.schemas.restaurant import (
     PreferenceCatalogItemResponse,
     PreferenceCatalogResponse,
@@ -20,8 +21,10 @@ router = APIRouter(prefix="/preferences", tags=["Food Preferences"])
     description=(
         "Returns the canonical dish types actually present in the official dataset "
         "(serving variants normalized while preserving original dataset IDs), "
-        "optionally filtered by search term, diet, and allergen exclusions."
+        "optionally filtered by search term, diet, and allergen exclusions. "
+        "Omitted or blank diet returns all diets; non-empty invalid diet values return HTTP 400."
     ),
+    responses={400: {"model": ErrorResponse, "description": "Invalid diet or allergen filter"}},
 )
 def get_preference_catalog(
     search: str | None = Query(default=None, max_length=100, description="Search dish or cuisine name"),

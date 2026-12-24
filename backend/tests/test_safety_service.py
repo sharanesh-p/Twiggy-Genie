@@ -2,6 +2,7 @@
 
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
+import json
 from pathlib import Path
 import sys
 
@@ -14,11 +15,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from app.core.exceptions import ValidationDomainError  # noqa: E402
 from app.database.migrations import MIGRATION_VERSION_008, apply_migrations  # noqa: E402
 from app.database.session import Base  # noqa: E402
 from app.models.entities import MenuItem, Restaurant, User  # noqa: E402
+from app.services.preference_catalog import (  # noqa: E402
+    OFFICIAL_DISHES_PATH,
+    build_preference_catalog,
+)
 from app.services.restaurant_service import get_personalized_recommendations  # noqa: E402
 from app.services.safety_service import (  # noqa: E402
+    SUPPORTED_DATASET_ALLERGENS,
     BudgetScope,
     SafetyRejectionReason,
     TrustedSafetyContext,
@@ -28,6 +35,8 @@ from app.services.safety_service import (  # noqa: E402
     evaluate_budget_safety,
     evaluate_diet_safety,
     evaluate_menu_item_safety,
+    get_unsupported_allergens,
+    normalize_allergen_list,
     to_money_decimal,
 )
 from dataset.seed import seed_database  # noqa: E402
@@ -439,3 +448,247 @@ def test_migration_008_distinguishes_official_verified_from_legacy_unverified_di
         assert "Legacy Mystery Curry" not in rec_names
 
     engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# M5.1.1 — Official taxonomy, unsupported allergens, malformed inputs & catalog diet filter
+# ---------------------------------------------------------------------------
+
+
+def test_supported_allergen_taxonomy_matches_official_dataset_and_distinguishes_nuts() -> None:
+    """Tests 1-6: Official dataset taxonomy sync, case/whitespace normalization, no false equivalence."""
+    dishes = json.loads(OFFICIAL_DISHES_PATH.read_text(encoding="utf-8"))
+    dataset_allergens = {
+        str(a).strip().lower()
+        for dish in dishes
+        for a in dish["allergens"]
+    }
+    assert SUPPORTED_DATASET_ALLERGENS == dataset_allergens
+    assert SUPPORTED_DATASET_ALLERGENS == frozenset(
+        {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+    )
+
+    # Distinct categories: peanut != tree_nut, cashew is unsupported and != tree_nut
+    assert get_unsupported_allergens(["  PEANUT ", "Tree_Nut"]) == ()
+    assert get_unsupported_allergens(["cashew"]) == ("cashew",)
+    assert get_unsupported_allergens(["sesame_seed", "PEANUT"]) == ("sesame_seed",)
+
+    tree_nut_only = _make_dish(allergens=["tree_nut"], allergens_verified=True)
+    peanut_ctx = build_safety_context(_make_user(diet="veg", allergens=["peanut"]))
+    assert evaluate_menu_item_safety(peanut_ctx, tree_nut_only).safe is True
+
+    cashew_ctx = build_safety_context(_make_user(diet="veg", allergens=["cashew"]))
+    cashew_dec = evaluate_menu_item_safety(cashew_ctx, tree_nut_only)
+    assert cashew_dec.safe is False
+    assert cashew_dec.reason == SafetyRejectionReason.UNSUPPORTED_ALLERGEN_COVERAGE
+
+
+def test_unsupported_allergens_fail_conservatively_without_false_match_claims() -> None:
+    """Tests 7-13: Unsupported user allergies fail safely even on verified empty dishes."""
+    verified_empty = _make_dish(allergens=[], allergens_verified=True)
+    peanut_dish = _make_dish(allergens=["peanut"], allergens_verified=True)
+
+    # Supported-only user succeeds on verified empty dish
+    supported_ctx = build_safety_context(_make_user(diet="veg", allergens=["peanut"]))
+    assert evaluate_menu_item_safety(supported_ctx, verified_empty).safe is True
+
+    # Unsupported allergen user fails explicitly with UNSUPPORTED_ALLERGEN_COVERAGE
+    sesame_ctx = build_safety_context(_make_user(diet="veg", allergens=["Sesame"]))
+    dec = evaluate_menu_item_safety(sesame_ctx, verified_empty)
+    assert dec.safe is False
+    assert dec.reason == SafetyRejectionReason.UNSUPPORTED_ALLERGEN_COVERAGE
+    assert dec.matched_allergens == ()
+    assert "contains sesame" not in dec.message.lower()
+
+    # Multiple allergens including one unsupported fails conservatively when known allergen doesn't hit
+    mixed_ctx = build_safety_context(
+        _make_user(diet="veg", allergens=["peanut", "sesame"], is_eval=True)
+    )
+    mixed_empty = evaluate_menu_item_safety(mixed_ctx, verified_empty)
+    assert mixed_empty.safe is False
+    assert mixed_empty.reason == SafetyRejectionReason.UNSUPPORTED_ALLERGEN_COVERAGE
+
+    # Known hit alongside unsupported still rejects factually as ALLERGEN_MATCH
+    mixed_hit = evaluate_menu_item_safety(mixed_ctx, peanut_dish)
+    assert mixed_hit.safe is False
+    assert mixed_hit.reason == SafetyRejectionReason.ALLERGEN_MATCH
+    assert mixed_hit.matched_allergens == ("peanut",)
+
+
+def test_malformed_allergen_collections_and_stored_profiles_rejected() -> None:
+    """Tests 14-20: Reject str/bytes/non-str/blank entries and fail conservatively on malformed DB rows."""
+    for bad_collection in (
+        None,
+        "peanut",
+        b"peanut",
+        {"peanut": True},
+        123,
+        [123],
+        [True],
+        [None],
+        [""],
+        ["   "],
+        ["peanut", ""],
+    ):
+        with pytest.raises(ValidationDomainError):
+            normalize_allergen_list(bad_collection)  # type: ignore[arg-type]
+
+    assert normalize_allergen_list(["  Tree_Nut ", "DAIRY", "tree_nut"]) == ["tree_nut", "dairy"]
+
+    # Malformed stored DB User.allergens values never silently degrade into permissive empty []
+    for bad_stored in (None, "peanut", b"peanut", {"a": 1}, [123], [""], ["peanut", "  "]):
+        corrupt_user = User(
+            user_id="usr_corrupt",
+            diet="veg",
+            allergens=bad_stored,  # type: ignore[arg-type]
+        )
+        ctx = build_safety_context(corrupt_user)
+        assert ctx.is_valid is False
+        dec = evaluate_menu_item_safety(ctx, _make_dish(allergens=[], allergens_verified=True))
+        assert dec.safe is False
+        assert dec.reason == SafetyRejectionReason.INVALID_CONTEXT
+        assert str(bad_stored) not in dec.message or bad_stored is None
+
+    # Direct evaluate_allergen_safety also rejects malformed string/element inputs conservatively
+    str_dec = evaluate_allergen_safety(
+        dish_allergens=[],
+        excluded_allergens="peanut",  # type: ignore[arg-type]
+        allergens_verified=True,
+    )
+    assert str_dec.safe is False
+    assert str_dec.reason == SafetyRejectionReason.INVALID_CONTEXT
+
+    # Immutability preserved
+    frozen_ctx = build_safety_context(_make_user(diet="veg", allergens=["sesame"]))
+    with pytest.raises(FrozenInstanceError):
+        frozen_ctx.unsupported_allergens = ()  # type: ignore[misc]
+
+
+def test_allergen_api_paths_register_profile_update_and_eval_token(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Tests 21-27: Consistent validation, preservation, and conservative eval/recommendations across all 3 paths."""
+    seed_database(db_session)
+
+    # 22: Registration rejects malformed allergen payloads
+    for bad_payload in ("peanut", [123], [""], ["   "], [None]):
+        bad_reg = client.post(
+            "/api/auth/register",
+            json={
+                "email": "bad_allergen@example.com",
+                "password": "Password123!",
+                "diet": "veg",
+                "allergens": bad_payload,
+            },
+        )
+        assert bad_reg.status_code == 422, (bad_payload, bad_reg.text)
+
+    # 21: Registration normalizes and preserves unsupported valid allergens
+    good_reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "unsupported_user@example.com",
+            "password": "Password123!",
+            "diet": "veg",
+            "allergens": ["Peanut", "  Cashew  ", "Sesame", "cashew"],
+        },
+    )
+    assert good_reg.status_code == 201
+    user_data = good_reg.json()["user"]
+    assert user_data["allergens"] == ["peanut", "cashew", "sesame"]
+    headers = {"Authorization": f"Bearer {good_reg.json()['access_token']}"}
+
+    # Unsupported allergen prevents recommendations instead of falsely approving dishes
+    rec_unsupported = client.get("/api/restaurants/recommendations", headers=headers)
+    assert rec_unsupported.status_code == 200
+    assert rec_unsupported.json()["excluded_allergens"] == ["cashew", "peanut", "sesame"]
+    assert rec_unsupported.json()["recommended_dishes"] == []
+    assert rec_unsupported.json()["recommended_restaurants"] == []
+
+    # 23-24: Partial update cannot erase restrictions & rejects malformed payloads without wiping stored state
+    city_upd = client.patch("/api/users/me", json={"city": "Chennai"}, headers=headers)
+    assert city_upd.status_code == 200
+    assert city_upd.json()["allergens"] == ["peanut", "cashew", "sesame"]
+
+    null_upd = client.patch("/api/users/me", json={"allergens": None}, headers=headers)
+    assert null_upd.status_code == 200
+    assert null_upd.json()["allergens"] == ["peanut", "cashew", "sesame"]
+
+    for bad_upd in ("peanut", [123], ["  "]):
+        err_upd = client.patch("/api/users/me", json={"allergens": bad_upd}, headers=headers)
+        assert err_upd.status_code == 422
+    assert client.get("/api/users/me", headers=headers).json()["allergens"] == [
+        "peanut",
+        "cashew",
+        "sesame",
+    ]
+
+    # Updating to supported-only unlocks safe recommendations
+    ok_upd = client.patch("/api/users/me", json={"allergens": ["  PEANUT  "]}, headers=headers)
+    assert ok_upd.status_code == 200
+    assert ok_upd.json()["allergens"] == ["peanut"]
+    rec_supported = client.get("/api/restaurants/recommendations", headers=headers)
+    assert rec_supported.status_code == 200
+    assert len(rec_supported.json()["recommended_dishes"]) > 0
+    assert all(
+        "peanut" not in d["item"]["allergens"]
+        for d in rec_supported.json()["recommended_dishes"]
+    )
+
+    # 25-26: Eval token preserves exact {"token": ...} contract and blocks unsupported allergies conservatively
+    eval_bad = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["  "], "city": "Bengaluru", "budget": 500},
+    )
+    assert eval_bad.status_code == 422
+
+    eval_unsup = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["Sesame"], "city": "Bengaluru", "budget": 500},
+    )
+    assert eval_unsup.status_code == 200
+    assert list(eval_unsup.json().keys()) == ["token"]
+    eval_headers = {"Authorization": f"Bearer {eval_unsup.json()['token']}"}
+    assert client.get("/api/users/me", headers=eval_headers).json()["allergens"] == ["sesame"]
+    eval_recs = client.get("/api/restaurants/recommendations", headers=eval_headers)
+    assert eval_recs.status_code == 200
+    assert eval_recs.json()["recommended_dishes"] == []
+    assert eval_recs.json()["recommended_restaurants"] == []
+
+
+def test_preference_catalog_diet_filter_validation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Tests 28-34: All 4 valid diets work, omitted/blank is unrestricted, invalid raises 400."""
+    seed_database(db_session)
+
+    # Unrestricted when omitted or blank
+    unrestricted = client.get("/api/preferences/catalog")
+    assert unrestricted.status_code == 200
+    assert unrestricted.json()["count"] == 46
+
+    blank_diet = client.get("/api/preferences/catalog", params={"diet": "   "})
+    assert blank_diet.status_code == 200
+    assert blank_diet.json()["count"] == 46
+
+    # Supported diets
+    veg = client.get("/api/preferences/catalog", params={"diet": "veg"}).json()
+    nonveg = client.get("/api/preferences/catalog", params={"diet": "nonveg"}).json()
+    jain = client.get("/api/preferences/catalog", params={"diet": "jain"}).json()
+    egg = client.get("/api/preferences/catalog", params={"diet": "eggetarian"}).json()
+
+    assert 0 < len(jain["items"]) < len(veg["items"]) <= len(egg["items"]) <= len(nonveg["items"]) == 46
+    assert all("veg" in item["veg_types"] for item in veg["items"])
+    assert all(item["jain_friendly"] is True and "veg" in item["veg_types"] for item in jain["items"])
+    assert all(any(vt in {"veg", "egg"} for vt in item["veg_types"]) for item in egg["items"])
+
+    # Invalid non-empty diet filters must return 400 and never silently return all 46
+    for bad_diet in ("keto", "pescatarian", "vegan", "invalid"):
+        resp = client.get("/api/preferences/catalog", params={"diet": bad_diet})
+        assert resp.status_code == 400, (bad_diet, resp.text)
+        assert "supported values" in resp.json()["detail"].lower()
+
+        with pytest.raises(ValidationDomainError, match="Unsupported diet filter"):
+            build_preference_catalog(db_session, diet=bad_diet)

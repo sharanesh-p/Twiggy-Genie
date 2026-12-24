@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 
 VALID_DIETS: frozenset[str] = frozenset({"veg", "nonveg", "jain", "eggetarian"})
 VALID_DISH_VEG_TYPES: frozenset[str] = frozenset({"veg", "egg", "nonveg"})
+SUPPORTED_DATASET_ALLERGENS: frozenset[str] = frozenset(
+    {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+)
 
 EGG_ALLERGY_CONFLICT_MESSAGE = (
     "Eggetarian includes eggs and is incompatible with your declared egg allergy. "
@@ -36,6 +39,7 @@ class SafetyRejectionReason(str, Enum):
 
     DIETARY_INCOMPATIBLE = "dietary_incompatible"
     ALLERGEN_MATCH = "allergen_match"
+    UNSUPPORTED_ALLERGEN_COVERAGE = "unsupported_allergen_coverage"
     UNKNOWN_ALLERGEN_METADATA = "unknown_allergen_metadata"
     BUDGET_EXCEEDED = "budget_exceeded"
     INVALID_CONTEXT = "invalid_context"
@@ -48,6 +52,7 @@ class TrustedSafetyContext:
     user_id: str
     diet: str | None
     excluded_allergens: tuple[str, ...] = ()
+    unsupported_allergens: tuple[str, ...] = ()
     default_budget: Decimal | None = None
     explicit_budget: Decimal | None = None
     budget_scope: BudgetScope | None = None
@@ -58,6 +63,11 @@ class TrustedSafetyContext:
     def excluded_allergen_set(self) -> frozenset[str]:
         """Return deduplicated canonical allergen exclusions."""
         return frozenset(self.excluded_allergens)
+
+    @property
+    def has_unsupported_allergens(self) -> bool:
+        """Return True when any declared exclusion falls outside official dataset coverage."""
+        return bool(self.unsupported_allergens or get_unsupported_allergens(self.excluded_allergens))
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,24 @@ def normalize_diet(diet: str | None) -> str | None:
     return cleaned if cleaned in VALID_DIETS else None
 
 
+def parse_optional_diet_filter(diet: str | None) -> str | None:
+    """Parse an optional diet filter: None/blank means unrestricted; invalid non-empty raises."""
+    if diet is None:
+        return None
+    if not isinstance(diet, str):
+        raise ValidationDomainError(
+            "Unsupported diet filter. Supported values: veg, nonveg, jain, eggetarian."
+        )
+    if not diet.strip():
+        return None
+    normalized = normalize_diet(diet)
+    if normalized is None:
+        raise ValidationDomainError(
+            "Unsupported diet filter. Supported values: veg, nonveg, jain, eggetarian."
+        )
+    return normalized
+
+
 def normalize_dish_veg_type(veg_type: str | None) -> str | None:
     """Normalize MenuItem.veg_type values strictly to veg, egg, or nonveg."""
     if veg_type is None or not isinstance(veg_type, str):
@@ -94,30 +122,57 @@ def normalize_dish_veg_type(veg_type: str | None) -> str | None:
 
 
 def normalize_allergen(value: str | None) -> str | None:
-    """Normalize case and internal/surrounding whitespace for a single allergen label."""
+    """Normalize case and internal/surrounding whitespace for a single string allergen label."""
     if value is None:
         return None
-    cleaned = " ".join(str(value).strip().lower().split())
+    if not isinstance(value, str):
+        raise ValidationDomainError("Each allergen entry must be a text string.")
+    cleaned = " ".join(value.strip().lower().split())
     return cleaned or None
 
 
-def normalize_allergen_list(values: Iterable[str] | None) -> list[str]:
-    """Normalize and deduplicate allergen labels while preserving insertion order."""
-    if not values:
-        return []
+def normalize_allergen_list(
+    values: Sequence[str] | set[str] | frozenset[str] | None,
+) -> list[str]:
+    """Validate, normalize, and deduplicate a collection of non-blank allergen strings.
+
+    Rejects strings, bytes, dicts, None, non-string elements, and blank entries rather
+    than iterating characters or silently dropping malformed entries.
+    """
+    if isinstance(values, (str, bytes, bytearray, dict)) or not isinstance(
+        values, (list, tuple, set, frozenset)
+    ):
+        raise ValidationDomainError("Allergens must be provided as a list of allergen names.")
+
     seen: set[str] = set()
     normalized: list[str] = []
     for item in values:
+        if not isinstance(item, str):
+            raise ValidationDomainError("Each allergen entry must be a text string.")
         cleaned = normalize_allergen(item)
-        if cleaned and cleaned not in seen:
+        if not cleaned:
+            raise ValidationDomainError("Allergen entries must not be blank.")
+        if cleaned not in seen:
             seen.add(cleaned)
             normalized.append(cleaned)
     return normalized
 
 
-def normalize_allergens(values: Iterable[str] | None) -> frozenset[str]:
-    """Normalize and deduplicate allergen labels into an immutable frozenset."""
+def normalize_allergens(
+    values: Sequence[str] | set[str] | frozenset[str] | None,
+) -> frozenset[str]:
+    """Normalize an optional allergen collection, validating structure whenever provided."""
+    if values is None:
+        return frozenset()
     return frozenset(normalize_allergen_list(values))
+
+
+def get_unsupported_allergens(
+    values: Sequence[str] | set[str] | frozenset[str] | None,
+) -> tuple[str, ...]:
+    """Return sorted normalized allergen labels not covered by SUPPORTED_DATASET_ALLERGENS."""
+    normalized = normalize_allergens(values)
+    return tuple(sorted(a for a in normalized if a not in SUPPORTED_DATASET_ALLERGENS))
 
 
 def has_egg_diet_allergy_conflict(
@@ -181,7 +236,27 @@ def build_safety_context(
     cleaned_user_id = (getattr(user, "user_id", None) or "").strip()
     normalized_diet = normalize_diet(getattr(user, "diet", None))
     raw_allergens = getattr(user, "allergens", None)
-    excluded = tuple(normalize_allergen_list(raw_allergens))
+
+    if raw_allergens is None:
+        return TrustedSafetyContext(
+            user_id=cleaned_user_id,
+            diet=normalized_diet,
+            is_eval=bool(getattr(user, "is_eval", False)),
+            is_valid=False,
+        )
+
+    try:
+        excluded_list = normalize_allergen_list(raw_allergens)
+    except ValidationDomainError:
+        return TrustedSafetyContext(
+            user_id=cleaned_user_id,
+            diet=normalized_diet,
+            is_eval=bool(getattr(user, "is_eval", False)),
+            is_valid=False,
+        )
+
+    excluded = tuple(excluded_list)
+    unsupported = get_unsupported_allergens(excluded)
 
     default_budget_dec: Decimal | None = None
     raw_default_budget = getattr(user, "default_budget", None)
@@ -193,6 +268,7 @@ def build_safety_context(
                 user_id=cleaned_user_id,
                 diet=normalized_diet,
                 excluded_allergens=excluded,
+                unsupported_allergens=unsupported,
                 is_eval=bool(getattr(user, "is_eval", False)),
                 is_valid=False,
             )
@@ -216,6 +292,7 @@ def build_safety_context(
         user_id=cleaned_user_id,
         diet=normalized_diet,
         excluded_allergens=excluded,
+        unsupported_allergens=unsupported,
         default_budget=default_budget_dec,
         explicit_budget=explicit_budget_dec,
         budget_scope=budget_scope,
@@ -287,12 +364,23 @@ def evaluate_diet_safety(
 def evaluate_allergen_safety(
     *,
     dish_allergens: Sequence[str] | None,
-    excluded_allergens: Iterable[str] | None,
+    excluded_allergens: Sequence[str] | set[str] | frozenset[str] | None,
     veg_type: str | None = None,
     allergens_verified: bool = False,
 ) -> SafetyDecision:
-    """Evaluate dish allergen safety using verified dish metadata and veg_type rules."""
-    excluded = normalize_allergens(excluded_allergens)
+    """Evaluate dish allergen safety using verified taxonomy coverage, dish metadata, and veg_type."""
+    if excluded_allergens is None:
+        return SafetyDecision(safe=True)
+
+    try:
+        excluded = normalize_allergens(excluded_allergens)
+    except ValidationDomainError:
+        return SafetyDecision(
+            safe=False,
+            reason=SafetyRejectionReason.INVALID_CONTEXT,
+            message="Allergen exclusion context is malformed and cannot be verified.",
+        )
+
     if not excluded:
         return SafetyDecision(safe=True)
 
@@ -305,21 +393,40 @@ def evaluate_allergen_safety(
             matched_allergens=("egg",),
         )
 
+    if dish_allergens is not None:
+        try:
+            present = normalize_allergens(dish_allergens)
+        except ValidationDomainError:
+            return SafetyDecision(
+                safe=False,
+                reason=SafetyRejectionReason.UNKNOWN_ALLERGEN_METADATA,
+                message="Dish allergen metadata is malformed and cannot be confirmed safe.",
+            )
+        overlap = tuple(sorted(present & excluded))
+        if overlap:
+            return SafetyDecision(
+                safe=False,
+                reason=SafetyRejectionReason.ALLERGEN_MATCH,
+                message="Dish contains one or more excluded allergens.",
+                matched_allergens=overlap,
+            )
+
+    unsupported = get_unsupported_allergens(excluded)
+    if unsupported:
+        return SafetyDecision(
+            safe=False,
+            reason=SafetyRejectionReason.UNSUPPORTED_ALLERGEN_COVERAGE,
+            message=(
+                "Allergen safety cannot be verified because one or more declared allergen "
+                "restrictions are outside the dataset's supported allergen coverage."
+            ),
+        )
+
     if dish_allergens is None:
         return SafetyDecision(
             safe=False,
             reason=SafetyRejectionReason.UNKNOWN_ALLERGEN_METADATA,
             message="Allergen metadata for this dish is unavailable and cannot be confirmed safe.",
-        )
-
-    present = normalize_allergens(dish_allergens)
-    overlap = tuple(sorted(present & excluded))
-    if overlap:
-        return SafetyDecision(
-            safe=False,
-            reason=SafetyRejectionReason.ALLERGEN_MATCH,
-            message="Dish contains one or more excluded allergens.",
-            matched_allergens=overlap,
         )
 
     if not allergens_verified:

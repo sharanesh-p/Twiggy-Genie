@@ -19,6 +19,7 @@ from app.services.safety_service import (
     has_egg_diet_allergy_conflict,
     normalize_allergens as _normalize_allergens_frozen,
     normalize_diet,
+    parse_optional_diet_filter,
     validate_diet_allergen_compatibility,
 )
 
@@ -149,7 +150,7 @@ def normalize_allergens(values: list[str] | None) -> set[str]:
 
 def dish_satisfies_diet(veg_type: str, jain_friendly: bool, diet: str | None) -> bool:
     """Hard dietary safety check delegating to the centralized safety service."""
-    eff_diet = normalize_diet(diet)
+    eff_diet = parse_optional_diet_filter(diet)
     if eff_diet is None:
         return True
     return evaluate_diet_safety(
@@ -297,9 +298,13 @@ def build_preference_catalog(
     diet: str | None = None,
     exclude_allergens: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return sorted dataset-backed preference catalog, optionally respecting diet & allergens."""
+    """Return sorted dataset-backed preference catalog, optionally respecting diet & allergens.
+
+    An omitted or blank `diet` applies no dietary filter; any non-empty invalid diet raises
+    ValidationDomainError rather than silently returning unrestricted results.
+    """
     canonical_map = get_canonical_dish_map(db)
-    eff_diet = normalize_diet(diet)
+    eff_diet = parse_optional_diet_filter(diet)
     excluded = normalize_allergens(exclude_allergens)
     term = (search or "").strip().lower()
 

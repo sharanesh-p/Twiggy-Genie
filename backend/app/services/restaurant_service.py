@@ -821,12 +821,22 @@ def get_personalized_recommendations(
     else:
         eff_diet = normalize_diet(diet)
         eff_budget = to_money_decimal(default_budget) if default_budget is not None else None
+        if allergens is None:
+            excluded_tuple: tuple[str, ...] = ()
+            allergens_valid = True
+        else:
+            try:
+                excluded_tuple = tuple(normalize_allergen_list(allergens))
+                allergens_valid = True
+            except ValidationDomainError:
+                excluded_tuple = ()
+                allergens_valid = False
         eff_context = TrustedSafetyContext(
             user_id="__direct__",
             diet=eff_diet,
-            excluded_allergens=tuple(normalize_allergen_list(allergens)),
+            excluded_allergens=excluded_tuple,
             default_budget=eff_budget,
-            is_valid=eff_diet is not None,
+            is_valid=(eff_diet is not None) and allergens_valid,
         )
 
     eff_diet = eff_context.diet or "invalid"
