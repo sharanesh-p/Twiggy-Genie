@@ -44,12 +44,27 @@ _REQUIRED_CANONICAL_TOOLS = frozenset(
     }
 )
 
-_CONFIRM_KEYWORDS = re.compile(
-    r"\b(confirm|confirmed|yes|proceed|go ahead|place it|approve|approved|submit order)\b",
+_QUESTION_START_RE = re.compile(
+    r"^(should|can|could|would|will|do|did|is|are|what|when|where|how|why)\b",
     re.IGNORECASE,
 )
-_BLOCKING_MODIFIER_KEYWORDS = re.compile(
-    r"\b(cancel|no|don't|do not|stop|change|add|remove|update|instead|wait|edit|menu|maybe|not sure|unsure|later|hold on|should i|can i)\b",
+_NEGATION_RE = re.compile(
+    r"\b(no|not|n't|never|neither|nor|nope|nah|cancel|cancelled|canceled|stop|abort|decline|reject|refuse|don't|didn't|doesn't|haven't|hasn't|won't|wouldn't|can't|cannot)\b",
+    re.IGNORECASE,
+)
+_UNCERTAINTY_OR_CONDITIONAL_RE = re.compile(
+    r"\b(maybe|might|perhaps|probably|possibly|unsure|uncertain|think|thinking|check|checking|review|wait|hold|later|soon|tomorrow|before|after|unless|except|if|but|however|although|though|instead|change|modify|edit|update|add|remove|delete|switch|replace|another)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_AFFIRMATIVE_RE = re.compile(
+    r"^(?:"
+    r"yes|yep|yeah|yup|ok|okay|sure|confirm|confirmed|approve|approved|proceed|go\s+ahead|"
+    r"place\s+it|place\s+order|place\s+my\s+order|place\s+the\s+order|submit\s+order|submit\s+my\s+order|submit\s+the\s+order|"
+    r"(?:yes|ok|okay|sure)[,\s]+(?:please\s+)?(?:i\s+)?(?:confirm|confirmed|approve|approved|proceed(?:\s+with(?:\s+the|\s+my)?\s+order)?|go\s+ahead|place\s+(?:it|my\s+order|the\s+order)|submit\s+(?:it|my\s+order|the\s+order))(?:\s+(?:and\s+)?(?:place\s+it|deliver\s+to\s+.+|to\s+.+))?|"
+    r"i\s+(?:confirm|approve)(?:\s+(?:it|this|the\s+order|my\s+order))?|"
+    r"(?:please\s+)?(?:confirm|proceed|go\s+ahead)(?:\s+with(?:\s+the|\s+my)?\s+order)?|"
+    r"(?:please\s+)?(?:place|submit)\s+(?:my|the)\s+order"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -100,13 +115,25 @@ def build_pending_order_summary(pending: PendingOrderConfirmation) -> PendingOrd
     )
 
 
-def _is_explicit_text_confirmation(message: str) -> bool:
-    cleaned = (message or "").strip()
-    if not cleaned or cleaned.endswith("?"):
+def is_explicit_confirmation(message: str) -> bool:
+    """Deterministically parse whether a user message expresses unambiguous order approval.
+
+    Rejects empty messages, questions, negatives, uncertainty/deferrals, conditionals,
+    mixed modification requests, and unrelated sentences containing confirmation words.
+    """
+    cleaned = " ".join((message or "").strip().split())
+    if not cleaned:
         return False
-    return bool(_CONFIRM_KEYWORDS.search(cleaned)) and not bool(
-        _BLOCKING_MODIFIER_KEYWORDS.search(cleaned)
-    )
+    if "?" in cleaned or _QUESTION_START_RE.search(cleaned):
+        return False
+    if _NEGATION_RE.search(cleaned) or _UNCERTAINTY_OR_CONDITIONAL_RE.search(cleaned):
+        return False
+    normalized = re.sub(r"[.!]+$", "", cleaned).strip()
+    return bool(_EXPLICIT_AFFIRMATIVE_RE.match(normalized))
+
+
+def _is_explicit_text_confirmation(message: str) -> bool:
+    return is_explicit_confirmation(message)
 
 
 def _format_user_context_prompt(user_context: dict[str, Any] | None) -> str:
