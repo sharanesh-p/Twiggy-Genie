@@ -337,3 +337,361 @@ async def test_cart_change_after_address_change_and_direct_confirm_api_repreview
         )
         assert c_dup.status_code == 400
         assert len((await api_client.get("/api/orders/me", headers=headers)).json()) == 1
+
+
+async def _setup_awaiting_address_session(
+    api_client,
+    headers: dict[str, str],
+) -> tuple[str, list[dict]]:
+    """Populate a cart and trigger an awaiting_address pending confirmation."""
+    menu = (await api_client.get("/api/restaurants/2/menu")).json()
+    avail = [m for m in menu if m["is_available"]]
+    await api_client.post(
+        "/api/cart/items",
+        json={"menu_item_id": avail[0]["id"], "quantity": 1},
+        headers=headers,
+    )
+    t1 = await api_client.post(
+        "/api/chat",
+        json={"message": "Place my order now"},
+        headers=headers,
+    )
+    assert t1.status_code == 200
+    d1 = t1.json()
+    assert d1["requires_confirmation"] is True
+    assert d1["order"] is None
+    assert d1["pending_order"]["confirmation_token"] == "awaiting_address"
+    assert d1["pending_order"]["delivery_address"] is None
+    return d1["session_id"], avail
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_first_confirm_generates_preview_without_placing(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Submitting a valid address on awaiting_address must only issue a preview, never place_order."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw1", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please enter your delivery address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        c1 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": f"  {ADDR_A}  "},
+            headers=headers,
+        )
+        assert c1.status_code == 200
+        d1 = c1.json()
+        assert d1["confirmed"] is False
+        assert d1["requires_confirmation"] is True
+        assert d1["order"] is None
+        assert d1["pending_order"] is not None
+        assert d1["pending_order"]["confirmation_token"] not in ("", "awaiting_address")
+        assert d1["pending_order"]["delivery_address"] == ADDR_A
+        assert (await api_client.get("/api/orders/me", headers=headers)).json() == []
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_second_confirm_places_one_order(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Two-step awaiting_address flow: first confirm generates preview, second confirm places one order."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw2", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please enter your delivery address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        c1 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_A},
+            headers=headers,
+        )
+        assert c1.status_code == 200
+        assert c1.json()["confirmed"] is False
+        assert c1.json()["requires_confirmation"] is True
+        assert c1.json()["order"] is None
+        preview_token = c1.json()["pending_order"]["confirmation_token"]
+        assert preview_token != "awaiting_address"
+
+        c2 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert c2.status_code == 200
+        d2 = c2.json()
+        assert d2["confirmed"] is True
+        assert d2["requires_confirmation"] is False
+        assert d2["pending_order"] is None
+        assert d2["order"] is not None
+        assert d2["order"]["order_status"] == "PLACED"
+        assert d2["order"]["delivery_address"] == ADDR_A
+        orders = (await api_client.get("/api/orders/me", headers=headers)).json()
+        assert len(orders) == 1
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_invalid_short_or_whitespace_preserves_state(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Missing, whitespace, or <5-char address returns 400 and preserves awaiting_address without placing."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw3", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please provide an address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, store):
+        uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        for bad_addr in (None, "", "   ", "abc"):
+            res = await api_client.post(
+                "/api/chat/confirm",
+                json={"session_id": sess_id, "confirm": True, "delivery_address": bad_addr},
+                headers=headers,
+            )
+            assert res.status_code == 400
+            assert "at least 5 characters" in res.json()["detail"]
+
+        pending = store.get_session(sess_id, uid).pending_confirmation
+        assert pending is not None
+        assert pending.confirmation_token == "awaiting_address"
+        assert (await api_client.get("/api/orders/me", headers=headers)).json() == []
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_changed_address_after_preview_rotates_and_requires_approval(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Changing address on the second confirm rotates preview again instead of placing to stale address."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw4", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please provide an address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        c1 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_A},
+            headers=headers,
+        )
+        tok_a = c1.json()["pending_order"]["confirmation_token"]
+
+        c2 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_B},
+            headers=headers,
+        )
+        assert c2.status_code == 200
+        d2 = c2.json()
+        assert d2["confirmed"] is False
+        assert d2["requires_confirmation"] is True
+        assert d2["order"] is None
+        assert d2["pending_order"]["delivery_address"] == ADDR_B
+        assert d2["pending_order"]["confirmation_token"] not in ("awaiting_address", tok_a)
+        assert (await api_client.get("/api/orders/me", headers=headers)).json() == []
+
+        c3 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert c3.status_code == 200
+        assert c3.json()["confirmed"] is True
+        assert c3.json()["order"]["delivery_address"] == ADDR_B
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_cart_changed_after_preview_refreshes_preview(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Modifying the cart after the preview step refreshes confirmation_token without placing prematurely."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw5", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please enter your address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
+        sess_id, avail = await _setup_awaiting_address_session(api_client, headers)
+
+        c1 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_A},
+            headers=headers,
+        )
+        tok_1 = c1.json()["pending_order"]["confirmation_token"]
+
+        await api_client.post(
+            "/api/cart/items",
+            json={"menu_item_id": avail[1]["id"], "quantity": 1},
+            headers=headers,
+        )
+
+        c2 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert c2.status_code == 200
+        d2 = c2.json()
+        assert d2["confirmed"] is False
+        assert d2["requires_confirmation"] is True
+        assert d2["order"] is None
+        assert d2["pending_order"]["confirmation_token"] not in ("awaiting_address", tok_1)
+        assert len(d2["pending_order"]["items"]) == 2
+        assert (await api_client.get("/api/orders/me", headers=headers)).json() == []
+
+        c3 = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert c3.status_code == 200
+        assert c3.json()["confirmed"] is True
+        assert len(c3.json()["order"]["items"]) == 2
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_duplicate_confirm_after_placement_rejected(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Repeating /api/chat/confirm after two-step order placement must fail with 400 and never double-order."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw6", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please provide an address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, _store):
+        _uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_A},
+            headers=headers,
+        )
+        placed = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert placed.status_code == 200
+        assert placed.json()["confirmed"] is True
+
+        dup = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True},
+            headers=headers,
+        )
+        assert dup.status_code == 400
+        assert len((await api_client.get("/api/orders/me", headers=headers)).json()) == 1
+
+
+@pytest.mark.anyio
+async def test_awaiting_address_cancel_clears_pending_and_blocks_subsequent_confirm(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """Cancelling an awaiting_address prompt clears pending state and places zero orders."""
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[LLMToolCall(id="aw7", name="place_order", arguments={})]
+            ),
+            LLMResponse(text="Please provide an address."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, store):
+        uid, headers = await mint_auth_headers(api_client)
+        sess_id, _avail = await _setup_awaiting_address_session(api_client, headers)
+
+        cancelled = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": False},
+            headers=headers,
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["confirmed"] is False
+        assert cancelled.json()["requires_confirmation"] is False
+        assert cancelled.json()["pending_order"] is None
+        assert cancelled.json()["order"] is None
+        assert store.get_session(sess_id, uid).pending_confirmation is None
+
+        after_cancel = await api_client.post(
+            "/api/chat/confirm",
+            json={"session_id": sess_id, "confirm": True, "delivery_address": ADDR_A},
+            headers=headers,
+        )
+        assert after_cancel.status_code == 400
+        assert (await api_client.get("/api/orders/me", headers=headers)).json() == []

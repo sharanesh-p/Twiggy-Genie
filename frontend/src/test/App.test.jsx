@@ -658,4 +658,159 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
     expect(window.localStorage.getItem('twiggy_genie_access_token')).toBeNull();
   });
+
+  it('requires two-step approval when awaiting_address returns a refreshed preview', async () => {
+    setAuthenticatedOnboardedSession('/chat');
+    let confirmCallCount = 0;
+
+    globalThis.fetch = vi.fn((url, options = {}) => {
+      if (url.includes('/api/users/me')) {
+        return jsonResponse(ONBOARDED_USER);
+      }
+      if (url.includes('/api/chat/health')) {
+        return jsonResponse({
+          status: 'ok',
+          llm_configured: true,
+          llm_provider: 'gemini',
+          llm_model: 'gemini-2.5-flash',
+          mcp_connected: true,
+          mcp_server_url: 'http://localhost:8001/mcp',
+          discovered_tools: ['place_order'],
+        });
+      }
+      if (url.includes('/api/cart/')) {
+        return jsonResponse({
+          id: 9,
+          user_id: 'u1',
+          restaurant_id: 2,
+          restaurant_name: 'Dosa Darbar',
+          items: [
+            {
+              id: 1,
+              menu_item_id: 11,
+              item_name: 'Mysore Masala Dosa',
+              quantity: 1,
+              unit_price: 140,
+              subtotal: 140,
+            },
+          ],
+          item_count: 1,
+          total_amount: 140,
+        });
+      }
+      if (url.includes('/api/orders/me')) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith('/api/chat') && options.method === 'POST') {
+        return jsonResponse({
+          session_id: 'sess_two_step',
+          user_id: 'u1',
+          reply: 'Please provide your delivery address to generate an order preview.',
+          tool_calls: [],
+          requires_confirmation: true,
+          pending_order: {
+            confirmation_token: 'awaiting_address',
+            restaurant_id: 2,
+            restaurant_name: 'Dosa Darbar',
+            items: [
+              {
+                menu_item_id: 11,
+                item_name: 'Mysore Masala Dosa',
+                quantity: 1,
+                unit_price: 140,
+                subtotal: 140,
+              },
+            ],
+            item_count: 1,
+            total_amount: 140,
+            delivery_address: null,
+          },
+          order: null,
+        });
+      }
+      if (url.endsWith('/api/chat/confirm') && options.method === 'POST') {
+        confirmCallCount += 1;
+        const body = JSON.parse(options.body);
+        expect(body.session_id).toBe('sess_two_step');
+        expect(body.confirm).toBe(true);
+        expect(body.delivery_address).toBe('42 MG Road, Bengaluru');
+
+        if (confirmCallCount === 1) {
+          return jsonResponse({
+            session_id: 'sess_two_step',
+            user_id: 'u1',
+            confirmed: false,
+            reply: 'Order preview generated for your delivery address. Please review the order summary and confirm to place your order.',
+            order: null,
+            requires_confirmation: true,
+            pending_order: {
+              confirmation_token: 'conf_preview_99',
+              restaurant_id: 2,
+              restaurant_name: 'Dosa Darbar',
+              items: [
+                {
+                  menu_item_id: 11,
+                  item_name: 'Mysore Masala Dosa',
+                  quantity: 1,
+                  unit_price: 140,
+                  subtotal: 140,
+                },
+              ],
+              item_count: 1,
+              total_amount: 140,
+              delivery_address: '42 MG Road, Bengaluru',
+            },
+          });
+        }
+
+        return jsonResponse({
+          session_id: 'sess_two_step',
+          user_id: 'u1',
+          confirmed: true,
+          reply: 'Order #99 has been placed with status PLACED.',
+          order: {
+            id: 99,
+            user_id: 'u1',
+            restaurant_id: 2,
+            restaurant_name: 'Dosa Darbar',
+            total_amount: 140,
+            order_status: 'PLACED',
+            delivery_address: '42 MG Road, Bengaluru',
+            created_at: '2026-12-24T09:00:00Z',
+            items: [],
+          },
+          requires_confirmation: false,
+          pending_order: null,
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(<App />);
+
+    const chatInput = await screen.findByLabelText(/Message Twiggy Genie/i);
+    fireEvent.change(chatInput, { target: { value: 'Place my order' } });
+    fireEvent.click(screen.getByRole('button', { name: /Send/i }));
+
+    expect(await screen.findByRole('heading', { name: /Confirm Your Order/i })).toBeInTheDocument();
+
+    const addrInput = screen.getByLabelText(/Delivery Address/i);
+    fireEvent.change(addrInput, { target: { value: '42 MG Road, Bengaluru' } });
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Order/i }));
+
+    expect(
+      await screen.findByText(/Order preview generated for your delivery address/i)
+    ).toBeInTheDocument();
+    expect(confirmCallCount).toBe(1);
+    expect(screen.queryByText(/Order #99 Confirmed/i)).not.toBeInTheDocument();
+
+    // Active confirmation card remains interactive with refreshed address prefilled for second click
+    const confirmButtons = screen.getAllByRole('button', { name: /Confirm Order/i });
+    const enabledConfirmBtn = confirmButtons.find((btn) => !btn.disabled);
+    expect(enabledConfirmBtn).toBeTruthy();
+    fireEvent.click(enabledConfirmBtn);
+
+    expect(await screen.findByText(/Order #99 Confirmed/i)).toBeInTheDocument();
+    expect(confirmCallCount).toBe(2);
+  });
 });

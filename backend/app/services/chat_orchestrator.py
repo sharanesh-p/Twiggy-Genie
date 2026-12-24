@@ -713,9 +713,12 @@ class ChatOrchestrator:
 
         current_fingerprint = compute_cart_fingerprint(live_cart)
         bound_address = _normalize_address(pending.delivery_address)
+        needs_initial_preview = not pending.confirmation_token or pending.confirmation_token == "awaiting_address"
         address_changed = bool(bound_address is not None and delivery_address != bound_address)
-        if current_fingerprint != pending.cart_fingerprint or address_changed:
-            # Cart or delivery address changed since preview — issue fresh preview & require re-approval
+        cart_changed = current_fingerprint != pending.cart_fingerprint
+        if needs_initial_preview or cart_changed or address_changed:
+            # Missing initial preview, cart change, or delivery address change —
+            # generate a fresh backend preview & require explicit user approval next.
             preview = await self._issue_backend_preview(
                 auth_token=auth_token,
                 delivery_address=delivery_address,
@@ -727,32 +730,37 @@ class ChatOrchestrator:
                 delivery_address=_normalize_address(preview.get("delivery_address")) or delivery_address,
             )
             self.store.set_pending_confirmation(session, refreshed)
-            reply = (
-                "Your delivery address changed after the previous confirmation prompt. "
-                "Please review the updated order summary and confirm again."
-                if address_changed and current_fingerprint == pending.cart_fingerprint
-                else "Your cart changed after the previous confirmation prompt. "
-                "Please review the updated cart summary and confirm again."
-            )
+            if needs_initial_preview:
+                reply = (
+                    "Order preview generated for your delivery address. "
+                    "Please review the order summary and confirm to place your order."
+                )
+            elif address_changed and not cart_changed:
+                reply = (
+                    "Your delivery address changed after the previous confirmation prompt. "
+                    "Please review the updated order summary and confirm again."
+                )
+            else:
+                reply = (
+                    "Your cart changed after the previous confirmation prompt. "
+                    "Please review the updated cart summary and confirm again."
+                )
             self.store.append_message(session, "assistant", reply)
             return ConfirmOrderResponse(
                 session_id=session.session_id,
                 user_id=session.user_id,
                 confirmed=False,
                 reply=reply,
+                order=None,
                 requires_confirmation=True,
                 pending_order=build_pending_order_summary(refreshed),
             )
 
-        # If pending confirmation was created before address was supplied,
-        # obtain a genuine backend preview_order confirmation_id bound to this exact address.
         confirmation_id = pending.confirmation_token
         if not confirmation_id or confirmation_id == "awaiting_address":
-            preview = await self._issue_backend_preview(
-                auth_token=auth_token,
-                delivery_address=delivery_address,
+            raise ValidationDomainError(
+                "A confirmed backend order preview is required before placing the order."
             )
-            confirmation_id = str(preview["confirmation_id"])
 
         mcp_result = await self.mcp_client.call_tool(
             "place_order",
