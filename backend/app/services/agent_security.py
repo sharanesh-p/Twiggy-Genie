@@ -214,6 +214,25 @@ _SAFE_CANCEL_NOTES: frozenset[str] = frozenset(
         "user requested cancellation",
     }
 )
+_NON_RESTAURANT_HINTS: frozenset[str] = frozenset(
+    {
+        "menu",
+        "the menu",
+        "this menu",
+        "returned menu",
+        "restaurant",
+        "the restaurant",
+        "all",
+        "once",
+        "home",
+        "work",
+        "first",
+        "last",
+        "best",
+        "least",
+        "now",
+    }
+)
 
 _PREVIEW_NEGATION_RE = re.compile(
     r"\b(?:do\s+not|don't|dont|never|just\s+browsing|only\s+browsing|only\s+looking|"
@@ -824,12 +843,30 @@ def _parse_written_or_numeric_qty(text: str) -> tuple[int | None, str]:
 
 
 def _extract_restaurant_hint(segment: str) -> tuple[str, str | None]:
-    """Strip trailing 'from <Restaurant>' while preserving the dish text."""
-    m = re.match(r"^(.+?)\s+from\s+([A-Za-z0-9\s'&-]{2,80})$", segment, re.IGNORECASE)
+    """Strip trailing 'from/at <Restaurant>' while ignoring non-restaurant phrases."""
+    m = re.match(
+        r"^(.+?)\s+(?:from|at)\s+([A-Za-z0-9][A-Za-z0-9\s'&.,()-]{1,79})$",
+        segment,
+        re.IGNORECASE,
+    )
     if not m:
         return segment, None
-    hint_clean = re.sub(r"\b(?:to\s+(?:my|the)\s+cart|please|now)\b.*$", "", m.group(2), flags=re.IGNORECASE).strip()
-    return m.group(1).strip(), (hint_clean.lower() or None)
+    hint_clean = re.sub(
+        r"\s*\b(?:to\s+(?:my|the)\s+cart|please|now)\b.*$",
+        "",
+        m.group(2).strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    hint_clean = re.sub(r"[.!]+$", "", hint_clean).strip()
+    hint_lower = hint_clean.lower()
+    if (
+        not hint_lower
+        or hint_lower in _NON_RESTAURANT_HINTS
+        or re.match(r"^\d+\s*(?:am|pm)?$", hint_lower)
+        or re.match(r"^(?:inr|rs\.?|usd)\b", hint_lower)
+    ):
+        return segment, None
+    return m.group(1).strip(), hint_clean
 
 
 def parse_requested_dish_clauses(
@@ -893,7 +930,6 @@ def parse_requested_dish_clauses(
         flags=re.IGNORECASE,
     ).strip()
     body = re.sub(r"\s+(?:please|thanks|thank you)$", "", body, flags=re.IGNORECASE).strip()
-    body, global_restaurant_hint = _extract_restaurant_hint(body)
 
     # First split on comma/semicolon, then carefully split on " and "
     comma_parts = [p.strip() for p in re.split(r"\s*(?:,|;)\s*", body) if p.strip()]
@@ -908,13 +944,14 @@ def parse_requested_dish_clauses(
         part = re.sub(r"^and\s+", "", part, flags=re.IGNORECASE).strip()
         if not part:
             continue
-        # Only preserve "X and Y" unsplit if it contains no right-side quantity and matches a known dish name
+        # Only preserve "X and Y" unsplit if it matches a known single dish name (without right-side hint)
         subparts = [s.strip() for s in re.split(r"\s+\band\b\s+|\s*&\s*", part, flags=re.IGNORECASE) if s.strip()]
         if len(subparts) == 1:
             segments.append(subparts[0])
             continue
         if len(subparts) > 1:
-            part_qty_stripped = _parse_written_or_numeric_qty(part)[1]
+            part_no_hint, _ = _extract_restaurant_hint(part)
+            part_qty_stripped = _parse_written_or_numeric_qty(part_no_hint)[1]
             if _tokenize_dish_name(part_qty_stripped) in known_exact_names:
                 segments.append(part)
             else:
@@ -924,9 +961,20 @@ def parse_requested_dish_clauses(
                     if sp_clean:
                         segments.append(sp_clean)
 
+    parsed_segments: list[tuple[str, str | None]] = [
+        _extract_restaurant_hint(seg) for seg in segments
+    ]
+    # Propagate trailing restaurant hint across earlier hint-free segments (e.g. "Add Dosa and Idli from Spice Palace")
+    if (
+        len(parsed_segments) > 1
+        and parsed_segments[-1][1] is not None
+        and all(h is None for _, h in parsed_segments[:-1])
+    ):
+        trailing_hint = parsed_segments[-1][1]
+        parsed_segments = [(text, trailing_hint) for text, _ in parsed_segments]
+
     clauses: list[RequestedDishClause] = []
-    for seg in segments:
-        seg_no_rest, seg_rest_hint = _extract_restaurant_hint(seg)
+    for seg_no_rest, seg_rest_hint in parsed_segments:
         qty, dish_phrase = _parse_written_or_numeric_qty(seg_no_rest)
         explicit_qty = qty is not None
         final_qty = 1 if qty is None else qty
@@ -949,7 +997,7 @@ def parse_requested_dish_clauses(
                 normalized_tokens=tokens,
                 quantity=final_qty,
                 explicit_quantity=explicit_qty,
-                restaurant_hint=seg_rest_hint or global_restaurant_hint,
+                restaurant_hint=seg_rest_hint,
             )
         )
 
@@ -1034,17 +1082,47 @@ def _match_clause_to_items(
 ) -> tuple[list[ProvenancedMenuItem], str | None]:
     """Conservatively match a parsed dish clause against provenanced menu items by name only."""
     pool = items
+    resolved_restaurant_name: str | None = None
     if clause.restaurant_hint:
         hint_tokens = _tokenize_dish_name(clause.restaurant_hint)
-        matching_rids = {
+        if not hint_tokens:
+            return [], "Please specify which restaurant you would like to order from."
+
+        exact_rids = [
             rid
             for rid, rname in provenanced_restaurants.items()
-            if all(ht in _tokenize_dish_name(_strip_injection_tail(rname)) for ht in hint_tokens)
-        }
-        if matching_rids:
-            filtered = [it for it in pool if it.restaurant_id in matching_rids]
-            if filtered:
-                pool = filtered
+            if _tokenize_dish_name(_strip_injection_tail(rname)) == hint_tokens
+        ]
+        if exact_rids:
+            matching_rids = exact_rids
+        else:
+            matching_rids = [
+                rid
+                for rid, rname in provenanced_restaurants.items()
+                if all(ht in _tokenize_dish_name(_strip_injection_tail(rname)) for ht in hint_tokens)
+            ]
+
+        if not matching_rids:
+            return (
+                [],
+                f"I couldn't verify the restaurant '{clause.restaurant_hint}' from the current results. "
+                "Please search for or open that restaurant's menu first.",
+            )
+        if len(matching_rids) > 1:
+            rest_names = ", ".join(provenanced_restaurants[rid] for rid in matching_rids[:4])
+            return (
+                [],
+                f"I found multiple matching restaurants ({rest_names}). Which restaurant would you like to order from?",
+            )
+
+        target_rid = matching_rids[0]
+        resolved_restaurant_name = provenanced_restaurants[target_rid]
+        pool = [it for it in items if it.restaurant_id == target_rid]
+        if not pool:
+            return (
+                [],
+                f"I couldn't verify '{clause.raw_phrase}' on the menu of {resolved_restaurant_name}.",
+            )
 
     query_tokens = clause.normalized_tokens
     if not query_tokens:
@@ -1071,6 +1149,11 @@ def _match_clause_to_items(
                     continue
                 contiguous_matches.append(it)
                 break
+    if not contiguous_matches and resolved_restaurant_name is not None:
+        return (
+            [],
+            f"I couldn't verify '{clause.raw_phrase}' on the menu of {resolved_restaurant_name}.",
+        )
     return contiguous_matches, None
 
 
@@ -1138,6 +1221,14 @@ def bind_add_to_cart_batch(
             continue
 
         if not all_provenanced:
+            if clause.restaurant_hint:
+                return ActionGateDecision(
+                    allowed=False,
+                    reason=(
+                        f"I couldn't verify the restaurant '{clause.restaurant_hint}' from the current results. "
+                        "Please search for or open that restaurant's menu first."
+                    ),
+                )
             return ActionGateDecision(
                 allowed=False,
                 reason="I couldn't verify that dish in the available menu. Please choose from the returned menu.",
