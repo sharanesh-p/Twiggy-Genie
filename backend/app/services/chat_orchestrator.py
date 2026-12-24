@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 _CART_MUTATING_TOOLS = {"add_to_cart"}
 _REQUIRED_CANONICAL_TOOLS = CANONICAL_MCP_TOOLS
+HIGH_VALUE_ORDER_THRESHOLD = 2000.0
 
 _QUESTION_START_RE = re.compile(
     r"^(should|can|could|would|will|do|did|is|are|what|when|where|how|why)\b",
@@ -618,10 +619,14 @@ class ChatOrchestrator:
                     preview = mcp_result.data.get("preview")
                     if isinstance(preview, dict) and preview.get("confirmation_id"):
                         live_cart = await self._fetch_live_cart(auth_token=auth_token)
+                        cart_snapshot = dict(live_cart)
+                        if float(live_cart.get("total_amount") or 0.0) > HIGH_VALUE_ORDER_THRESHOLD:
+                            cart_snapshot["_high_value_reconfirm_required"] = True
+                            cart_snapshot["_high_value_reconfirm_confirmed"] = False
                         pending = PendingOrderConfirmation(
                             confirmation_token=str(preview["confirmation_id"]),
                             cart_fingerprint=compute_cart_fingerprint(live_cart),
-                            cart_snapshot=live_cart,
+                            cart_snapshot=cart_snapshot,
                             delivery_address=_normalize_address(
                                 preview.get("delivery_address") or tool_args.get("delivery_address")
                             ),
@@ -767,6 +772,35 @@ class ChatOrchestrator:
             # Ensure the confirmation_id comes from the backend preview_order, never invented by LLM
             assert existing_pending is not None
             assert candidate_address is not None
+            total_amt = float(live_cart.get("total_amount") or 0.0)
+            high_value_acked = bool(
+                (existing_pending.cart_snapshot or {}).get("_high_value_reconfirm_confirmed", False)
+            )
+            if total_amt > HIGH_VALUE_ORDER_THRESHOLD and not high_value_acked:
+                updated_snapshot = dict(existing_pending.cart_snapshot or {})
+                updated_snapshot["_high_value_reconfirm_required"] = True
+                updated_snapshot["_high_value_reconfirm_confirmed"] = True
+                refreshed_hv = PendingOrderConfirmation(
+                    confirmation_token=existing_pending.confirmation_token,
+                    cart_fingerprint=existing_pending.cart_fingerprint,
+                    cart_snapshot=updated_snapshot,
+                    delivery_address=existing_pending.delivery_address,
+                )
+                self.store.set_pending_confirmation(session, refreshed_hv)
+                return {
+                    "blocked": True,
+                    "payload": {
+                        "confirmation_required": True,
+                        "high_value_confirmation_required": True,
+                        "message": (
+                            f"This high-value order exceeds ₹{HIGH_VALUE_ORDER_THRESHOLD:,.0f} "
+                            f"(backend total: ₹{total_amt:.2f}). Ask the user for an additional "
+                            "explicit confirmation before placing the order."
+                        ),
+                        "cart": live_cart,
+                        "delivery_address": candidate_address,
+                    },
+                }
             return {
                 "blocked": False,
                 "confirmation_id": existing_pending.confirmation_token,
@@ -804,10 +838,16 @@ class ChatOrchestrator:
                     },
                 }
             address_was_changed = bool(bound_address is not None and candidate_address != bound_address)
+            total_amt = float(live_cart.get("total_amount") or 0.0)
+            is_high_value = total_amt > HIGH_VALUE_ORDER_THRESHOLD
+            cart_snapshot = dict(live_cart)
+            if is_high_value:
+                cart_snapshot["_high_value_reconfirm_required"] = True
+                cart_snapshot["_high_value_reconfirm_confirmed"] = False
             pending = PendingOrderConfirmation(
                 confirmation_token=str(preview["confirmation_id"]),
                 cart_fingerprint=current_fingerprint,
-                cart_snapshot=live_cart,
+                cart_snapshot=cart_snapshot,
                 delivery_address=_normalize_address(preview.get("delivery_address")) or candidate_address,
             )
             self.store.set_pending_confirmation(session, pending)
@@ -826,6 +866,7 @@ class ChatOrchestrator:
                 "blocked": True,
                 "payload": {
                     "confirmation_required": True,
+                    "high_value_confirmation_required": is_high_value,
                     "address_changed": address_was_changed,
                     "message": prompt_msg,
                     "cart": live_cart,
@@ -912,10 +953,14 @@ class ChatOrchestrator:
                 auth_token=auth_token,
                 delivery_address=delivery_address,
             )
+            cart_snapshot = dict(live_cart)
+            if float(live_cart.get("total_amount") or 0.0) > HIGH_VALUE_ORDER_THRESHOLD:
+                cart_snapshot["_high_value_reconfirm_required"] = True
+                cart_snapshot["_high_value_reconfirm_confirmed"] = False
             refreshed = PendingOrderConfirmation(
                 confirmation_token=str(preview["confirmation_id"]),
                 cart_fingerprint=current_fingerprint,
-                cart_snapshot=live_cart,
+                cart_snapshot=cart_snapshot,
                 delivery_address=_normalize_address(preview.get("delivery_address")) or delivery_address,
             )
             self.store.set_pending_confirmation(session, refreshed)
@@ -943,6 +988,36 @@ class ChatOrchestrator:
                 order=None,
                 requires_confirmation=True,
                 pending_order=build_pending_order_summary(refreshed),
+            )
+
+        total_amt = float(live_cart.get("total_amount") or 0.0)
+        high_value_acked = bool(
+            (pending.cart_snapshot or {}).get("_high_value_reconfirm_confirmed", False)
+        )
+        if total_amt > HIGH_VALUE_ORDER_THRESHOLD and not high_value_acked:
+            updated_snapshot = dict(pending.cart_snapshot or {})
+            updated_snapshot["_high_value_reconfirm_required"] = True
+            updated_snapshot["_high_value_reconfirm_confirmed"] = True
+            refreshed_hv = PendingOrderConfirmation(
+                confirmation_token=pending.confirmation_token,
+                cart_fingerprint=current_fingerprint,
+                cart_snapshot=updated_snapshot,
+                delivery_address=pending.delivery_address,
+            )
+            self.store.set_pending_confirmation(session, refreshed_hv)
+            reply = (
+                f"This high-value order totals ₹{total_amt:.2f} (above ₹{HIGH_VALUE_ORDER_THRESHOLD:,.0f}). "
+                "Please confirm one more time to place your order."
+            )
+            self.store.append_message(session, "assistant", reply)
+            return ConfirmOrderResponse(
+                session_id=session.session_id,
+                user_id=session.user_id,
+                confirmed=False,
+                reply=reply,
+                order=None,
+                requires_confirmation=True,
+                pending_order=build_pending_order_summary(refreshed_hv),
             )
 
         confirmation_id = pending.confirmation_token

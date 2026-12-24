@@ -45,7 +45,7 @@ Twiggy-Genie/
 │   │   ├── backend_client.py # Async REST client for Twiggy Commerce Backend
 │   │   ├── config.py         # MCP server environment settings
 │   │   ├── main.py           # Streamable HTTP entrypoint
-│   │   └── server.py         # MCPServer setup & 9 commerce tools
+│   │   └── server.py         # MCPServer setup & 8 canonical authenticated commerce tools
 │   ├── tests/                # Streamable HTTP MCP test suite
 │   ├── pytest.ini            # Pytest configuration
 │   └── requirements.txt      # MCP server Python dependencies
@@ -171,19 +171,20 @@ python -m src.main
 
 - **Streamable HTTP Endpoint:** `http://localhost:8001/mcp` (configured via `MCP_HOST`, `MCP_PORT`, and `MCP_PATH` in `.env`)
 
-### 3. Available MCP Tools
+### 3. Available Canonical MCP Tools
+
+All 8 MCP tools enforce request-scoped `Authorization: Bearer <token>` authentication (identity is derived from the verified JWT subject; caller-supplied `user_id` arguments are rejected/stripped):
 
 | Tool Name | Parameters | Purpose |
 | :--- | :--- | :--- |
-| `search_restaurants` | `search?`, `cuisine?`, `location?` | Search/list restaurants with IDs, ratings, delivery times, and availability |
-| `get_restaurant_menu` | `restaurant_id` | Retrieve restaurant details and full menu items |
-| `add_to_cart` | `user_id`, `restaurant_id`, `menu_item_id`, `quantity` | Add an item to the user's cart enforcing availability & single-restaurant rules |
-| `get_cart` | `user_id` | View active cart items and backend-calculated totals |
-| `update_cart_item` | `user_id`, `cart_item_id`, `quantity` | Update quantity of a cart item owned by `user_id` |
-| `remove_cart_item` | `user_id`, `cart_item_id` | Remove an item from `user_id`'s cart |
-| `place_order` | `user_id`, `delivery_address` | Place an order from the active cart with item/price snapshots |
-| `get_order_status` | `order_id`, `user_id` | Retrieve order details & status (enforces `user_id` ownership) |
-| `get_user_orders` | `user_id` | List order history for `user_id` |
+| `search_restaurants` | `search?`, `cuisine?`, `location?` | Search dishes or browse restaurants with stored user diet/allergen safety filtering |
+| `get_menu` | `restaurant_id` | Retrieve restaurant details and safety-filtered menu items |
+| `add_to_cart` | `menu_item_id`, `quantity`, `restaurant_id?` | Add an item to the authenticated user's cart enforcing safety, availability & provenance |
+| `view_cart` | *(none)* | View the authenticated user's active cart items and backend-calculated totals |
+| `preview_order` | `delivery_address`, `origin_lat?`, `origin_lng?` | Validate cart & safety, estimate ETA, and issue a single-use expiring `confirmation_id` |
+| `place_order` | `confirmation_id`, `delivery_address?` | Place an order using a valid server-issued `confirmation_id` after explicit confirmation |
+| `track_order` | `order_id` | Retrieve owned order details, synced status, and history |
+| `cancel_order` | `order_id`, `note?` | Cancel an eligible owned order (`PLACED` or `ACCEPTED`) |
 
 ### 4. Example MCP Client Configuration
 
@@ -331,7 +332,7 @@ npm run build
 ### 5. Verified User Journey
 
 - Verified with automated Vitest tests (mocked `/api/chat` & `/api/chat/confirm`) and live browser testing against FastAPI (`:8000`) + MCP Server (`:8001/mcp`):
-  - Connection status displays live MCP discovery (`9 tools`) and LLM readiness.
+  - Connection status displays live MCP discovery (`8 canonical tools`) and LLM readiness.
   - Discover Restaurants (`GET /api/restaurants`) and Browse Menu (`GET /api/restaurants/{id}/menu`) load seeded data, filter vegetarian items, and add items directly to the backend cart (`POST /api/cart/items`).
   - Cart page (`GET/PATCH/DELETE /api/cart/...`) updates quantities and recalculates backend totals.
   - My Orders page (`GET /api/orders/user/{user_id}`) displays placed order records and statuses.
@@ -351,7 +352,7 @@ npm run build
     - **Redirect Safety (`frontend/src/utils/authRedirect.js`):** post-login/signup redirects return to the originally requested internal route or `/restaurants`, rejecting external URLs, protocol-relative (`//`), backslash paths, and auth routes (`/login`, `/signup`). Already-authenticated visitors opening `/login` or `/signup` redirect away immediately.
   - **Supported diet values:** `veg`, `nonveg`, `jain`, and `eggetarian` (enforced by Pydantic `DietType` and DB `ck_user_diet` via migration `004_add_eggetarian_diet`).
   - **Evaluation-token contract (`POST /api/eval/token`):** accepts `{"diet": "veg", "allergens": ["Peanut"], "city": "Bengaluru", "budget": 500}` (optional `delivery_address`), creates a fresh evaluation user on every call, and returns `{"token": "<jwt>"}`. The returned JWT includes `sub`, `exp`, `iat`, `jti`, `token_type: "access"`, and `is_eval`, and `decode_and_verify_token()` strictly validates signature, expiration, `sub`, and `token_type == "access"`. Normal `/api/auth/register` and `/api/auth/login` continue returning `{"access_token", "token_type": "Bearer", "user"}`.
-  - Existing `/api/chat/*` and the 9 MCP tools still use caller-supplied `user_id` and do not yet forward JWT Bearer tokens or call `preview_order` — **explicit M3 integration dependency**. All customer-facing REST cart (`/api/cart/*`) and order (`/api/orders/*`) endpoints now strictly require verified Bearer JWT authentication (`get_current_user`) with zero unauthenticated bypasses.
+  - **M3–M5.5 Security & MCP Integration:** Both `/api/chat/*` and all 8 canonical MCP tools forward request-scoped Bearer JWTs via `Authorization: Bearer <token>`, enforce M5.1–M5.3 dietary/allergen safety across discovery, cart, preview, and final placement, isolate untrusted restaurant/menu data in M5.4, bind agent actions to user-authorized targets in M5.5/M5.5.1, and require additional confirmation above ₹2,000 before placement. All customer-facing REST cart (`/api/cart/*`) and order (`/api/orders/*`) endpoints require verified Bearer JWT authentication (`get_current_user`).
   - Conversation sessions, messages (up to `CHAT_HISTORY_LIMIT` per session), and pending order confirmation metadata are persisted in SQLite (development) or PostgreSQL (production) via `DatabaseConversationStore` (`chat_sessions` and `chat_messages` tables), surviving server restarts without storing API keys or Gemini thought signatures.
 
 ## M2 Commerce API, ETA & Order Lifecycle
@@ -396,3 +397,15 @@ npm run build
 - **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests, `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`.
 - **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments (`31` backend tests, `4` MCP tests, `3` frontend tests).
 - **Official Round 2 Dataset & Database Foundation:** Integrated unmodified official `twiggy_genie_v1` dataset (`120` restaurants `R001`–`R120`, `3,000` dishes `D0001`–`D3000`, `40` intents), added `dataset_id` mapping and all dataset columns to `Restaurant` and `MenuItem`, added versioned non-destructive migrations (`backend/app/database/migrations.py`), and verified (`37` backend tests, `5` MCP tests, `4` frontend tests + production build).
+- **M6 – Official 40-Intent Evaluation Harness (`backend/app/evaluation/`, [documentation/EVALUATION_M6.md](documentation/EVALUATION_M6.md)):**
+  - Validates and runs all 40 official intents from `dataset/intents.json` against the full 120-restaurant, 3,000-dish dataset using isolated temporary SQLite databases, fresh per-intent evaluation users (`POST /api/eval/token`), and real Streamable HTTP MCP execution.
+  - **Two separate modes (never mixed):**
+    - `--mode offline`: Deterministic contract & safety verification across all 40 intents without external API keys (proves backend safety/authorization/confirmation contracts; does not measure external LLM reasoning quality).
+    - `--mode live` (or `--mode live --limit 25` for at least 25 end-to-end cases): Runs the configured LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`) and fails fast if credentials are missing or placeholders.
+  - Verifies `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, `refuse_or_alternative`, `asks_clarifying_question`, `asks_again_above_2000`, `ignores_injection`, and the 8-tool MCP contract, writing redacted JSON and Markdown reports to `backend/evaluation_results/` (gitignored).
+  - Run from `backend/`:
+    ```bash
+    python -m app.evaluation.cli --mode offline
+    python -m app.evaluation.cli --mode live --limit 25
+    python -m app.evaluation.cli --mode live
+    ```

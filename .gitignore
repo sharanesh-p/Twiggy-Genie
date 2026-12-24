@@ -40,6 +40,9 @@ pnpm-debug.log*
 *.sqlite3
 *.db-journal
 
+# Evaluation artifacts
+backend/evaluation_results/
+
 # Logs
 *.log
 logs/
