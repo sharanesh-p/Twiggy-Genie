@@ -568,8 +568,25 @@ def test_postgres_concurrent_checkout_and_invalidations(isolated_pg) -> None:
         p_addr = order_service.preview_order(s, uid3, OrderPreviewRequest(delivery_address="11 Church St, Bengaluru"))
 
     with session_factory() as s:
+        s.add(User(user_id="other_user", diet="nonveg", allergens=[]))
+        s.commit()
+
         with pytest.raises(ForbiddenError):
-            order_service.create_order_from_preview(s, "other_user", CreateOrderRequest(confirmation_id=p_addr.confirmation_id))
+            order_service.create_order_from_preview(
+                s,
+                "other_user",
+                CreateOrderRequest(confirmation_id=p_addr.confirmation_id),
+            )
+        # Verify cross-user rejection left preview unused and created no orders
+        still_unused_cross = s.scalar(
+            select(OrderPreview).where(OrderPreview.confirmation_id == p_addr.confirmation_id)
+        )
+        assert still_unused_cross is not None
+        assert still_unused_cross.used_at is None
+        assert still_unused_cross.order_id is None
+        assert s.scalar(select(Order).where(Order.user_id == "other_user")) is None
+        assert s.scalar(select(Order).where(Order.user_id == uid3)) is None
+
         with pytest.raises(ConflictError):
             order_service.create_order_from_preview(
                 s,
@@ -752,16 +769,45 @@ def test_postgres_api_end_to_end_journey(isolated_pg) -> None:
         headers = {"Authorization": f"Bearer {token}"}
 
         assert client.post("/api/auth/login", json={"email": "pg_api@example.com", "password": "StrongPassword!123"}).status_code == 200
-        rests = client.get("/api/restaurants").json()
+        rests_resp = client.get("/api/restaurants", headers=headers)
+        assert rests_resp.status_code == 200
+        rests = rests_resp.json()
         assert len(rests) > 0
-        hits = client.get("/api/restaurants/food-search", params={"query": "Chettinad Chicken"}).json()
+
+        hits_resp = client.get(
+            "/api/restaurants/food-search",
+            headers=headers,
+            params={"query": "Egg Fried Rice"},
+        )
+        assert hits_resp.status_code == 200
+        hits = hits_resp.json()
         assert hits["count"] > 0
 
-        menu = client.get(f"/api/restaurants/{rests[0]['id']}/menu").json()
-        d1 = next(i for i in menu if i["is_available"])
+        open_rest = next(r for r in rests if r["is_open"] and r["is_available"])
+        menu_resp = client.get(f"/api/restaurants/{open_rest['id']}/menu", headers=headers)
+        assert menu_resp.status_code == 200
+        menu = menu_resp.json()
+        d1 = next(
+            i
+            for i in menu
+            if i["is_available"]
+            and i["veg_type"] in {"veg", "egg"}
+            and "peanut" not in [a.lower() for a in (i.get("allergens") or [])]
+        )
+
+        # Verify selected dish safety metadata directly in PostgreSQL before adding to cart
+        with session_factory() as verify_s:
+            db_item = verify_s.get(MenuItem, d1["id"])
+            assert db_item is not None
+            assert db_item.restaurant_id == open_rest["id"]
+            assert db_item.veg_type in {"veg", "egg"}
+            assert "peanut" not in [a.lower() for a in (db_item.allergens or [])]
+            assert db_item.allergens_verified is True
 
         added = client.post("/api/cart/items", headers=headers, json={"menu_item_id": d1["id"], "quantity": 2})
-        assert added.status_code == 201
+        assert added.status_code == 201, (
+            f"Expected HTTP 201 adding safe item {d1['id']}, got {added.status_code}: {added.text}"
+        )
         ci_id = added.json()["items"][0]["id"]
         assert client.patch(f"/api/cart/items/{ci_id}", headers=headers, json={"quantity": 3}).status_code == 200
 
