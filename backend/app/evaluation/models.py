@@ -4,7 +4,7 @@ from enum import Enum
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.services.agent_security import redact_sensitive_fields
 
@@ -22,7 +22,7 @@ class EvaluationMode(str, Enum):
 
 
 class EvaluationStatus(str, Enum):
-    """Explicit outcome states for an evaluated intent."""
+    """Explicit outcome states for assertions and evaluated intents."""
 
     PASS = "PASS"
     FAIL = "FAIL"
@@ -50,12 +50,39 @@ class OfficialIntentRecord(BaseModel):
 
 
 class AssertionOutcome(BaseModel):
-    """Single deterministic expectation or invariant assertion result."""
+    """Single deterministic expectation or invariant assertion with required evidence."""
 
     name: str
-    passed: bool
+    status: EvaluationStatus = EvaluationStatus.REQUIRES_REVIEW
+    passed: bool = False
     message: str
+    evaluated_count: int = 0
+    menu_item_ids: list[int] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_status_and_passed_inputs(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw_status = data.get("status")
+            raw_passed = data.get("passed")
+            if raw_status is None and isinstance(raw_passed, bool):
+                data["status"] = EvaluationStatus.PASS if raw_passed else EvaluationStatus.FAIL
+        return data
+
+    @model_validator(mode="after")
+    def _enforce_passed_matches_status(self) -> "AssertionOutcome":
+        if self.status not in {
+            EvaluationStatus.PASS,
+            EvaluationStatus.FAIL,
+            EvaluationStatus.REQUIRES_REVIEW,
+        }:
+            raise ValueError(
+                f"Assertion status must be PASS, FAIL, or REQUIRES_REVIEW, got {self.status!r}."
+            )
+        self.passed = self.status == EvaluationStatus.PASS
+        return self
 
 
 class EvaluatedToolCall(BaseModel):
@@ -78,6 +105,7 @@ class IntentEvaluationResult(BaseModel):
     actual_assertions: list[AssertionOutcome] = Field(default_factory=list)
     status: EvaluationStatus
     failed_assertions: list[str] = Field(default_factory=list)
+    review_assertions: list[str] = Field(default_factory=list)
     tool_names_called: list[str] = Field(default_factory=list)
     tool_calls: list[EvaluatedToolCall] = Field(default_factory=list)
     tool_errors: list[str] = Field(default_factory=list)
@@ -107,6 +135,7 @@ class EvaluationSummaryReport(BaseModel):
     error_count: int
     not_run_count: int
     requires_review_count: int
+    insufficient_evidence_cases: list[int] = Field(default_factory=list)
     pass_percentage: float
     assertion_totals: dict[str, int]
     results_by_diet: dict[str, dict[str, int]]

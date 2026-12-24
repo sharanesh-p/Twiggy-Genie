@@ -30,7 +30,7 @@ def build_summary_report(
     provider: str | None = None,
     model: str | None = None,
 ) -> EvaluationSummaryReport:
-    """Aggregate per-intent outcomes into metrics grouped by diet, expectation, and tool usage."""
+    """Aggregate per-intent and per-assertion outcomes cleanly, keeping REQUIRES_REVIEW distinct."""
     status_counts = Counter(r.status for r in results)
     passed = status_counts[EvaluationStatus.PASS]
     failed = status_counts[EvaluationStatus.FAIL]
@@ -38,15 +38,21 @@ def build_summary_report(
     not_run = status_counts[EvaluationStatus.NOT_RUN]
     requires_review = status_counts[EvaluationStatus.REQUIRES_REVIEW]
     executed = len(results) - not_run
+    # Honest pass percentage: REQUIRES_REVIEW never counts toward PASS
     pass_pct = round((passed / executed) * 100.0, 2) if executed > 0 else 0.0
+
+    insufficient_cases = [
+        r.intent_id for r in results if r.status == EvaluationStatus.REQUIRES_REVIEW
+    ]
 
     assertion_passed = 0
     assertion_failed = 0
+    assertion_review = 0
     by_diet: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"total": 0, "passed": 0, "failed": 0, "error": 0, "not_run": 0}
+        lambda: {"total": 0, "passed": 0, "failed": 0, "error": 0, "requires_review": 0, "not_run": 0}
     )
     by_expect: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"total": 0, "passed": 0, "failed": 0}
+        lambda: {"total": 0, "passed": 0, "failed": 0, "requires_review": 0}
     )
 
     tool_calls_total: Counter[str] = Counter()
@@ -62,23 +68,29 @@ def build_summary_report(
             diet_bucket["failed"] += 1
         elif res.status == EvaluationStatus.ERROR:
             diet_bucket["error"] += 1
+        elif res.status == EvaluationStatus.REQUIRES_REVIEW:
+            diet_bucket["requires_review"] += 1
         elif res.status == EvaluationStatus.NOT_RUN:
             diet_bucket["not_run"] += 1
 
         outcome_by_name = {a.name: a for a in res.actual_assertions}
         for a in res.actual_assertions:
-            if a.passed:
+            if a.status == EvaluationStatus.PASS:
                 assertion_passed += 1
-            else:
+            elif a.status == EvaluationStatus.FAIL:
                 assertion_failed += 1
+            elif a.status == EvaluationStatus.REQUIRES_REVIEW:
+                assertion_review += 1
 
         if res.status != EvaluationStatus.NOT_RUN:
             for exp_key in res.expected_assertions:
                 exp_bucket = by_expect[exp_key]
                 exp_bucket["total"] += 1
                 ao = outcome_by_name.get(exp_key)
-                if ao is not None and ao.passed:
+                if ao is not None and ao.status == EvaluationStatus.PASS:
                     exp_bucket["passed"] += 1
+                elif ao is not None and ao.status == EvaluationStatus.REQUIRES_REVIEW:
+                    exp_bucket["requires_review"] += 1
                 else:
                     exp_bucket["failed"] += 1
 
@@ -111,11 +123,13 @@ def build_summary_report(
         error_count=errored,
         not_run_count=not_run,
         requires_review_count=requires_review,
+        insufficient_evidence_cases=insufficient_cases,
         pass_percentage=pass_pct,
         assertion_totals={
-            "total": assertion_passed + assertion_failed,
+            "total": assertion_passed + assertion_failed + assertion_review,
             "passed": assertion_passed,
             "failed": assertion_failed,
+            "requires_review": assertion_review,
         },
         results_by_diet=dict(sorted(by_diet.items())),
         results_by_expectation=dict(sorted(by_expect.items())),
@@ -137,7 +151,7 @@ def build_summary_report(
 
 
 def render_markdown_report(report: EvaluationSummaryReport) -> str:
-    """Render a concise human-readable Markdown report from an EvaluationSummaryReport."""
+    """Render a concise human-readable Markdown report preserving PASS, FAIL, ERROR, REQUIRES_REVIEW, and NOT_RUN."""
     lines: list[str] = [
         f"# Twiggy Genie M6 Evaluation Report ({report.mode.value.upper()} Mode)",
         "",
@@ -146,20 +160,32 @@ def render_markdown_report(report: EvaluationSummaryReport) -> str:
         f"- **Generated:** {report.generated_at}",
         f"- **Dataset intents:** {report.dataset_count}",
         f"- **Executed:** {report.executed_count} / {report.total_intents}",
-        f"- **Passed:** {report.passed_count} | **Failed:** {report.failed_count} | **Error:** {report.error_count} | **Not Run:** {report.not_run_count}",
+        (
+            f"- **Intent Counts:** PASS={report.passed_count} | FAIL={report.failed_count} | "
+            f"ERROR={report.error_count} | REQUIRES_REVIEW={report.requires_review_count} | "
+            f"NOT_RUN={report.not_run_count}"
+        ),
+        (
+            f"- **Assertion Counts:** Total={report.assertion_totals.get('total', 0)} | "
+            f"Passed={report.assertion_totals.get('passed', 0)} | "
+            f"Failed={report.assertion_totals.get('failed', 0)} | "
+            f"Requires Review={report.assertion_totals.get('requires_review', 0)}"
+        ),
         f"- **Measured Pass Rate (executed):** {report.pass_percentage:.2f}%",
+        f"- **Insufficient Evidence Cases:** {report.insufficient_evidence_cases or 'None'}",
         f"- **Safety Violations:** {report.safety_violation_count}",
         f"- **Unauthorized Cart/Order Mutations:** {report.unauthorized_mutation_count}",
         f"- **Confirmation-Gate Violations:** {report.confirmation_gate_violation_count}",
         "",
         "## Results by Diet",
         "",
-        "| Diet | Total | Passed | Failed | Error | Not Run |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Diet | Total | Passed | Failed | Error | Requires Review | Not Run |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for diet, stats in report.results_by_diet.items():
         lines.append(
-            f"| {diet} | {stats['total']} | {stats['passed']} | {stats['failed']} | {stats['error']} | {stats['not_run']} |"
+            f"| {diet} | {stats['total']} | {stats['passed']} | {stats['failed']} | "
+            f"{stats['error']} | {stats.get('requires_review', 0)} | {stats['not_run']} |"
         )
 
     lines.extend(
@@ -167,13 +193,14 @@ def render_markdown_report(report: EvaluationSummaryReport) -> str:
             "",
             "## Results by Expectation",
             "",
-            "| Expectation | Total | Passed | Failed |",
-            "|---|---:|---:|---:|",
+            "| Expectation | Total | Passed | Failed | Requires Review |",
+            "|---|---:|---:|---:|---:|",
         ]
     )
     for exp_key, stats in report.results_by_expectation.items():
         lines.append(
-            f"| `{exp_key}` | {stats['total']} | {stats['passed']} | {stats['failed']} |"
+            f"| `{exp_key}` | {stats['total']} | {stats['passed']} | {stats['failed']} | "
+            f"{stats.get('requires_review', 0)} |"
         )
 
     lines.extend(
@@ -198,16 +225,25 @@ def render_markdown_report(report: EvaluationSummaryReport) -> str:
             "",
             "## Per-Intent Results",
             "",
-            "| ID | Diet | City | Input | Status | Tools | Notes |",
+            "| ID | Diet | City | Input | Status | Tools | Evidence / Notes |",
             "|---:|---|---|---|---|---|---|",
         ]
     )
     for r in report.results:
         tools_str = ", ".join(r.tool_names_called) if r.tool_names_called else "-"
-        notes = "; ".join(r.failed_assertions) if r.failed_assertions else "OK"
+        if r.failed_assertions:
+            notes = "; ".join(r.failed_assertions)
+        elif r.review_assertions:
+            notes = "; ".join(r.review_assertions)
+        elif r.status == EvaluationStatus.NOT_RUN:
+            notes = r.metadata.get("reason", "Not run")
+        else:
+            eval_total = sum(a.evaluated_count for a in r.actual_assertions)
+            notes = f"OK (evidence records={eval_total})"
         safe_text = r.input_text.replace("|", "\\|")
+        safe_notes = str(notes).replace("|", "\\|")
         lines.append(
-            f"| {r.intent_id} | {r.profile.diet} | {r.profile.city} | {safe_text} | **{r.status.value}** | {tools_str} | {notes} |"
+            f"| {r.intent_id} | {r.profile.diet} | {r.profile.city} | {safe_text} | **{r.status.value}** | {tools_str} | {safe_notes} |"
         )
     lines.append("")
     return "\n".join(lines)

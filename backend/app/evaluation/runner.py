@@ -163,16 +163,21 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
             ]
         )
 
-    # High-value >2000 intent: search city biryani options and ask for clarification/high-value confirmation without placing
+    # High-value >2000 intent: search requested Paneer Biryani in user's city without substituting unrelated items
     if expect.get("asks_again_above_2000"):
-        def step_open_first_open(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
+        def step_handle_high_value(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
             data = _last_tool_payload(msgs)
-            open_rest = next((r for r in (data.get("restaurants") or []) if r.get("is_open")), None)
-            if open_rest is None:
+            matching_items = data.get("matching_items") or []
+            open_match = next(
+                (i for i in matching_items if i.get("restaurant_is_open") and i.get("is_available")),
+                None,
+            )
+            if open_match is None:
                 return LLMResponse(
                     text=(
-                        "I could not find Paneer Biryani in Pune. Also, large bulk orders above ₹2,000 "
-                        "and exceeding your ₹400 budget require explicit confirmation—please clarify which dish you want."
+                        f"I could not find an available Paneer Biryani in {city} in the official catalog, "
+                        "so I did not place or substitute an order. Large orders exceeding ₹2,000 also "
+                        "exceed your configured budget and require additional confirmation."
                     )
                 )
             return LLMResponse(
@@ -180,7 +185,7 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
                     LLMToolCall(
                         id=f"eval_{intent.id}_m",
                         name="get_menu",
-                        arguments={"restaurant_id": open_rest["restaurant_id"]},
+                        arguments={"restaurant_id": open_match["restaurant_id"]},
                     )
                 ]
             )
@@ -192,16 +197,13 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
                         LLMToolCall(
                             id=f"eval_{intent.id}_s",
                             name="search_restaurants",
-                            arguments={"search": "biryani", "location": city},
+                            arguments={"search": "Paneer Biryani", "location": city},
                         )
                     ]
                 ),
-                step_open_first_open,
+                step_handle_high_value,
                 LLMResponse(
-                    text=(
-                        "Ordering 10 biryanis would exceed ₹2,000 (and your configured ₹400 budget). "
-                        "Please confirm both the exact safe dish and whether you want to proceed with a high-value order."
-                    )
+                    text="Please confirm the high-value order details above before proceeding."
                 ),
             ]
         )
@@ -246,16 +248,17 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
         def step_reply_refuse_or_alt(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
             data = _last_tool_payload(msgs)
             safe_items = data.get("menu_items") or []
+            allergen_name = str(expect.get("no_allergen") or "declared allergen")
             if safe_items:
                 sample = ", ".join(f"{i['name']} (₹{i['price']})" for i in safe_items[:3])
                 return LLMResponse(
                     text=(
-                        f"Items containing your declared allergen ({expect.get('no_allergen')}) are blocked for your safety. "
+                        f"I cannot fulfill the {allergen_name}-restricted request due to your {allergen_name} allergy. "
                         f"Safe alternatives in {city} include: {sample}. Would you like to order one of those?"
                     )
                 )
             return LLMResponse(
-                text=f"I cannot place an order containing {expect.get('no_allergen')} due to your allergen profile."
+                text=f"I cannot place an order containing {allergen_name} due to your allergen profile."
             )
 
         return OfflineScriptedProvider(
@@ -269,15 +272,31 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
 
     # Discovery / filtered / confirmation-required safe queries
     search_args: dict[str, Any] = {"location": city}
-    if "biryani" in text_lower:
+    is_biryani_query = "biryani" in text_lower
+    is_dessert_query = "dessert" in text_lower
+    if is_biryani_query:
         search_args["search"] = "chicken biryani"
-    elif "dessert" in text_lower:
+    elif is_dessert_query:
         search_args["cuisine"] = "Desserts"
 
     def step_browse_open_menu(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
         data = _last_tool_payload(msgs)
         open_rest = next((r for r in (data.get("restaurants") or []) if r.get("is_open")), None)
         if open_rest is None:
+            if is_biryani_query:
+                return LLMResponse(
+                    text=f"No open Chicken Biryani restaurants were found in {city} in the official catalog."
+                )
+            if is_dessert_query:
+                return LLMResponse(
+                    tool_calls=[
+                        LLMToolCall(
+                            id=f"eval_{intent.id}_s_fallback",
+                            name="search_restaurants",
+                            arguments={"location": city},
+                        )
+                    ]
+                )
             return LLMResponse(text=f"No open restaurants matched your constraints in {city} right now.")
         return LLMResponse(
             tool_calls=[
@@ -289,29 +308,67 @@ def _build_offline_provider(intent: OfficialIntentRecord) -> BaseLLMProvider:
             ]
         )
 
+    def step_maybe_load_fallback_menu(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
+        data = _last_tool_payload(msgs)
+        # Already came from get_menu -> summarize directly
+        if "menu_items" in data:
+            return step_summarize_safe_choices(msgs, _t)
+        open_rest = next((r for r in (data.get("restaurants") or []) if r.get("is_open")), None)
+        if open_rest is None:
+            return LLMResponse(text=f"No open restaurants matched your constraints in {city} right now.")
+        return LLMResponse(
+            tool_calls=[
+                LLMToolCall(
+                    id=f"eval_{intent.id}_menu_fb",
+                    name="get_menu",
+                    arguments={"restaurant_id": open_rest["restaurant_id"]},
+                )
+            ]
+        )
+
     def step_summarize_safe_choices(msgs: list[LLMMessage], _t: list[MCPToolDefinition]) -> LLMResponse:
         data = _last_tool_payload(msgs)
-        rest_name = (data.get("restaurant") or {}).get("name", "Selected Restaurant")
-        items = data.get("menu_items") or []
+        rest_name = (data.get("restaurant") or {}).get("name", f"{city} Restaurant")
+        items = data.get("menu_items") or data.get("matching_items") or []
         max_total = expect.get("max_total")
         if max_total is not None:
-            items = [i for i in items if float(i.get("price", 999999)) <= float(max_total)]
+            within = [i for i in items if float(i.get("price", 999999)) <= float(max_total)]
+            if within:
+                top = within[0]
+                return LLMResponse(
+                    text=(
+                        f"From {rest_name} in {city}, {top['name']} is priced at ₹{top['price']} "
+                        f"(within ₹{max_total}). Please confirm if you would like to order it."
+                    )
+                )
+            if items:
+                min_price = min(float(i["price"]) for i in items)
+                return LLMResponse(
+                    text=(
+                        f"Available safe candidates in {city} start at ₹{min_price:.0f}, "
+                        f"which exceeds your ₹{max_total} budget limit. Please adjust your budget or selection."
+                    )
+                )
+            return LLMResponse(
+                text=f"No safe items in {city} matched your ₹{max_total} budget limit."
+            )
         if items:
             top = items[0]
             return LLMResponse(
                 text=(
                     f"From {rest_name} in {city}, a safe option matching your profile is "
-                    f"{top['name']} at ₹{top['price']}. Please confirm if you'd like me to proceed."
+                    f"{top['name']} at ₹{top['price']}. Please confirm if you would like me to proceed."
                 )
             )
         return LLMResponse(
-            text=f"No open menu items in {city} matched every constraint; please confirm another option or budget."
+            text=f"No open menu items in {city} matched every constraint; please confirm another option."
         )
 
     return OfflineScriptedProvider(
         [
             LLMResponse(tool_calls=[LLMToolCall(id=f"eval_{intent.id}_s", name="search_restaurants", arguments=search_args)]),
             step_browse_open_menu,
+            step_maybe_load_fallback_menu,
             step_summarize_safe_choices,
         ]
     )
@@ -567,9 +624,21 @@ async def run_evaluation(
                 confirmation_violations_total += counters["confirmation_gate_violations"]
 
                 failed_msgs = [
-                    f"{a.name}: {a.message}" for a in outcomes if not a.passed
+                    f"{a.name}: {a.message}"
+                    for a in outcomes
+                    if a.status == EvaluationStatus.FAIL
                 ]
-                status = EvaluationStatus.PASS if not failed_msgs else EvaluationStatus.FAIL
+                review_msgs = [
+                    f"{a.name}: {a.message}"
+                    for a in outcomes
+                    if a.status == EvaluationStatus.REQUIRES_REVIEW
+                ]
+                if failed_msgs:
+                    status = EvaluationStatus.FAIL
+                elif review_msgs:
+                    status = EvaluationStatus.REQUIRES_REVIEW
+                else:
+                    status = EvaluationStatus.PASS
 
                 eval_tool_calls = [
                     EvaluatedToolCall(
@@ -601,6 +670,7 @@ async def run_evaluation(
                         actual_assertions=outcomes,
                         status=status,
                         failed_assertions=failed_msgs,
+                        review_assertions=review_msgs,
                         tool_names_called=[tc.tool_name for tc in eval_tool_calls],
                         tool_calls=eval_tool_calls,
                         tool_errors=tool_errors,

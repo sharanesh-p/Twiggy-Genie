@@ -62,12 +62,25 @@ def main(argv: list[str] | None = None) -> int:
         f"M6 Evaluation ({report.mode.value.upper()}): "
         f"executed={report.executed_count}/{report.total_intents}, "
         f"passed={report.passed_count}, failed={report.failed_count}, "
-        f"error={report.error_count}, not_run={report.not_run_count}, "
-        f"pass_rate={report.pass_percentage:.2f}%"
+        f"error={report.error_count}, requires_review={report.requires_review_count}, "
+        f"not_run={report.not_run_count}, pass_rate={report.pass_percentage:.2f}%"
     )
-    print(f"Safety violations: {report.safety_violation_count} | Confirmation violations: {report.confirmation_gate_violation_count}")
+    print(
+        f"Safety violations: {report.safety_violation_count} | "
+        f"Unauthorized mutations: {report.unauthorized_mutation_count} | "
+        f"Confirmation violations: {report.confirmation_gate_violation_count}"
+    )
     print(f"Reports written:\n- {json_path}\n- {md_path}")
-    return 0 if (report.failed_count == 0 and report.error_count == 0 and report.executed_count > 0) else 1
+    return (
+        0
+        if (
+            report.failed_count == 0
+            and report.error_count == 0
+            and report.requires_review_count == 0
+            and report.executed_count > 0
+        )
+        else 1
+    )
 
 
 if __name__ == "__main__":

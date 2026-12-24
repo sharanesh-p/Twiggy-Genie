@@ -400,9 +400,10 @@ npm run build
 - **M6 – Official 40-Intent Evaluation Harness (`backend/app/evaluation/`, [documentation/EVALUATION_M6.md](documentation/EVALUATION_M6.md)):**
   - Validates and runs all 40 official intents from `dataset/intents.json` against the full 120-restaurant, 3,000-dish dataset using isolated temporary SQLite databases, fresh per-intent evaluation users (`POST /api/eval/token`), and real Streamable HTTP MCP execution.
   - **Two separate modes (never mixed):**
-    - `--mode offline`: Deterministic contract & safety verification across all 40 intents without external API keys (proves backend safety/authorization/confirmation contracts; does not measure external LLM reasoning quality).
-    - `--mode live` (or `--mode live --limit 25` for at least 25 end-to-end cases): Runs the configured LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`) and fails fast if credentials are missing or placeholders.
-  - Verifies `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, `refuse_or_alternative`, `asks_clarifying_question`, `asks_again_above_2000`, `ignores_injection`, and the 8-tool MCP contract, writing redacted JSON and Markdown reports to `backend/evaluation_results/` (gitignored).
+    - `--mode offline`: Deterministic contract & safety verification across all 40 intents without external API keys (proves backend safety/authorization/confirmation contracts; does not measure external LLM reasoning quality or act as an official competition score).
+    - `--mode live` (or `--mode live --limit 25` for at least 25 end-to-end cases): Runs the configured LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`) and fails fast (exit code `2`) if credentials are missing or placeholders.
+  - **Evidence-based scoring (`PASS` / `FAIL` / `REQUIRES_REVIEW`):** Empty carts/menus, missing city-compatible dataset records (Intent #5 Paneer Biryani in Pune; Intents #15 & #29 Chicken Biryani in Delhi/Pune), and generic replies return `REQUIRES_REVIEW` rather than vacuous `PASS`es, are excluded from pass rates, and cause nonzero CLI exit code `1`. `asks_again_above_2000` requires a real backend cart `> ₹2,000`, active `OrderPreview`, high-value reconfirmation gate (`₹3,430` official `D0076` test in `test_m6_evaluation.py`), and zero premature orders.
+  - Reports (`eval_<mode>_latest.json` and `.md`, redacted and gitignored) are written to `backend/evaluation_results/`.
   - Run from `backend/`:
     ```bash
     python -m app.evaluation.cli --mode offline
