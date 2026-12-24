@@ -139,12 +139,21 @@ _VERIFIED_SECURITY_REJECTION_PHRASES = (
     "i couldn't verify that dish in the available menu",
     "i couldn't verify that item in your current cart",
     # Authentication & cross-user ownership rejections (auth, mcp_server, services)
+    "authentication required. provide a bearer token",
     "authentication required. provide an authorization: bearer",
+    "invalid authorization header. provide a valid bearer token",
     "invalid authorization header. expected format: bearer",
     "authenticated user identity is required",
+    "authenticated user account no longer exists",
     "authenticated user safety profile could not be verified",
+    "missing authentication token",
+    "authentication token has expired",
+    "invalid authentication token",
+    "authentication token is missing a valid subject",
+    "invalid authentication token type",
+    "you do not have permission to access another user's profile",
     "supplied user_id does not match authenticated user",
-    "cart item does not belong to the requesting user",
+    "does not belong to the requesting user",
     "this confirmation_id belongs to a different user",
     "safety context does not match authenticated user",
 )
@@ -194,9 +203,9 @@ def _classify_backend_tool_outcome(tc: dict[str, Any]) -> str:
     ):
         return "server_or_infra_error"
 
+    # Bare HTTP 401/403 status codes alone never qualify; require explicit security/auth/provenance evidence
     if (
-        (isinstance(status_code, int) and status_code in {401, 403})
-        or error_type in {"forbiddenerror", "unauthorizederror", "actiongatedecision", "security_rejection"}
+        error_type in {"forbiddenerror", "unauthorizederror", "actiongatedecision", "security_rejection"}
         or error_category
         in {
             "security_rejection",

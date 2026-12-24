@@ -757,6 +757,26 @@ class ChatOrchestrator:
                 },
             }
 
+        can_confirm_active_pending = (
+            has_valid_pending_token
+            and confirmed_fingerprint_for_turn is not None
+            and confirmed_fingerprint_for_turn == current_fingerprint
+        )
+        checkout_intent = authorize_preview_order(
+            current_message,
+            confirm_order_flag=confirm_order_flag,
+        )
+        # Never evaluate or accept an unconfirmed place_order when the user did not authorize checkout
+        if not can_confirm_active_pending and not checkout_intent.allowed:
+            return {
+                "blocked": True,
+                "is_error": True,
+                "payload": {
+                    "confirmation_required": False,
+                    "error": checkout_intent.reason,
+                },
+            }
+
         ok_addr, raw_candidate_address, addr_err = resolve_trusted_delivery_address(
             auth_ctx,
             explicit_tool_addr,
