@@ -23,6 +23,7 @@ class MenuItemResponse(BaseModel):
     rating: float | None = None
     is_vegetarian: bool
     is_available: bool
+    image_url: str | None = None
 
 
 class RestaurantResponse(BaseModel):
@@ -46,6 +47,7 @@ class RestaurantResponse(BaseModel):
     price_band: int | None = None
     delivery_time: int | None = None
     is_available: bool
+    image_url: str | None = None
     distance_km: float | None = None
     prep_minutes: int | None = None
     travel_minutes: int | None = None
@@ -74,3 +76,60 @@ class FoodSearchResponse(BaseModel):
     query: str
     count: int
     results: list[FoodSearchMatchResponse]
+
+
+class PreferenceCatalogItemResponse(BaseModel):
+    """Canonical dataset-backed food preference item derived from dataset/dishes.json."""
+
+    name: str
+    slug: str
+    image_url: str | None = None
+    sample_dataset_id: str | None = None
+    variant_count: int
+    matching_dish_count: int
+    restaurant_count: int
+    veg_types: list[str]
+    cuisines: list[str]
+    jain_friendly: bool
+    allergens: list[str]
+    min_price: float
+    max_price: float
+
+
+class PreferenceCatalogResponse(BaseModel):
+    """Catalog of official dish types selectable during onboarding/profile editing."""
+
+    total_canonical_dishes: int
+    count: int
+    items: list[PreferenceCatalogItemResponse]
+
+
+class RecommendedDishResponse(BaseModel):
+    """Personalized dish match respecting hard dietary & allergen safety constraints."""
+
+    restaurant: RestaurantResponse
+    item: MenuItemResponse
+    matches_preference: bool
+    matches_city: bool
+    within_budget: bool
+
+
+class RecommendedRestaurantResponse(BaseModel):
+    """Personalized restaurant match containing at least one safe recommended dish."""
+
+    restaurant: RestaurantResponse
+    safe_dish_count: int
+    preference_match_count: int
+    matches_city: bool
+
+
+class PersonalizedRecommendationsResponse(BaseModel):
+    """Personalized discovery payload scoped to the authenticated user's profile."""
+
+    diet: str
+    excluded_allergens: list[str]
+    city: str
+    has_coordinates: bool
+    food_preferences: list[str]
+    recommended_restaurants: list[RecommendedRestaurantResponse]
+    recommended_dishes: list[RecommendedDishResponse]

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
-from app.models.entities import Order, OrderStatus, OrderStatusHistory
+from app.models.entities import Order, OrderItem, OrderStatus, OrderStatusHistory
 
 LIFECYCLE_SEQUENCE: tuple[OrderStatus, ...] = (
     OrderStatus.PLACED,
@@ -59,7 +59,7 @@ class OrderStatusSimulator:
             select(Order)
             .options(
                 selectinload(Order.restaurant),
-                selectinload(Order.items),
+                selectinload(Order.items).selectinload(OrderItem.menu_item),
                 selectinload(Order.status_history),
             )
             .where(Order.id == order_id)

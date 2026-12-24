@@ -1,0 +1,466 @@
+import React, { useEffect, useState } from 'react';
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
+import { FoodPreferencePicker } from '../components/FoodPreferencePicker';
+import { GenieLogoIcon } from '../components/Icons';
+import { useApp } from '../context/AppContext';
+import {
+  DIET_OPTIONS,
+  getOnboardingPathForUser,
+  OFFICIAL_ALLERGEN_OPTIONS,
+  OFFICIAL_CITIES,
+} from '../utils/authRedirect';
+
+const STEPS = [
+  { id: 1, key: 'personal', label: 'Personal Details', path: '/onboarding/personal' },
+  { id: 2, key: 'preferences', label: 'Food Preferences', path: '/onboarding/preferences' },
+  { id: 3, key: 'location', label: 'Location', path: '/onboarding/location' },
+];
+
+export function OnboardingPage() {
+  const { step } = useParams();
+  const navigate = useNavigate();
+  const { authUser, authInitialized, authLoading, updateProfile } = useApp();
+
+  const [fullName, setFullName] = useState('');
+  const [diet, setDiet] = useState('veg');
+  const [allergens, setAllergens] = useState([]);
+  const [foodPreferences, setFoodPreferences] = useState([]);
+  const [city, setCity] = useState('');
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [coords, setCoords] = useState(null);
+  const [geoStatus, setGeoStatus] = useState(null); // { type: 'loading'|'success'|'error', text }
+  const [errorMsg, setErrorMsg] = useState(null);
+
+  useEffect(() => {
+    if (authUser) {
+      setFullName(authUser.full_name || '');
+      setDiet(authUser.diet || 'veg');
+      setAllergens(Array.isArray(authUser.allergens) ? authUser.allergens : []);
+      setFoodPreferences(Array.isArray(authUser.food_preferences) ? authUser.food_preferences : []);
+      setCity(authUser.city || '');
+      setDeliveryAddress(authUser.delivery_address || '');
+      if (authUser.latitude != null && authUser.longitude != null) {
+        setCoords({ latitude: authUser.latitude, longitude: authUser.longitude });
+      }
+    }
+  }, [authUser]);
+
+  if (!authInitialized) {
+    return (
+      <main className="auth-standalone-shell">
+        <section className="auth-standalone-card wide">Loading your profile...</section>
+      </main>
+    );
+  }
+
+  if (!authUser) {
+    return <Navigate to="/login" replace state={{ from: `/onboarding/${step || 'personal'}` }} />;
+  }
+
+  if (authUser.onboarding_completed) {
+    return <Navigate to="/restaurants" replace />;
+  }
+
+  const activeStepObj = STEPS.find((s) => s.key === step);
+  if (!activeStepObj) {
+    return <Navigate to={getOnboardingPathForUser(authUser)} replace />;
+  }
+
+  const toggleAllergen = (id) => {
+    setAllergens((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSavePersonal = async (e) => {
+    e.preventDefault();
+    if (authLoading) return;
+    setErrorMsg(null);
+
+    const cleanedName = fullName.trim();
+    if (!cleanedName) {
+      setErrorMsg('Please enter your name to personalize Twiggy Genie.');
+      return;
+    }
+
+    const res = await updateProfile({
+      fullName: cleanedName,
+      diet,
+      allergens,
+      onboardingStep: 2,
+    });
+    if (res?.ok) {
+      navigate('/onboarding/preferences');
+    } else {
+      setErrorMsg(res?.error || 'Could not save personal details.');
+    }
+  };
+
+  const handleSavePreferences = async (skip = false) => {
+    if (authLoading) return;
+    setErrorMsg(null);
+    const res = await updateProfile({
+      ...(skip ? {} : { foodPreferences }),
+      onboardingStep: 3,
+    });
+    if (res?.ok) {
+      navigate('/onboarding/location');
+    } else {
+      setErrorMsg(res?.error || 'Could not save food preferences.');
+    }
+  };
+
+  const handleEnableLocation = () => {
+    setErrorMsg(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGeoStatus({
+        type: 'error',
+        text: 'Device location is unavailable in this browser. Please enter your city and address manually below.',
+      });
+      return;
+    }
+
+    setGeoStatus({ type: 'loading', text: 'Requesting device location permission...' });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const nextCoords = {
+          latitude: Number(pos.coords.latitude.toFixed(6)),
+          longitude: Number(pos.coords.longitude.toFixed(6)),
+        };
+        setCoords(nextCoords);
+        setGeoStatus({
+          type: 'success',
+          text: `Location captured (${nextCoords.latitude}, ${nextCoords.longitude}). You can also add your city or address below.`,
+        });
+      },
+      (err) => {
+        if (err.code === 1) {
+          setGeoStatus({
+            type: 'error',
+            text: 'Location permission was denied. Please enter your city and delivery address manually below.',
+          });
+        } else if (err.code === 2) {
+          setGeoStatus({
+            type: 'error',
+            text: 'Location information is currently unavailable. Please enter your location manually below.',
+          });
+        } else if (err.code === 3) {
+          setGeoStatus({
+            type: 'error',
+            text: 'Location request timed out. Please try again or enter your location manually below.',
+          });
+        } else {
+          setGeoStatus({
+            type: 'error',
+            text: 'Could not retrieve device location. Please enter your location manually below.',
+          });
+        }
+      },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+    );
+  };
+
+  const handleCompleteLocation = async (e) => {
+    e.preventDefault();
+    if (authLoading) return;
+    setErrorMsg(null);
+
+    const cleanedCity = city.trim();
+    const cleanedAddress = deliveryAddress.trim();
+
+    if (!cleanedCity && !coords) {
+      setErrorMsg('Please enable device location or enter your city manually.');
+      return;
+    }
+    if (cleanedAddress && cleanedAddress.length < 5) {
+      setErrorMsg('Delivery address must be at least 5 characters if provided.');
+      return;
+    }
+
+    const res = await updateProfile({
+      city: cleanedCity || authUser.city || '',
+      deliveryAddress: cleanedAddress || null,
+      ...(coords ? { latitude: coords.latitude, longitude: coords.longitude } : {}),
+      onboardingCompleted: true,
+      onboardingStep: 4,
+    });
+    if (res?.ok) {
+      navigate('/restaurants', { replace: true });
+    } else {
+      setErrorMsg(res?.error || 'Could not save location and complete onboarding.');
+    }
+  };
+
+  return (
+    <main className="onboarding-shell" aria-label="Twiggy Genie onboarding">
+      <section className="onboarding-card">
+        <div className="onboarding-header">
+          <Link to="/restaurants" className="onboarding-brand" aria-label="Twiggy Genie">
+            <GenieLogoIcon size={34} />
+            <span>Twiggy Genie</span>
+          </Link>
+
+          <div className="onboarding-progress" role="progressbar" aria-valuenow={activeStepObj.id} aria-valuemin={1} aria-valuemax={3}>
+            {STEPS.map((s) => (
+              <div
+                key={s.key}
+                className={`onboarding-step-pill ${s.id === activeStepObj.id ? 'active' : s.id < activeStepObj.id ? 'done' : ''}`}
+              >
+                <span className="onboarding-step-num">{s.id < activeStepObj.id ? '✓' : s.id}</span>
+                <span className="onboarding-step-label">{s.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {errorMsg && (
+          <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
+            {errorMsg}
+          </div>
+        )}
+
+        {activeStepObj.key === 'personal' && (
+          <form onSubmit={handleSavePersonal} className="onboarding-body" noValidate>
+            <div>
+              <h1 className="onboarding-title">Tell us about yourself</h1>
+              <p className="onboarding-subtitle">
+                Your dietary preference and allergens are enforced strictly on all recommendations.
+              </p>
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="onb-name">
+                Your Name
+              </label>
+              <input
+                id="onb-name"
+                type="text"
+                maxLength={120}
+                className="text-input"
+                placeholder="e.g., Meera Krishnan"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                disabled={authLoading}
+                required
+              />
+            </div>
+
+            <div>
+              <div className="field-label">Dietary Preference</div>
+              <div className="diet-choice-grid" role="radiogroup" aria-label="Dietary Preference">
+                {DIET_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={diet === opt.id}
+                    className={`diet-choice-card ${diet === opt.id ? 'selected' : ''}`}
+                    onClick={() => setDiet(opt.id)}
+                  >
+                    <span className={`diet-choice-dot ${opt.id}`} aria-hidden="true" />
+                    <span className="diet-choice-title">{opt.label}</span>
+                    <span className="diet-choice-sub">{opt.subtitle}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="field-label">Allergens to Avoid (optional)</div>
+              <div className="allergen-chip-row">
+                {OFFICIAL_ALLERGEN_OPTIONS.map((alg) => {
+                  const active = allergens.includes(alg.id);
+                  return (
+                    <button
+                      key={alg.id}
+                      type="button"
+                      className={`allergen-chip ${active ? 'selected' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => toggleAllergen(alg.id)}
+                    >
+                      {active ? `✕ ${alg.label}` : alg.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="onboarding-actions">
+              <button type="submit" className="btn-primary onboarding-primary-btn" disabled={authLoading}>
+                {authLoading ? 'Saving...' : 'Continue to Food Preferences'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {activeStepObj.key === 'preferences' && (
+          <div className="onboarding-body">
+            <div>
+              <h1 className="onboarding-title">Tell us what you like?</h1>
+              <p className="onboarding-subtitle">
+                Pick dishes from our official catalog to personalize recommendations. Serving variants
+                are grouped automatically.
+              </p>
+            </div>
+
+            <FoodPreferencePicker
+              selected={foodPreferences}
+              onChange={setFoodPreferences}
+              diet={diet}
+              excludeAllergens={allergens}
+            />
+
+            <div className="onboarding-actions sticky-footer">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={authLoading}
+                onClick={() => navigate('/onboarding/personal')}
+              >
+                ← Back
+              </button>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={authLoading}
+                  onClick={() => handleSavePreferences(true)}
+                >
+                  Skip for now
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary onboarding-primary-btn"
+                  disabled={authLoading}
+                  onClick={() => handleSavePreferences(false)}
+                >
+                  {authLoading ? 'Saving...' : 'Done'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeStepObj.key === 'location' && (
+          <form onSubmit={handleCompleteLocation} className="onboarding-body" noValidate>
+            <div className="location-hero">
+              <div className="location-pin-badge" aria-hidden="true">
+                📍
+              </div>
+              <h1 className="onboarding-title">
+                Set your location to start exploring restaurants near you
+              </h1>
+              <p className="onboarding-subtitle">
+                Enable device location for distance-based delivery estimates, or enter your city and
+                delivery address manually.
+              </p>
+            </div>
+
+            <div className="location-action-box">
+              <button
+                type="button"
+                className="btn-primary onboarding-primary-btn"
+                style={{ width: '100%' }}
+                disabled={geoStatus?.type === 'loading' || authLoading}
+                onClick={handleEnableLocation}
+              >
+                {geoStatus?.type === 'loading'
+                  ? 'Requesting Location...'
+                  : 'Enable Device Location'}
+              </button>
+              {geoStatus && (
+                <div
+                  className={`alert ${geoStatus.type === 'success' ? 'success' : geoStatus.type === 'error' ? 'warning' : ''}`}
+                  role="status"
+                  style={{ marginTop: 10 }}
+                >
+                  {geoStatus.text}
+                </div>
+              )}
+            </div>
+
+            <div className="location-divider">
+              <span>or Enter Your Location Manually</span>
+            </div>
+
+            <div className="form-row-2col">
+              <div>
+                <label className="field-label" htmlFor="onb-city">
+                  City
+                </label>
+                <select
+                  id="onb-city"
+                  className="text-input"
+                  value={OFFICIAL_CITIES.includes(city) ? city : city ? '__custom__' : ''}
+                  onChange={(e) => {
+                    if (e.target.value !== '__custom__') setCity(e.target.value);
+                  }}
+                  disabled={authLoading}
+                >
+                  <option value="">Select city</option>
+                  {OFFICIAL_CITIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                  {city && !OFFICIAL_CITIES.includes(city) && (
+                    <option value="__custom__">{city}</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="field-label" htmlFor="onb-city-custom">
+                  Or type another city
+                </label>
+                <input
+                  id="onb-city-custom"
+                  type="text"
+                  maxLength={100}
+                  className="text-input"
+                  placeholder="e.g., Bengaluru"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  disabled={authLoading}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="onb-address">
+                Delivery Address / Locality (optional)
+              </label>
+              <input
+                id="onb-address"
+                type="text"
+                maxLength={300}
+                className="text-input"
+                placeholder="e.g., 42 MG Road, Indiranagar, Bengaluru"
+                value={deliveryAddress}
+                onChange={(e) => setDeliveryAddress(e.target.value)}
+                disabled={authLoading}
+              />
+            </div>
+
+            <div className="onboarding-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={authLoading}
+                onClick={() => navigate('/onboarding/preferences')}
+              >
+                ← Back
+              </button>
+              <button
+                type="submit"
+                className="btn-primary onboarding-primary-btn"
+                disabled={authLoading}
+              >
+                {authLoading ? 'Finishing...' : 'Finish & Explore Food'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+    </main>
+  );
+}

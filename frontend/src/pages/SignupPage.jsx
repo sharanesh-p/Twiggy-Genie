@@ -5,6 +5,7 @@ import { useApp } from '../context/AppContext';
 import {
   buildSafeFromState,
   EMAIL_PATTERN,
+  getOnboardingPathForUser,
   parseAllergensInput,
   resolveAuthRedirectTarget,
 } from '../utils/authRedirect';
@@ -35,7 +36,10 @@ export function SignupPage() {
   }, [setAuthError]);
 
   if (authInitialized && authUser) {
-    return <Navigate to={redirectTarget} replace />;
+    const dest = authUser.onboarding_completed === false
+      ? getOnboardingPathForUser(authUser)
+      : redirectTarget;
+    return <Navigate to={dest} replace />;
   }
 
   const clearFieldError = (field) => {
@@ -123,7 +127,7 @@ export function SignupPage() {
     if (res?.ok) {
       setPassword('');
       setConfirmPassword('');
-      navigate(redirectTarget, { replace: true });
+      navigate(getOnboardingPathForUser(res.user), { replace: true });
     }
   };
 

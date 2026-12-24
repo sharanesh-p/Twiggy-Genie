@@ -3,12 +3,15 @@
 from fastapi import APIRouter, Depends, Path, Query, Response
 from sqlalchemy.orm import Session
 
+from app.api.dependencies.auth import get_current_user
 from app.database.session import get_db
+from app.models.entities import User
 from app.schemas.common import ErrorResponse
 from app.schemas.restaurant import (
     FoodSearchMatchResponse,
     FoodSearchResponse,
     MenuItemResponse,
+    PersonalizedRecommendationsResponse,
     RestaurantDetailResponse,
     RestaurantResponse,
 )
@@ -71,6 +74,38 @@ def list_restaurants(
 
 
 @router.get(
+    "/recommendations",
+    response_model=PersonalizedRecommendationsResponse,
+    summary="Get personalized restaurant and dish recommendations",
+    description=(
+        "Returns restaurants and dishes tailored to the authenticated user's saved "
+        "location, budget, and food preferences while strictly enforcing dietary and "
+        "allergen exclusions as hard constraints."
+    ),
+    responses={401: {"model": ErrorResponse, "description": "Unauthorized"}},
+)
+def get_recommendations(
+    limit_dishes: int = Query(default=24, ge=1, le=100),
+    limit_restaurants: int = Query(default=12, ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> PersonalizedRecommendationsResponse:
+    data = restaurant_service.get_personalized_recommendations(
+        db=db,
+        diet=current_user.diet,
+        allergens=current_user.allergens,
+        food_preferences=current_user.food_preferences,
+        city=current_user.city,
+        latitude=current_user.latitude,
+        longitude=current_user.longitude,
+        default_budget=current_user.default_budget,
+        limit_dishes=limit_dishes,
+        limit_restaurants=limit_restaurants,
+    )
+    return PersonalizedRecommendationsResponse(**data)
+
+
+@router.get(
     "/food-search",
     response_model=FoodSearchResponse,
     summary="Search menu items by food query",
@@ -92,8 +127,15 @@ def search_food_items(
     max_eta: int | None = Query(default=None, gt=0, description="Maximum approximate ETA in minutes"),
     origin_lat: float | None = Query(default=None, ge=-90, le=90, description="Optional customer latitude"),
     origin_lng: float | None = Query(default=None, ge=-180, le=180, description="Optional customer longitude"),
+    jain_friendly: bool | None = Query(default=None, description="Optional Jain-friendly filter"),
+    exclude_allergens: str | None = Query(default=None, max_length=250, description="Optional comma-separated allergens to exclude"),
     db: Session = Depends(get_db),
 ) -> FoodSearchResponse:
+    excluded_list = (
+        [a.strip() for a in exclude_allergens.split(",") if a.strip()]
+        if exclude_allergens
+        else None
+    )
     matches = restaurant_service.search_food_items(
         db=db,
         query=query,
@@ -108,11 +150,13 @@ def search_food_items(
         max_eta=max_eta,
         origin_lat=origin_lat,
         origin_lng=origin_lng,
+        jain_friendly=jain_friendly,
+        exclude_allergens=excluded_list,
     )
     results = [
         FoodSearchMatchResponse(
-            restaurant=RestaurantResponse.model_validate(m.restaurant),
-            item=MenuItemResponse.model_validate(m.item),
+            restaurant=RestaurantResponse(**restaurant_service.serialize_restaurant_dict(m.restaurant)),
+            item=MenuItemResponse(**restaurant_service.serialize_menu_item_dict(m.item)),
             relevance_score=m.relevance_score,
         )
         for m in matches
@@ -136,7 +180,12 @@ def get_restaurant(
     db: Session = Depends(get_db),
 ) -> RestaurantDetailResponse:
     restaurant = restaurant_service.get_restaurant(db=db, restaurant_id=restaurant_id)
-    return RestaurantDetailResponse.model_validate(restaurant)
+    rest_dict = restaurant_service.serialize_restaurant_dict(restaurant)
+    rest_dict["menu_items"] = [
+        MenuItemResponse(**restaurant_service.serialize_menu_item_dict(item))
+        for item in restaurant.menu_items
+    ]
+    return RestaurantDetailResponse(**rest_dict)
 
 
 @router.get(
@@ -175,4 +224,7 @@ def get_restaurant_menu(
         spice_level=spice_level,
         max_spice_level=max_spice_level,
     )
-    return [MenuItemResponse.model_validate(item) for item in items]
+    return [
+        MenuItemResponse(**restaurant_service.serialize_menu_item_dict(item))
+        for item in items
+    ]

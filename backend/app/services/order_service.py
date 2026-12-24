@@ -37,6 +37,7 @@ from app.schemas.order import (
 )
 from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 from app.services.order_simulator import OrderStatusSimulator
+from app.services.preference_catalog import resolve_dish_image_url
 
 
 def _to_money(value: Decimal | float | int | str) -> Decimal:
@@ -81,6 +82,11 @@ def _build_order_response(order: Order) -> OrderResponse:
             quantity=item.quantity,
             unit_price=float(_to_money(item.unit_price)),
             subtotal=float(_to_money(_to_money(item.unit_price) * item.quantity)),
+            image_url=resolve_dish_image_url(
+                item.menu_item.dataset_id if item.menu_item else None,
+                item.item_name,
+                item.menu_item.image_url if item.menu_item else None,
+            ),
         )
         for item in order.items
     ]
@@ -369,7 +375,7 @@ def create_order_from_preview(
         select(Order)
         .options(
             selectinload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(OrderItem.menu_item),
             selectinload(Order.status_history),
         )
         .where(Order.id == order.id)

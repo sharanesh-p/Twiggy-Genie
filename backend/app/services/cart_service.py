@@ -29,6 +29,7 @@ from app.schemas.cart import (
     CartResponse,
     UpdateCartItemRequest,
 )
+from app.services.preference_catalog import resolve_dish_image_url
 
 MAX_ITEM_QUANTITY = 50
 
@@ -92,6 +93,11 @@ def _build_cart_response(cart: Cart | None, user_id: str) -> CartResponse:
                 quantity=item.quantity,
                 unit_price=float(unit_price_dec),
                 subtotal=float(subtotal_dec),
+                image_url=resolve_dish_image_url(
+                    item.menu_item.dataset_id,
+                    item.menu_item.name,
+                    item.menu_item.image_url,
+                ),
             )
         )
 

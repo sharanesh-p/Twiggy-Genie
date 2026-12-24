@@ -5,6 +5,7 @@ import { useApp } from '../context/AppContext';
 import {
   buildSafeFromState,
   EMAIL_PATTERN,
+  getOnboardingPathForUser,
   resolveAuthRedirectTarget,
 } from '../utils/authRedirect';
 
@@ -26,7 +27,10 @@ export function LoginPage() {
   }, [setAuthError]);
 
   if (authInitialized && authUser) {
-    return <Navigate to={redirectTarget} replace />;
+    const dest = authUser.onboarding_completed === false
+      ? getOnboardingPathForUser(authUser)
+      : redirectTarget;
+    return <Navigate to={dest} replace />;
   }
 
   const handleSubmit = async (e) => {
@@ -57,7 +61,10 @@ export function LoginPage() {
     const res = await login({ email: trimmedEmail, password });
     if (res?.ok) {
       setPassword('');
-      navigate(redirectTarget, { replace: true });
+      const nextRoute = res.user?.onboarding_completed === false
+        ? getOnboardingPathForUser(res.user)
+        : redirectTarget;
+      navigate(nextRoute, { replace: true });
     }
   };
 

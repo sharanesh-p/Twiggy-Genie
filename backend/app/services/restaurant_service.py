@@ -9,6 +9,15 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.exceptions import NotFoundError, ValidationDomainError
 from app.models.entities import MenuItem, Restaurant
 from app.services.eta_service import compute_city_centers, estimate_delivery_eta
+from app.services.preference_catalog import (
+    dish_avoids_allergens,
+    dish_satisfies_diet,
+    normalize_allergens,
+    normalize_base_dish_name,
+    normalize_diet,
+    resolve_dish_image_url,
+    resolve_restaurant_image_url,
+)
 
 _STOP_WORDS = {
     "a",
@@ -460,6 +469,7 @@ def list_restaurants_with_meta(
                 "price_band": r.price_band,
                 "delivery_time": r.delivery_time,
                 "is_available": r.is_available,
+                "image_url": resolve_restaurant_image_url(r.dataset_id, r.image_url),
                 **eta_dict,
             }
         )
@@ -530,6 +540,8 @@ def search_food_items(
     max_eta: int | None = None,
     origin_lat: float | None = None,
     origin_lng: float | None = None,
+    jain_friendly: bool | None = None,
+    exclude_allergens: list[str] | None = None,
 ) -> list[FoodMatch]:
     """Search menu items relevant to a food query with full restaurant/dish filtering and ETA."""
     if min_price is not None and max_price is not None and min_price > max_price:
@@ -579,8 +591,17 @@ def search_food_items(
         stmt = stmt.where(MenuItem.price <= max_price)
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= min_rating)
+    if jain_friendly is not None:
+        stmt = stmt.where(MenuItem.jain_friendly.is_(jain_friendly))
 
     rows = db.execute(stmt).all()
+    excluded_set = normalize_allergens(exclude_allergens)
+    if excluded_set:
+        rows = [
+            (item, restaurant)
+            for item, restaurant in rows
+            if dish_avoids_allergens(item.allergens, excluded_set)
+        ]
 
     anchor_tokens = [tok for tok in query_tokens if tok in _ANCHOR_TERMS]
     # If query has multiple words and no known anchor word matched _ANCHOR_TERMS,
@@ -718,3 +739,193 @@ def get_restaurant_menu(
         MenuItem.id.asc(),
     )
     return list(db.scalars(stmt).all())
+
+
+def serialize_restaurant_dict(
+    r: Restaurant,
+    *,
+    eta_dict: dict | None = None,
+) -> dict:
+    """Build a RestaurantResponse-compatible dict with resolved image_url."""
+    return {
+        "id": r.id,
+        "dataset_id": r.dataset_id,
+        "name": r.name,
+        "city": r.city,
+        "cuisine": r.cuisine,
+        "description": r.description,
+        "cuisine_type": r.cuisine_type,
+        "location": r.location,
+        "latitude": r.latitude,
+        "longitude": r.longitude,
+        "rating": r.rating,
+        "opening_hours": r.opening_hours,
+        "is_open": r.is_open,
+        "price_band": r.price_band,
+        "delivery_time": r.delivery_time,
+        "is_available": r.is_available,
+        "image_url": resolve_restaurant_image_url(r.dataset_id, r.image_url),
+        **(eta_dict or {}),
+    }
+
+
+def serialize_menu_item_dict(item: MenuItem) -> dict:
+    """Build a MenuItemResponse-compatible dict with resolved image_url."""
+    return {
+        "id": item.id,
+        "dataset_id": item.dataset_id,
+        "restaurant_id": item.restaurant_id,
+        "name": item.name,
+        "description": item.description,
+        "category": item.category,
+        "veg_type": item.veg_type,
+        "jain_friendly": item.jain_friendly,
+        "spice_level": item.spice_level,
+        "allergens": list(item.allergens or []),
+        "price": float(item.price),
+        "prep_minutes": item.prep_minutes,
+        "rating": item.rating,
+        "is_vegetarian": item.veg_type == "veg",
+        "is_available": item.is_available,
+        "image_url": resolve_dish_image_url(item.dataset_id, item.name, item.image_url),
+    }
+
+
+def get_personalized_recommendations(
+    db: Session,
+    *,
+    diet: str,
+    allergens: list[str] | None,
+    food_preferences: list[str] | None,
+    city: str | None,
+    latitude: float | None,
+    longitude: float | None,
+    default_budget: float | None,
+    limit_dishes: int = 24,
+    limit_restaurants: int = 12,
+) -> dict:
+    """Compute personalized restaurants and dishes respecting hard dietary/allergen safety rules."""
+    eff_diet = normalize_diet(diet) or "veg"
+    excluded = normalize_allergens(allergens)
+    pref_set = {normalize_base_dish_name(p).lower() for p in (food_preferences or []) if p and p.strip()}
+    user_city = (city or "").strip().lower()
+    has_coords = latitude is not None and longitude is not None
+    budget_val = float(default_budget) if default_budget is not None else None
+
+    rows = db.execute(
+        select(MenuItem, Restaurant).join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+    ).all()
+
+    city_centers = compute_city_centers(db)
+    eta_cache: dict[int, dict] = {}
+    safe_dishes: list[tuple[dict, dict, bool, bool, bool, float, float]] = []
+    rest_stats: dict[int, dict] = {}
+
+    for item, rest in rows:
+        # HARD SAFETY CONSTRAINTS — never overridden by preference or location ranking
+        if not dish_satisfies_diet(item.veg_type, item.jain_friendly, eff_diet):
+            continue
+        if not dish_avoids_allergens(item.allergens, excluded):
+            continue
+
+        base_name_lower = normalize_base_dish_name(item.name).lower()
+        matches_pref = base_name_lower in pref_set
+        rest_city = (rest.city or rest.location or "").strip().lower()
+        matches_city = bool(user_city and rest_city and user_city in rest_city)
+        within_budget = bool(budget_val is not None and float(item.price) <= budget_val)
+
+        if rest.id not in eta_cache:
+            est = estimate_delivery_eta(
+                rest,
+                prep_minutes=item.prep_minutes if item.prep_minutes is not None else 0,
+                origin_lat=latitude if has_coords else None,
+                origin_lng=longitude if has_coords else None,
+                city_centers=city_centers,
+            )
+            eta_cache[rest.id] = {
+                "distance_km": est.distance_km,
+                "prep_minutes": est.prep_minutes if item.prep_minutes is not None else None,
+                "travel_minutes": est.travel_minutes,
+                "estimated_eta_minutes": est.estimated_eta_minutes,
+                "eta_source": est.eta_source,
+                "eta_is_approximate": est.is_approximate,
+            }
+
+        rest_dict = serialize_restaurant_dict(rest, eta_dict=eta_cache[rest.id])
+        item_dict = serialize_menu_item_dict(item)
+        dist_sort = (
+            float(eta_cache[rest.id]["distance_km"])
+            if has_coords and eta_cache[rest.id]["distance_km"] is not None
+            else 99999.0
+        )
+
+        safe_dishes.append(
+            (rest_dict, item_dict, matches_pref, matches_city, within_budget, dist_sort, float(item.rating or 0.0))
+        )
+
+        rs = rest_stats.get(rest.id)
+        if rs is None:
+            rs = {
+                "restaurant": rest_dict,
+                "safe_dish_count": 0,
+                "pref_names": set(),
+                "matches_city": matches_city,
+                "dist_sort": dist_sort,
+            }
+            rest_stats[rest.id] = rs
+        rs["safe_dish_count"] += 1
+        if matches_pref:
+            rs["pref_names"].add(base_name_lower)
+
+    safe_dishes.sort(
+        key=lambda row: (
+            not (row[0]["is_open"] and row[0]["is_available"]),
+            not row[1]["is_available"],
+            not row[2],  # matches preference
+            not row[3],  # matches city
+            row[5] if has_coords else 0.0,  # distance when permitted
+            not row[4],  # within budget
+            -row[6],     # dish rating
+            -float(row[0]["rating"] or 0.0),
+            row[1]["id"],
+        )
+    )
+
+    ranked_restaurants = sorted(
+        rest_stats.values(),
+        key=lambda rs: (
+            not (rs["restaurant"]["is_open"] and rs["restaurant"]["is_available"]),
+            not rs["matches_city"],
+            -len(rs["pref_names"]),
+            rs["dist_sort"] if has_coords else 0.0,
+            -float(rs["restaurant"]["rating"] or 0.0),
+            rs["restaurant"]["id"],
+        ),
+    )
+
+    return {
+        "diet": eff_diet,
+        "excluded_allergens": sorted(excluded),
+        "city": (city or "").strip(),
+        "has_coordinates": has_coords,
+        "food_preferences": list(food_preferences or []),
+        "recommended_restaurants": [
+            {
+                "restaurant": rs["restaurant"],
+                "safe_dish_count": rs["safe_dish_count"],
+                "preference_match_count": len(rs["pref_names"]),
+                "matches_city": rs["matches_city"],
+            }
+            for rs in ranked_restaurants[:limit_restaurants]
+        ],
+        "recommended_dishes": [
+            {
+                "restaurant": row[0],
+                "item": row[1],
+                "matches_preference": row[2],
+                "matches_city": row[3],
+                "within_budget": row[4],
+            }
+            for row in safe_dishes[:limit_dishes]
+        ],
+    }

@@ -32,6 +32,7 @@ class OrderPreviewItemResponse(BaseModel):
     quantity: int
     unit_price: float
     subtotal: float
+    image_url: str | None = None
 
 
 class OrderPreviewResponse(BaseModel):
@@ -136,6 +137,7 @@ class OrderItemResponse(BaseModel):
     quantity: int
     unit_price: float
     subtotal: float
+    image_url: str | None = None
 
 
 class OrderResponse(BaseModel):

@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatINR } from '../utils/formatters';
+import { FoodImage } from './FoodImage';
 import { DietaryDot, TrashIcon } from './Icons';
 
 export function CartPanel({
@@ -62,6 +63,14 @@ export function CartPanel({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <div className="order-item-thumb-wrap">
+                    <FoodImage
+                      src={item.image_url}
+                      alt={item.item_name}
+                      variant="dish"
+                      className="order-item-thumb"
+                    />
+                  </div>
                   <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
                   <div>
                     <div style={{ fontWeight: 700, fontSize: '0.94rem' }}>{item.item_name}</div>

@@ -528,6 +528,8 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
       allergens: ['peanut'],
       default_budget: 500,
       is_eval: false,
+      onboarding_completed: true,
+      onboarding_step: 4,
       created_at: '2026-12-23T10:00:00Z',
       updated_at: '2026-12-23T10:00:00Z',
     };
@@ -541,6 +543,12 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
           ? jsonResponse({ id: null, user_id: 'usr', restaurant_id: null, restaurant_name: null, items: [], item_count: 0, total_amount: 0 })
           : jsonResponse([]);
       }
+      if (url.endsWith('/api/users/me') && (!options.method || options.method === 'GET')) {
+        return jsonResponse(currentProfile);
+      }
+      if (url.endsWith('/api/preferences/catalog')) {
+        return jsonResponse({ total_canonical_dishes: 46, count: 0, items: [] });
+      }
       if (url.endsWith('/api/auth/register') && options.method === 'POST') {
         const body = JSON.parse(options.body);
         expect(body.email).toBe('meera@example.com');
@@ -549,7 +557,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
           {
             access_token: 'jwt_m1_token_123',
             token_type: 'Bearer',
-            user: currentProfile,
+            user: { ...currentProfile, onboarding_completed: false, onboarding_step: 1 },
           },
           201
         );
@@ -570,7 +578,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     });
     globalThis.fetch = fetchMock;
 
-    render(<App />);
+    const appRender = render(<App />);
 
     // Navigate to standalone /signup page (registration no longer lives inside AccountPage)
     fireEvent.click(await screen.findByRole('link', { name: /Create Account/i }));
@@ -583,7 +591,7 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
     expect((await screen.findAllByText(/at least 8 characters/i)).length).toBeGreaterThanOrEqual(1);
 
-    // Submit valid registration -> auto-authenticates and navigates to /restaurants
+    // Submit valid registration -> enters onboarding Step 1 (Personal Details)
     fireEvent.change(screen.getByLabelText(/Password \(min 8 characters\)/i), {
       target: { value: 'StrongPass!123' },
     });
@@ -593,10 +601,12 @@ describe('Twiggy Genie Frontend (Mocked Backend API)', () => {
     fireEvent.change(screen.getByLabelText(/^City$/i), { target: { value: 'Bengaluru' } });
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
 
-    expect(await screen.findByRole('heading', { name: /Discover Restaurants/i })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Tell us about yourself/i })).toBeInTheDocument();
 
-    // Open Profile (/account) to view and edit profile
-    fireEvent.click(screen.getByRole('link', { name: /^Profile$/i }));
+    // Returning user navigates directly to Profile (/account) to view and edit profile
+    appRender.unmount();
+    window.history.pushState({}, '', '/account');
+    render(<App />);
     expect(await screen.findByRole('heading', { name: /My Account & Profile/i })).toBeInTheDocument();
     expect(screen.getAllByText('meera@example.com').length).toBeGreaterThanOrEqual(1);
 

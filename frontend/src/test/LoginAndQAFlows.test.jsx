@@ -58,6 +58,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
             default_budget: 600,
             delivery_address: '42 MG Road, Bengaluru',
             is_eval: false,
+            onboarding_completed: true,
+            onboarding_step: 4,
             created_at: '2026-12-23T10:00:00Z',
             updated_at: '2026-12-23T10:00:00Z',
           },
@@ -153,12 +155,17 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
               default_budget: body.default_budget,
               delivery_address: body.delivery_address,
               is_eval: false,
+              onboarding_completed: false,
+              onboarding_step: 1,
               created_at: '2026-12-23T12:00:00Z',
               updated_at: '2026-12-23T12:00:00Z',
             },
           },
           201
         );
+      }
+      if (s.includes('/api/preferences/catalog')) {
+        return jsonResponse({ total_canonical_dishes: 46, count: 0, items: [] });
       }
       if (s.includes('/api/users/me')) {
         return jsonResponse({
@@ -170,6 +177,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
           default_budget: 750,
           delivery_address: '10 Anna Salai, Chennai',
           is_eval: false,
+          onboarding_completed: true,
+          onboarding_step: 4,
           created_at: '2026-12-23T12:00:00Z',
           updated_at: '2026-12-23T12:00:00Z',
         });
@@ -188,7 +197,7 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     globalThis.fetch = fetchMock;
 
     window.history.pushState({}, '', '/login');
-    render(<App />);
+    const firstSignupRender = render(<App />);
 
     // Login -> Signup navigation
     expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
@@ -240,8 +249,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     fireEvent.change(screen.getByLabelText(/Delivery Address/i), { target: { value: '10 Anna Salai, Chennai' } });
     fireEvent.click(screen.getByRole('button', { name: /^Create Account$/i }));
 
-    // Automatically authenticated & redirected to /restaurants
-    expect(await screen.findByText('South Kitchen')).toBeInTheDocument();
+    // Valid registration redirects into onboarding Step 1 (Personal Details)
+    expect(await screen.findByRole('heading', { name: /Tell us about yourself/i })).toBeInTheDocument();
     expect(window.localStorage.getItem('twiggy_genie_access_token')).toBe('jwt_signup_ok');
     expect(submittedPayload).toMatchObject({
       email: 'newbie@example.com',
@@ -253,9 +262,10 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     });
 
     // Simulated refresh restores authenticated profile on /account
+    firstSignupRender.unmount();
     window.history.pushState({}, '', '/account');
     render(<App />);
-    expect(await screen.findByText('newbie@example.com')).toBeInTheDocument();
+    expect((await screen.findAllByText('newbie@example.com')).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/eggetarian/i).length).toBeGreaterThanOrEqual(2);
   });
 
@@ -273,6 +283,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
           diet: 'veg',
           allergens: [],
           is_eval: false,
+          onboarding_completed: true,
+          onboarding_step: 4,
           created_at: '2026-12-23T10:00:00Z',
           updated_at: '2026-12-23T10:00:00Z',
         });
@@ -336,7 +348,7 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
         return jsonResponse({
           access_token: 'jwt_ext',
           token_type: 'Bearer',
-          user: { user_id: 'u_ext', email: 'ext@example.com', city: '', diet: 'veg', allergens: [], is_eval: false, created_at: '2026-12-23T10:00:00Z', updated_at: '2026-12-23T10:00:00Z' },
+          user: { user_id: 'u_ext', email: 'ext@example.com', city: '', diet: 'veg', allergens: [], is_eval: false, onboarding_completed: true, onboarding_step: 4, created_at: '2026-12-23T10:00:00Z', updated_at: '2026-12-23T10:00:00Z' },
         });
       }
       if (s.includes('/api/restaurants')) {
@@ -426,6 +438,8 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
           diet: 'veg',
           allergens: [],
           is_eval: false,
+          onboarding_completed: true,
+          onboarding_step: 4,
           created_at: '2026-12-23T10:00:00Z',
           updated_at: '2026-12-23T10:00:00Z',
         });

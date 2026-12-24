@@ -20,6 +20,7 @@ from app.schemas.auth import (
     RegisterRequest,
     UpdateProfileRequest,
 )
+from app.services.preference_catalog import validate_and_normalize_food_preferences
 
 _password_hasher = PasswordHasher()
 
@@ -108,16 +109,25 @@ def register_user(db: Session, payload: RegisterRequest) -> tuple[User, str]:
     if existing is not None:
         raise ConflictError("An account with this email already exists.")
 
+    normalized_prefs = (
+        validate_and_normalize_food_preferences(db, payload.food_preferences)
+        if payload.food_preferences
+        else []
+    )
     user = User(
         user_id=f"usr_{uuid.uuid4().hex[:16]}",
         email=payload.email,
         password_hash=hash_password(payload.password),
+        full_name=payload.full_name,
         delivery_address=payload.delivery_address,
         city=payload.city,
         diet=payload.diet,
         allergens=list(payload.allergens),
+        food_preferences=normalized_prefs,
         default_budget=payload.default_budget,
         is_eval=False,
+        onboarding_completed=False,
+        onboarding_step=1,
     )
     db.add(user)
     db.commit()
@@ -180,16 +190,31 @@ def update_user_profile(
 ) -> User:
     """Update editable dining and delivery preferences on the authenticated user's profile."""
     fields_set = payload.model_fields_set
+    if "full_name" in fields_set:
+        user.full_name = payload.full_name
     if "delivery_address" in fields_set:
         user.delivery_address = payload.delivery_address
     if "city" in fields_set and payload.city is not None:
         user.city = payload.city
+    if "latitude" in fields_set or "longitude" in fields_set:
+        user.latitude = payload.latitude
+        user.longitude = payload.longitude
     if "diet" in fields_set and payload.diet is not None:
         user.diet = payload.diet
     if "allergens" in fields_set and payload.allergens is not None:
         user.allergens = list(payload.allergens)
+    if "food_preferences" in fields_set and payload.food_preferences is not None:
+        user.food_preferences = validate_and_normalize_food_preferences(
+            db, payload.food_preferences
+        )
     if "default_budget" in fields_set:
         user.default_budget = payload.default_budget
+    if "onboarding_step" in fields_set and payload.onboarding_step is not None:
+        user.onboarding_step = payload.onboarding_step
+    if "onboarding_completed" in fields_set and payload.onboarding_completed is not None:
+        user.onboarding_completed = payload.onboarding_completed
+        if payload.onboarding_completed:
+            user.onboarding_step = 4
 
     user.updated_at = datetime.now(timezone.utc)
     db.add(user)

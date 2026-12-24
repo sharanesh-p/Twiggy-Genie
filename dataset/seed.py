@@ -17,6 +17,10 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.database.session import SessionLocal, init_db  # noqa: E402
 from app.models.entities import MenuItem, Restaurant  # noqa: E402
+from app.services.preference_catalog import (  # noqa: E402
+    resolve_dish_image_url,
+    resolve_restaurant_image_url,
+)
 
 DATASET_DIR = Path(__file__).resolve().parent
 DEFAULT_RESTAURANTS_PATH = DATASET_DIR / "restaurants.json"
@@ -123,6 +127,7 @@ def seed_database(
             "is_open": bool(r["is_open"]),
             "is_available": bool(r["is_open"]),
             "price_band": int(r["price_band"]),
+            "image_url": resolve_restaurant_image_url(r_dataset_id),
         }
 
         if existing is None:
@@ -168,6 +173,7 @@ def seed_database(
             "price": float(d["price"]),
             "prep_minutes": int(d["prep_minutes"]),
             "rating": float(d["rating"]),
+            "image_url": resolve_dish_image_url(d_dataset_id, d["name"]),
         }
 
         existing_item = by_item_dataset_id.get(d_dataset_id)

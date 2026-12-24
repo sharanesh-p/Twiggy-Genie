@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { formatINR } from '../utils/formatters';
+import { FoodImage } from './FoodImage';
 import { ClockIcon, DietaryDot, StarIcon } from './Icons';
 
 export function FoodResultCard({
@@ -73,24 +74,37 @@ export function FoodResultCard({
       </div>
 
       <div className="food-card-body">
-        <div className="menu-card-top">
-          <div className="menu-card-title-row">
-            <DietaryDot isVegetarian={item.veg_type ? item.veg_type === 'veg' : Boolean(item.is_vegetarian)} />
-            <div>
-              <h4 className="card-title food-item-title">{item.name}</h4>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                {item.category && (
-                  <span className="food-item-category">{item.category}</span>
-                )}
-                {vegTypeLabel && (
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                    {vegTypeLabel}
-                  </span>
-                )}
+        <div className="menu-card-media-row">
+          <div className="menu-card-thumb-wrap">
+            <FoodImage
+              src={item.image_url}
+              alt={item.name}
+              variant="dish"
+              className="menu-card-thumb"
+            />
+          </div>
+          <div className="menu-card-top" style={{ flex: 1, minWidth: 0 }}>
+            <div className="menu-card-title-row">
+              <DietaryDot
+                vegType={item.veg_type}
+                isVegetarian={item.veg_type ? item.veg_type === 'veg' : Boolean(item.is_vegetarian)}
+              />
+              <div style={{ minWidth: 0 }}>
+                <h4 className="card-title food-item-title">{item.name}</h4>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  {item.category && (
+                    <span className="food-item-category">{item.category}</span>
+                  )}
+                  {vegTypeLabel && (
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {vegTypeLabel}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
+            <span className="price-tag">{formatINR(item.price)}</span>
           </div>
-          <span className="price-tag">{formatINR(item.price)}</span>
         </div>
 
         {item.description && (

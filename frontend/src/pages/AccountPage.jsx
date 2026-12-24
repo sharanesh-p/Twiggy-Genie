@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { FoodPreferencePicker } from '../components/FoodPreferencePicker';
 import { useApp } from '../context/AppContext';
-import { parseAllergensInput } from '../utils/authRedirect';
+import {
+  getOnboardingPathForUser,
+  OFFICIAL_ALLERGEN_OPTIONS,
+} from '../utils/authRedirect';
 import { formatDateTime, formatINR } from '../utils/formatters';
 
 export function AccountPage() {
@@ -16,11 +20,15 @@ export function AccountPage() {
     updateProfile,
   } = useApp();
 
+  const [fullName, setFullName] = useState('');
   const [city, setCity] = useState('');
   const [diet, setDiet] = useState('veg');
-  const [allergensText, setAllergensText] = useState('');
+  const [allergens, setAllergens] = useState([]);
+  const [foodPreferences, setFoodPreferences] = useState([]);
   const [defaultBudget, setDefaultBudget] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [coords, setCoords] = useState(null);
+  const [geoMsg, setGeoMsg] = useState(null);
   const [localError, setLocalError] = useState(null);
   const [saveSuccess, setSaveSuccess] = useState(null);
 
@@ -31,21 +39,66 @@ export function AccountPage() {
 
   useEffect(() => {
     if (authUser) {
+      setFullName(authUser.full_name || '');
       setCity(authUser.city || '');
       setDiet(authUser.diet || 'veg');
-      setAllergensText((authUser.allergens || []).join(', '));
+      setAllergens(Array.isArray(authUser.allergens) ? authUser.allergens : []);
+      setFoodPreferences(Array.isArray(authUser.food_preferences) ? authUser.food_preferences : []);
       setDefaultBudget(
         authUser.default_budget != null ? String(authUser.default_budget) : ''
       );
       setDeliveryAddress(authUser.delivery_address || '');
+      setCoords(
+        authUser.latitude != null && authUser.longitude != null
+          ? { latitude: authUser.latitude, longitude: authUser.longitude }
+          : null
+      );
     } else {
+      setFullName('');
       setCity('');
       setDiet('veg');
-      setAllergensText('');
+      setAllergens([]);
+      setFoodPreferences([]);
       setDefaultBudget('');
       setDeliveryAddress('');
+      setCoords(null);
     }
   }, [authUser]);
+
+  const toggleAllergen = (id) => {
+    setAllergens((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleUpdateDeviceLocation = () => {
+    setGeoMsg(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGeoMsg({ type: 'warning', text: 'Device location is unavailable in this browser.' });
+      return;
+    }
+    setGeoMsg({ type: 'info', text: 'Requesting device location...' });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const next = {
+          latitude: Number(pos.coords.latitude.toFixed(6)),
+          longitude: Number(pos.coords.longitude.toFixed(6)),
+        };
+        setCoords(next);
+        setGeoMsg({
+          type: 'success',
+          text: `Captured (${next.latitude}, ${next.longitude}). Click Save Profile to apply.`,
+        });
+      },
+      () => {
+        setGeoMsg({
+          type: 'warning',
+          text: 'Location permission denied or timed out. Manual city/address editing remains available.',
+        });
+      },
+      { enableHighAccuracy: false, timeout: 10000 }
+    );
+  };
 
   const handleProfileSave = async (e) => {
     e.preventDefault();
@@ -66,14 +119,18 @@ export function AccountPage() {
     }
 
     const res = await updateProfile({
+      fullName: fullName.trim() || null,
       city: city.trim(),
       deliveryAddress: deliveryAddress.trim() || null,
+      ...(coords ? { latitude: coords.latitude, longitude: coords.longitude } : {}),
       diet,
-      allergens: parseAllergensInput(allergensText),
+      allergens,
+      foodPreferences,
       defaultBudget: defaultBudget === '' ? null : Number(defaultBudget),
     });
     if (res?.ok) {
       setSaveSuccess('Profile updated successfully.');
+      setGeoMsg(null);
     }
   };
 
@@ -146,20 +203,31 @@ export function AccountPage() {
           <div>
             <h1 className="page-title">My Account &amp; Profile</h1>
             <p className="page-subtitle">
-              Manage your saved dining preferences, allergens, budget, and delivery address.
+              Manage your saved dining preferences, allergens, favorite dishes, and delivery details.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => {
-              setSaveSuccess(null);
-              setLocalError(null);
-              logout();
-            }}
-          >
-            Sign Out
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {!authUser.onboarding_completed && (
+              <Link
+                to={getOnboardingPathForUser(authUser)}
+                className="btn-primary"
+                style={{ textDecoration: 'none' }}
+              >
+                Resume Onboarding
+              </Link>
+            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setSaveSuccess(null);
+                setLocalError(null);
+                logout();
+              }}
+            >
+              Sign Out
+            </button>
+          </div>
         </div>
 
         {displayedError && (
@@ -174,7 +242,7 @@ export function AccountPage() {
           </div>
         )}
 
-        <div style={{ display: 'grid', gap: 18, maxWidth: 720 }}>
+        <div style={{ display: 'grid', gap: 18 }}>
           <section className="card" aria-label="Account summary">
             <div className="card-body">
               <div
@@ -188,9 +256,10 @@ export function AccountPage() {
               >
                 <div>
                   <h2 style={{ margin: 0, fontSize: '1.08rem', overflowWrap: 'anywhere' }}>
-                    {authUser.email || 'Evaluation User'}
+                    {authUser.full_name || authUser.email || 'Evaluation User'}
                   </h2>
                   <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                    {authUser.email && <span>{authUser.email} · </span>}
                     User ID: <code>{authUser.user_id}</code>
                   </div>
                 </div>
@@ -209,10 +278,21 @@ export function AccountPage() {
                 <span>
                   Allergens: {authUser.allergens?.length ? authUser.allergens.join(', ') : 'None'}
                 </span>
+                <span>
+                  Coordinates:{' '}
+                  {authUser.latitude != null && authUser.longitude != null
+                    ? `${authUser.latitude}, ${authUser.longitude}`
+                    : 'Not shared'}
+                </span>
               </div>
               <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 8 }}>
                 Delivery Address: {authUser.delivery_address || 'Not set'}
               </div>
+              {authUser.food_preferences?.length > 0 && (
+                <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 6 }}>
+                  Favorite Dishes: {authUser.food_preferences.join(', ')}
+                </div>
+              )}
               <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 8 }}>
                 Member since {formatDateTime(authUser.created_at)} · Last updated{' '}
                 {formatDateTime(authUser.updated_at)}
@@ -223,22 +303,23 @@ export function AccountPage() {
           <section className="card" aria-label="Edit profile">
             <div className="card-body">
               <h2 style={{ marginTop: 0, marginBottom: 14, fontSize: '1.05rem' }}>
-                Edit Profile
+                Edit Profile &amp; Food Preferences
               </h2>
               <form onSubmit={handleProfileSave} noValidate>
-                <div style={{ display: 'grid', gap: 12 }}>
+                <div style={{ display: 'grid', gap: 14 }}>
                   <div className="form-row-2col">
                     <div>
-                      <label className="field-label" htmlFor="prof-city">
-                        City
+                      <label className="field-label" htmlFor="prof-name">
+                        Name
                       </label>
                       <input
-                        id="prof-city"
+                        id="prof-name"
                         type="text"
-                        maxLength={100}
+                        maxLength={120}
                         className="text-input"
-                        value={city}
-                        onChange={(e) => setCity(e.target.value)}
+                        placeholder="Your full name"
+                        value={fullName}
+                        onChange={(e) => setFullName(e.target.value)}
                         disabled={authLoading}
                       />
                     </div>
@@ -260,18 +341,39 @@ export function AccountPage() {
                       </select>
                     </div>
                   </div>
+
+                  <div>
+                    <div className="field-label">Allergens to Avoid</div>
+                    <div className="allergen-chip-row">
+                      {OFFICIAL_ALLERGEN_OPTIONS.map((alg) => {
+                        const active = allergens.includes(alg.id);
+                        return (
+                          <button
+                            key={alg.id}
+                            type="button"
+                            className={`allergen-chip ${active ? 'selected' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => toggleAllergen(alg.id)}
+                          >
+                            {active ? `✕ ${alg.label}` : alg.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div className="form-row-2col">
                     <div>
-                      <label className="field-label" htmlFor="prof-allergens">
-                        Allergens (comma-separated)
+                      <label className="field-label" htmlFor="prof-city">
+                        City
                       </label>
                       <input
-                        id="prof-allergens"
+                        id="prof-city"
                         type="text"
+                        maxLength={100}
                         className="text-input"
-                        placeholder="e.g., peanut, gluten"
-                        value={allergensText}
-                        onChange={(e) => setAllergensText(e.target.value)}
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
                         disabled={authLoading}
                       />
                     </div>
@@ -291,6 +393,7 @@ export function AccountPage() {
                       />
                     </div>
                   </div>
+
                   <div>
                     <label className="field-label" htmlFor="prof-address">
                       Delivery Address
@@ -306,6 +409,39 @@ export function AccountPage() {
                       disabled={authLoading}
                     />
                   </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={handleUpdateDeviceLocation}
+                      disabled={authLoading}
+                    >
+                      Use Device Location
+                    </button>
+                    {coords && (
+                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                        Saved coords: {coords.latitude}, {coords.longitude}
+                      </span>
+                    )}
+                    {geoMsg && (
+                      <span style={{ fontSize: '0.8rem', color: geoMsg.type === 'success' ? 'var(--success)' : 'var(--warning)' }}>
+                        {geoMsg.text}
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="field-label">Favorite Dishes (Official Dataset Catalog)</div>
+                    <FoodPreferencePicker
+                      selected={foodPreferences}
+                      onChange={setFoodPreferences}
+                      diet={diet}
+                      excludeAllergens={allergens}
+                      compact
+                    />
+                  </div>
+
                   <div>
                     <button type="submit" className="btn-primary" disabled={authLoading}>
                       {authLoading ? 'Saving...' : 'Save Profile'}

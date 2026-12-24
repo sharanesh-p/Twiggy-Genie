@@ -156,6 +156,25 @@ export const api = {
     return request(`/api/chat/sessions/${encodeURIComponent(sessionId)}?${qs.toString()}`);
   },
 
+  getPreferenceCatalog({ search = '', diet = '', excludeAllergens = [] } = {}) {
+    const params = new URLSearchParams();
+    if (search) params.set('search', search);
+    if (diet) params.set('diet', diet);
+    if (Array.isArray(excludeAllergens) && excludeAllergens.length > 0) {
+      params.set('exclude_allergens', excludeAllergens.join(','));
+    }
+    const query = params.toString();
+    return request(`/api/preferences/catalog${query ? `?${query}` : ''}`);
+  },
+
+  getRecommendations({ limitDishes = 24, limitRestaurants = 12 } = {}) {
+    const params = new URLSearchParams({
+      limit_dishes: String(limitDishes),
+      limit_restaurants: String(limitRestaurants),
+    });
+    return request(`/api/restaurants/recommendations?${params.toString()}`);
+  },
+
   // Restaurants & Menus
   listRestaurants({
     cuisine = '',
@@ -207,6 +226,8 @@ export const api = {
     maxPrice = null,
     minRating = null,
     maxEta = null,
+    jainFriendly = null,
+    excludeAllergens = [],
   } = {}) {
     const params = new URLSearchParams();
     params.set('query', query);
@@ -219,6 +240,10 @@ export const api = {
     if (maxPrice !== null && maxPrice !== '') params.set('max_price', String(maxPrice));
     if (minRating !== null && minRating !== '') params.set('min_rating', String(minRating));
     if (maxEta !== null && maxEta !== '') params.set('max_eta', String(maxEta));
+    if (jainFriendly !== null) params.set('jain_friendly', String(jainFriendly));
+    if (Array.isArray(excludeAllergens) && excludeAllergens.length > 0) {
+      params.set('exclude_allergens', excludeAllergens.join(','));
+    }
     return request(`/api/restaurants/food-search?${params.toString()}`);
   },
 
@@ -318,14 +343,26 @@ export const api = {
   },
 
   // Authentication & User Profiles (M1)
-  register({ email, password, city = '', deliveryAddress = null, diet = 'veg', allergens = [], defaultBudget = null }) {
+  register({
+    email,
+    password,
+    fullName = null,
+    city = '',
+    deliveryAddress = null,
+    diet = 'veg',
+    allergens = [],
+    foodPreferences = [],
+    defaultBudget = null,
+  }) {
     const body = {
       email,
       password,
       city,
       diet,
       allergens,
+      food_preferences: foodPreferences,
     };
+    if (fullName) body.full_name = fullName;
     if (deliveryAddress) body.delivery_address = deliveryAddress;
     if (defaultBudget !== null && defaultBudget !== '') body.default_budget = Number(defaultBudget);
     return request('/api/auth/register', {
@@ -345,15 +382,35 @@ export const api = {
     return request('/api/users/me');
   },
 
-  updateMyProfile({ city, deliveryAddress, diet, allergens, defaultBudget }) {
+  updateMyProfile({
+    fullName,
+    city,
+    deliveryAddress,
+    latitude,
+    longitude,
+    diet,
+    allergens,
+    foodPreferences,
+    defaultBudget,
+    onboardingCompleted,
+    onboardingStep,
+  }) {
     const body = {};
+    if (fullName !== undefined) body.full_name = fullName || null;
     if (city !== undefined) body.city = city;
     if (deliveryAddress !== undefined) body.delivery_address = deliveryAddress || null;
+    if (latitude !== undefined && longitude !== undefined) {
+      body.latitude = latitude;
+      body.longitude = longitude;
+    }
     if (diet !== undefined) body.diet = diet;
     if (allergens !== undefined) body.allergens = allergens;
+    if (foodPreferences !== undefined) body.food_preferences = foodPreferences;
     if (defaultBudget !== undefined) {
       body.default_budget = defaultBudget === '' || defaultBudget === null ? null : Number(defaultBudget);
     }
+    if (onboardingCompleted !== undefined) body.onboarding_completed = onboardingCompleted;
+    if (onboardingStep !== undefined) body.onboarding_step = onboardingStep;
     return request('/api/users/me', {
       method: 'PATCH',
       body: JSON.stringify(body),

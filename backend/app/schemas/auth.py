@@ -4,7 +4,7 @@ from datetime import datetime
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DietType = Literal["veg", "nonveg", "jain", "eggetarian"]
 
@@ -45,11 +45,21 @@ class RegisterRequest(BaseModel):
 
     email: str = Field(..., min_length=5, max_length=255)
     password: str = Field(..., min_length=8, max_length=128)
+    full_name: str | None = Field(default=None, max_length=120)
     city: str = Field(default="", max_length=100)
     delivery_address: str | None = Field(default=None, max_length=300)
     diet: DietType = Field(default="veg")
     allergens: list[str] = Field(default_factory=list)
+    food_preferences: list[str] = Field(default_factory=list)
     default_budget: float | None = Field(default=None, gt=0, le=100000)
+
+    @field_validator("full_name")
+    @classmethod
+    def check_full_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("email")
     @classmethod
@@ -119,11 +129,31 @@ class EvalTokenRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     """Payload for updating the authenticated user's profile."""
 
+    full_name: str | None = Field(default=None, max_length=120)
     delivery_address: str | None = Field(default=None, max_length=300)
     city: str | None = Field(default=None, max_length=100)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
     diet: DietType | None = None
     allergens: list[str] | None = None
+    food_preferences: list[str] | None = None
     default_budget: float | None = Field(default=None, gt=0, le=100000)
+    onboarding_completed: bool | None = None
+    onboarding_step: int | None = Field(default=None, ge=1, le=4)
+
+    @field_validator("full_name")
+    @classmethod
+    def check_full_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def check_coordinates_pair(self) -> "UpdateProfileRequest":
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("latitude and longitude must be supplied together.")
+        return self
 
     @field_validator("city")
     @classmethod
@@ -148,12 +178,18 @@ class UserProfileResponse(BaseModel):
 
     user_id: str
     email: str | None = None
+    full_name: str | None = None
     delivery_address: str | None = None
     city: str
+    latitude: float | None = None
+    longitude: float | None = None
     diet: DietType
     allergens: list[str]
+    food_preferences: list[str] = Field(default_factory=list)
     default_budget: float | None = None
     is_eval: bool
+    onboarding_completed: bool = False
+    onboarding_step: int = 1
     created_at: datetime
     updated_at: datetime
 

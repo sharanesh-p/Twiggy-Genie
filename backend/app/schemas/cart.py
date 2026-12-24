@@ -56,6 +56,7 @@ class CartItemResponse(BaseModel):
     quantity: int
     unit_price: float
     subtotal: float
+    image_url: str | None = None
 
 
 class CartResponse(BaseModel):

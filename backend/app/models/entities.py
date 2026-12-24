@@ -69,6 +69,7 @@ class Restaurant(Base):
     price_band: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delivery_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     menu_items: Mapped[list["MenuItem"]] = relationship(
         back_populates="restaurant",
@@ -113,6 +114,7 @@ class MenuItem(Base):
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_vegetarian: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="menu_items")
     cart_items: Mapped[list["CartItem"]] = relationship(back_populates="menu_item")
@@ -408,19 +410,29 @@ class User(Base):
         String(255), nullable=True, unique=True, index=True
     )
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    full_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     delivery_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
     city: Mapped[str] = mapped_column(
         String(100), nullable=False, default="", server_default="", index=True
     )
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     diet: Mapped[str] = mapped_column(
         String(20), nullable=False, default="veg", server_default="veg"
     )
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    food_preferences: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     default_budget: Mapped[float | None] = mapped_column(
         Numeric(10, 2, asdecimal=False), nullable=True
     )
     is_eval: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    onboarding_completed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    onboarding_step: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -13,6 +13,7 @@ MIGRATION_VERSION_003 = "003_user_auth_profiles"
 MIGRATION_VERSION_004 = "004_add_eggetarian_diet"
 MIGRATION_VERSION_005 = "005_m2_order_lifecycle_and_previews"
 MIGRATION_VERSION_006 = "006_m2_hardening_constraints"
+MIGRATION_VERSION_007 = "007_onboarding_preferences_and_images"
 
 
 def _apply_001_official_dataset_schema(engine: Engine) -> None:
@@ -555,6 +556,37 @@ def _apply_006_m2_hardening_constraints(engine: Engine) -> None:
             )
 
 
+def _apply_007_onboarding_preferences_and_images(engine: Engine) -> None:
+    """Safely add onboarding profile columns and restaurant/dish image_url references."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+
+    with engine.begin() as conn:
+        if "users" in tables:
+            user_cols = {c["name"] for c in inspector.get_columns("users")}
+            user_additions = [
+                ("full_name", "VARCHAR(120)"),
+                ("latitude", "FLOAT"),
+                ("longitude", "FLOAT"),
+                ("food_preferences", "JSON NOT NULL DEFAULT '[]'"),
+                ("onboarding_completed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("onboarding_step", "INTEGER NOT NULL DEFAULT 1"),
+            ]
+            for col_name, col_def in user_additions:
+                if col_name not in user_cols:
+                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
+
+        if "restaurants" in tables:
+            rest_cols = {c["name"] for c in inspector.get_columns("restaurants")}
+            if "image_url" not in rest_cols:
+                conn.execute(text("ALTER TABLE restaurants ADD COLUMN image_url VARCHAR(500)"))
+
+        if "menu_items" in tables:
+            item_cols = {c["name"] for c in inspector.get_columns("menu_items")}
+            if "image_url" not in item_cols:
+                conn.execute(text("ALTER TABLE menu_items ADD COLUMN image_url VARCHAR(500)"))
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -585,6 +617,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_006,
         "Ensure unique indexes on order_previews.order_id, carts.user_id, and cart_items(cart_id, menu_item_id)",
         _apply_006_m2_hardening_constraints,
+    ),
+    (
+        MIGRATION_VERSION_007,
+        "Add user onboarding/preference/location columns and restaurant/dish image_url references",
+        _apply_007_onboarding_preferences_and_images,
     ),
 ]
 

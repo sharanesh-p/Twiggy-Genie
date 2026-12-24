@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { FoodImage } from '../components/FoodImage';
 import { useApp } from '../context/AppContext';
 import { formatDateTime, formatINR, formatOrderStatus } from '../utils/formatters';
 
@@ -133,9 +134,19 @@ export function OrdersPage() {
 
                   <div className="confirm-items" style={{ margin: 0 }}>
                     {(order.items || []).map((item) => (
-                      <div key={item.id} className="confirm-item-row">
-                        <span>
-                          {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
+                      <div key={item.id} className="confirm-item-row" style={{ alignItems: 'center' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                          <span className="order-item-thumb-wrap sm">
+                            <FoodImage
+                              src={item.image_url}
+                              alt={item.item_name}
+                              variant="dish"
+                              className="order-item-thumb"
+                            />
+                          </span>
+                          <span>
+                            {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
+                          </span>
                         </span>
                         <span>{formatINR(item.subtotal)}</span>
                       </div>

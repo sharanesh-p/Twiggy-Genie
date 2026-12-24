@@ -1,6 +1,39 @@
 export const EMAIL_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
-const AUTH_ROUTES = new Set(['/login', '/signup']);
+export const OFFICIAL_ALLERGEN_OPTIONS = [
+  { id: 'dairy', label: 'Dairy' },
+  { id: 'egg', label: 'Egg' },
+  { id: 'gluten', label: 'Gluten' },
+  { id: 'peanut', label: 'Peanut' },
+  { id: 'shellfish', label: 'Shellfish' },
+  { id: 'soy', label: 'Soy' },
+  { id: 'tree_nut', label: 'Tree Nut' },
+];
+
+export const DIET_OPTIONS = [
+  { id: 'veg', label: 'Vegetarian', subtitle: 'Pure plant-based & dairy dishes (no egg/meat)' },
+  { id: 'nonveg', label: 'Non-Vegetarian', subtitle: 'Includes chicken, seafood, mutton & more' },
+  { id: 'eggetarian', label: 'Eggetarian', subtitle: 'Vegetarian & egg dishes (no meat/seafood)' },
+  { id: 'jain', label: 'Jain', subtitle: 'Strict Jain-friendly vegetarian dishes only' },
+];
+
+export const OFFICIAL_CITIES = [
+  'Bengaluru',
+  'Chennai',
+  'Delhi',
+  'Hyderabad',
+  'Mumbai',
+  'Pune',
+];
+
+const AUTH_ROUTES = new Set([
+  '/login',
+  '/signup',
+  '/onboarding',
+  '/onboarding/personal',
+  '/onboarding/preferences',
+  '/onboarding/location',
+]);
 
 export function parseAllergensInput(raw) {
   const seen = new Set();
@@ -15,10 +48,20 @@ export function parseAllergensInput(raw) {
   return normalized;
 }
 
+export function getOnboardingPathForUser(user) {
+  if (!user || user.onboarding_completed) {
+    return '/restaurants';
+  }
+  const step = Number(user.onboarding_step || 1);
+  if (step <= 1) return '/onboarding/personal';
+  if (step === 2) return '/onboarding/preferences';
+  return '/onboarding/location';
+}
+
 /**
  * Resolve a post-authentication redirect target safely.
  * Rejects external URLs, protocol-relative URLs (//...), backslash variants,
- * and authentication routes (/login, /signup) to prevent open redirects and loops.
+ * and authentication/onboarding routes to prevent open redirects and loops.
  */
 export function resolveAuthRedirectTarget(locationState, fallback = '/restaurants') {
   const from = locationState?.from;

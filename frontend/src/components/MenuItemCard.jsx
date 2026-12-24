@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatINR } from '../utils/formatters';
+import { FoodImage } from './FoodImage';
 import { ClockIcon, DietaryDot, StarIcon } from './Icons';
 
 export function MenuItemCard({
@@ -22,33 +23,43 @@ export function MenuItemCard({
 
   return (
     <article className="menu-card">
-      <div className="menu-card-top">
-        <div className="menu-card-title-row">
-          <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
-          <div>
-            <h4 className="card-title" style={{ fontSize: '0.94rem', overflowWrap: 'anywhere' }}>
-              {item.name}
-            </h4>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              {item.category && (
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                  {item.category}
-                </span>
-              )}
-              {vegTypeLabel && (
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  {vegTypeLabel}
-                </span>
-              )}
-              {item.jain_friendly && (
-                <span style={{ fontSize: '0.7rem', color: 'var(--success)', fontWeight: 600 }}>
-                  Jain
-                </span>
-              )}
+      <div className="menu-card-media-row">
+        <div className="menu-card-thumb-wrap">
+          <FoodImage
+            src={item.image_url}
+            alt={item.name}
+            variant="dish"
+            className="menu-card-thumb"
+          />
+        </div>
+        <div className="menu-card-top" style={{ flex: 1, minWidth: 0 }}>
+          <div className="menu-card-title-row">
+            <DietaryDot isVegetarian={Boolean(item.is_vegetarian)} vegType={item.veg_type} />
+            <div style={{ minWidth: 0 }}>
+              <h4 className="card-title" style={{ fontSize: '0.94rem', overflowWrap: 'anywhere' }}>
+                {item.name}
+              </h4>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {item.category && (
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                    {item.category}
+                  </span>
+                )}
+                {vegTypeLabel && (
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {vegTypeLabel}
+                  </span>
+                )}
+                {item.jain_friendly && (
+                  <span style={{ fontSize: '0.7rem', color: 'var(--success)', fontWeight: 600 }}>
+                    Jain
+                  </span>
+                )}
+              </div>
             </div>
           </div>
+          <span className="price-tag">{formatINR(item.price)}</span>
         </div>
-        <span className="price-tag">{formatINR(item.price)}</span>
       </div>
 
       {item.description && (

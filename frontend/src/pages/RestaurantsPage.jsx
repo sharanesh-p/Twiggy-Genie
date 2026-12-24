@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { FoodImage } from '../components/FoodImage';
 import { FoodResultCard } from '../components/FoodResultCard';
 import { MenuItemCard } from '../components/MenuItemCard';
 import { RestaurantCard } from '../components/RestaurantCard';
 import { useApp } from '../context/AppContext';
 import { api } from '../services/api';
+import { getOnboardingPathForUser } from '../utils/authRedirect';
 
 function mapFoodMatchToCardItem(match) {
   const rest = match.restaurant || {};
@@ -25,13 +27,17 @@ function mapFoodMatchToCardItem(match) {
     is_vegetarian: item.is_vegetarian,
     veg_type: item.veg_type,
     is_available: item.is_available,
+    image_url: item.image_url || null,
   };
 }
 
 export function RestaurantsPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { addItemDirectly, sendMessage, cartError, setCartError } = useApp();
+  const { authUser, addItemDirectly, sendMessage, cartError, setCartError } = useApp();
+
+  const [recommendations, setRecommendations] = useState(null);
+  const [recLoading, setRecLoading] = useState(false);
 
   const [restaurants, setRestaurants] = useState([]);
   const [dishResults, setDishResults] = useState([]);
@@ -143,6 +149,38 @@ export function RestaurantsPage() {
   useEffect(() => {
     runSearch({});
   }, [runSearch]);
+
+  useEffect(() => {
+    if (!authUser) {
+      setRecommendations(null);
+      setRecLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRecLoading(true);
+    api
+      .getRecommendations({ limitDishes: 8, limitRestaurants: 6 })
+      .then((data) => {
+        if (!cancelled) setRecommendations(data);
+      })
+      .catch(() => {
+        if (!cancelled) setRecommendations(null);
+      })
+      .finally(() => {
+        if (!cancelled) setRecLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authUser,
+    authUser?.user_id,
+    authUser?.diet,
+    authUser?.city,
+    authUser?.onboarding_completed,
+    (authUser?.allergens || []).join(','), // eslint-disable-line react-hooks/exhaustive-deps
+    (authUser?.food_preferences || []).join(','), // eslint-disable-line react-hooks/exhaustive-deps
+  ]);
 
   const loadSelectedMenu = useCallback(async (restaurantId, overrides = {}) => {
     const reqId = ++menuRequestIdRef.current;
@@ -311,37 +349,47 @@ export function RestaurantsPage() {
           </div>
 
           <section aria-label="Selected restaurant menu">
-            <div className="card card-body" style={{ marginBottom: 16 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'flex-start',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                }}
-              >
-                <div>
-                  <h1 className="page-title" style={{ marginBottom: 4 }}>
-                    {selectedRestaurant.name}
-                  </h1>
-                  <p className="page-subtitle" style={{ margin: 0 }}>
-                    {selectedRestaurant.cuisine_type || selectedRestaurant.cuisine} ·{' '}
-                    {selectedRestaurant.city || selectedRestaurant.location}
-                    {selectedRestaurant.rating != null
-                      ? ` · ★ ${Number(selectedRestaurant.rating).toFixed(1)}`
-                      : ''}
-                  </p>
-                </div>
-                <span className={`avail-badge ${selectedRestOpen ? 'open' : 'closed'}`}>
-                  {selectedRestOpen ? 'Open' : 'Unavailable'}
-                </span>
+            <div className="card restaurant-detail-hero" style={{ marginBottom: 16 }}>
+              <div className="restaurant-detail-photo-wrap">
+                <FoodImage
+                  src={selectedRestaurant.image_url}
+                  alt={selectedRestaurant.name}
+                  variant="restaurant"
+                  className="restaurant-detail-photo"
+                />
               </div>
-              {selectedRestaurant.description && (
-                <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-                  {selectedRestaurant.description}
-                </p>
-              )}
+              <div className="card-body">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'flex-start',
+                    flexWrap: 'wrap',
+                    gap: 10,
+                  }}
+                >
+                  <div>
+                    <h1 className="page-title" style={{ marginBottom: 4 }}>
+                      {selectedRestaurant.name}
+                    </h1>
+                    <p className="page-subtitle" style={{ margin: 0 }}>
+                      {selectedRestaurant.cuisine_type || selectedRestaurant.cuisine} ·{' '}
+                      {selectedRestaurant.city || selectedRestaurant.location}
+                      {selectedRestaurant.rating != null
+                        ? ` · ★ ${Number(selectedRestaurant.rating).toFixed(1)}`
+                        : ''}
+                    </p>
+                  </div>
+                  <span className={`avail-badge ${selectedRestOpen ? 'open' : 'closed'}`}>
+                    {selectedRestOpen ? 'Open' : 'Unavailable'}
+                  </span>
+                </div>
+                {selectedRestaurant.description && (
+                  <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+                    {selectedRestaurant.description}
+                  </p>
+                )}
+              </div>
             </div>
 
             <form
@@ -470,12 +518,98 @@ export function RestaurantsPage() {
       <div className="page-container">
         <div className="page-header">
           <div>
-            <h1 className="page-title">Discover Restaurants</h1>
+            <h1 className="page-title">
+              {authUser?.full_name ? `For You, ${authUser.full_name.split(' ')[0]}` : 'Discover Restaurants'}
+            </h1>
             <p className="page-subtitle">
-              Search restaurants and individual dishes from the Twiggy catalog
+              {authUser
+                ? 'Personalized discovery respecting your saved dietary and allergen preferences'
+                : 'Search restaurants and individual dishes from the Twiggy catalog'}
             </p>
           </div>
+          {authUser && !authUser.onboarding_completed && (
+            <Link
+              to={getOnboardingPathForUser(authUser)}
+              className="btn-primary"
+              style={{ textDecoration: 'none' }}
+            >
+              Finish Personalization
+            </Link>
+          )}
         </div>
+
+        {authUser && !hasAnyFilter && recommendations && (
+          <section className="personalized-section" aria-label="Personalized recommendations">
+            <div className="personalized-header">
+              <div>
+                <h2 className="page-title" style={{ fontSize: '1.15rem', margin: 0 }}>
+                  Picked For Your Taste
+                </h2>
+                <div className="personalized-constraints">
+                  <span className="avail-badge open" style={{ textTransform: 'uppercase' }}>
+                    {recommendations.diet}
+                  </span>
+                  {recommendations.excluded_allergens?.length > 0 && (
+                    <span className="constraint-pill">
+                      Avoiding: {recommendations.excluded_allergens.join(', ')}
+                    </span>
+                  )}
+                  {recommendations.city && (
+                    <span className="constraint-pill">Near {recommendations.city}</span>
+                  )}
+                  {recommendations.has_coordinates && (
+                    <span className="constraint-pill">Distance-ranked</span>
+                  )}
+                </div>
+              </div>
+              <Link to="/account" className="auth-link" style={{ fontSize: '0.84rem' }}>
+                Edit Preferences
+              </Link>
+            </div>
+
+            {recLoading ? (
+              <div className="card card-body">Loading personalized picks...</div>
+            ) : (
+              <>
+                {recommendations.recommended_dishes?.length > 0 && (
+                  <div className="grid-cards" style={{ marginBottom: 16 }}>
+                    {recommendations.recommended_dishes.slice(0, 3).map((rec) => {
+                      const cardItem = mapFoodMatchToCardItem(rec);
+                      return (
+                        <FoodResultCard
+                          key={`rec-dish-${cardItem.restaurant_id}-${cardItem.menu_item_id}`}
+                          item={cardItem}
+                          onDirectAdd={handleDirectAdd}
+                          onOpenRestaurantMenu={handleOpenMenuById}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                {recommendations.recommended_restaurants?.length > 0 && (
+                  <div className="grid-cards">
+                    {recommendations.recommended_restaurants.slice(0, 3).map((rec) => (
+                      <RestaurantCard
+                        key={`rec-rest-${rec.restaurant.id}`}
+                        restaurant={rec.restaurant}
+                        badge={
+                          rec.preference_match_count > 0
+                            ? `${rec.preference_match_count} taste match${rec.preference_match_count === 1 ? '' : 'es'}`
+                            : rec.matches_city
+                              ? 'Near you'
+                              : null
+                        }
+                        onViewMenu={(r) => openDedicatedMenu(r)}
+                        onAskForMenu={(r) => handleAskForMenu(r)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        )}
 
         <form className="filter-bar" onSubmit={handleFilterSubmit}>
           <input
