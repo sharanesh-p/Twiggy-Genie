@@ -96,12 +96,14 @@ async def test_m4_multi_item_preview_confirm_place_track_and_cancel_workflow(
         )
 
     def step_track_latest(msgs: list[LLMMessage], _tools: list[MCPToolDefinition]) -> LLMResponse:
-        sys_msg = msgs[0].content or ""
-        # System prompt includes Recent Orders summary from authenticated user profile
-        import re
-        match = re.search(r"#(\d+)\s+\(Spice Route Kitchen", sys_msg)
-        assert match is not None, f"Expected recent order in system prompt: {sys_msg}"
-        oid = int(match.group(1))
+        # Read latest order_id from the structured untrusted JSON context embedded in the user turn
+        from app.services.agent_security import extract_untrusted_context
+
+        ctx_payload = extract_untrusted_context(
+            next(m.content for m in reversed(msgs) if m.role == "user")
+        )
+        recent_orders = ctx_payload["untrusted_context"]["user_profile"]["recent_orders"]
+        oid = int(next(o["order_id"] for o in recent_orders if o["restaurant_name"] == "Spice Route Kitchen"))
         return LLMResponse(
             tool_calls=[LLMToolCall(id="m4_track", name="track_order", arguments={"order_id": oid})]
         )
@@ -181,12 +183,17 @@ async def test_m4_multi_item_preview_confirm_place_track_and_cancel_workflow(
         sess_id = t1.json()["session_id"]
         assert [c["tool_name"] for c in t1.json()["tool_calls"]] == ["search_restaurants", "get_menu", "add_to_cart", "add_to_cart"]
 
-        # Verify system prompt received authenticated personalization context
+        # Verify static system prompt excludes user strings while structured JSON context carries profile
+        from app.services.agent_security import extract_untrusted_context
+
         sys_prompt = mock_llm.recorded_calls[0][0][0].content or ""
-        assert "Kiran Rao" in sys_prompt
-        assert "peanut" in sys_prompt
-        assert "Bengaluru" in sys_prompt
-        assert "₹600" in sys_prompt
+        ctx_dict = extract_untrusted_context(mock_llm.recorded_calls[0][0][1].content)
+        profile_ctx = ctx_dict["untrusted_context"]["user_profile"]
+        assert "Kiran Rao" not in sys_prompt
+        assert profile_ctx["full_name"] == "Kiran Rao"
+        assert profile_ctx["allergens"] == ["peanut"]
+        assert profile_ctx["city"] == "Bengaluru"
+        assert profile_ctx["default_budget"] == 600
 
         # Turn 2: preview_order
         t2 = await api_client.post(
