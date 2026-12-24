@@ -59,7 +59,7 @@ _EXPECTED_TOOL_PROPERTIES: dict[str, set[str]] = {
     "add_to_cart": {"menu_item_id", "quantity", "restaurant_id"},
     "view_cart": set(),
     "preview_order": {"delivery_address", "origin_lat", "origin_lng"},
-    "place_order": {"confirmation_id", "delivery_address"},
+    "place_order": {"confirmation_id", "delivery_address", "high_value_confirmation_token"},
     "track_order": {"order_id"},
     "cancel_order": {"order_id", "note"},
 }

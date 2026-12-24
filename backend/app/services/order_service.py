@@ -9,6 +9,7 @@ import secrets
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.core.exceptions import (
@@ -47,6 +48,9 @@ from app.services.safety_service import (
 
 def _to_money(value: Decimal | float | int | str) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+HIGH_VALUE_ORDER_THRESHOLD = Decimal("2000.00")
 
 
 def _utc_now() -> datetime:
@@ -235,12 +239,15 @@ def preview_order(
     )
 
     item_count = sum(i["quantity"] for i in snapshot_items)
+    high_value_required = total_dec > HIGH_VALUE_ORDER_THRESHOLD
     cart_snapshot = {
         "restaurant_id": cart.restaurant_id,
         "restaurant_name": cart.restaurant.name,
         "items": snapshot_items,
         "item_count": item_count,
         "total_amount": float(total_dec),
+        "_high_value_required": high_value_required,
+        "_high_value_confirmed": False,
     }
 
     preview = OrderPreview(
@@ -276,6 +283,94 @@ def preview_order(
         estimated_eta_minutes=eta.estimated_eta_minutes,
         eta_source=eta.eta_source,
         eta_is_approximate=eta.is_approximate,
+        high_value_confirmation_required=high_value_required,
+        high_value_confirmed=False,
+        high_value_confirmation_token=None,
+    )
+
+
+def confirm_high_value_preview(
+    db: Session,
+    user_id: str,
+    confirmation_id: str,
+    *,
+    now: datetime | None = None,
+    safety_context: TrustedSafetyContext | None = None,
+) -> OrderPreviewResponse:
+    """Record the required first explicit confirmation for a high-value order (> ₹2,000).
+
+    Issues a single-preview-bound high_value_confirmation_token that must accompany
+    POST /api/orders along with confirmation_id.
+    """
+    cleaned_user_id = user_id.strip()
+    if not cleaned_user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+    cleaned_conf_id = confirmation_id.strip()
+    if not cleaned_conf_id:
+        raise ValidationDomainError("confirmation_id must not be empty.")
+
+    load_trusted_safety_context(db, cleaned_user_id, provided_context=safety_context)
+    current_time = _ensure_utc(now or _utc_now())
+
+    stmt = select(OrderPreview).where(OrderPreview.confirmation_id == cleaned_conf_id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    preview = db.scalar(stmt)
+    if preview is None:
+        raise NotFoundError("Invalid confirmation_id. Please run order preview first.")
+    if preview.user_id != cleaned_user_id:
+        raise ForbiddenError("This confirmation_id belongs to a different user.")
+    if preview.used_at is not None or preview.order_id is not None:
+        raise ConflictError("This confirmation_id has already been used to place an order.")
+    if current_time > _ensure_utc(preview.expires_at):
+        raise ConflictError("This confirmation_id has expired. Please preview your order again.")
+
+    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(
+        db,
+        cleaned_user_id,
+        lock_cart=True,
+        lock_user=True,
+        safety_context=safety_context,
+    )
+    assert cart.restaurant is not None
+
+    live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+    if live_fingerprint != preview.cart_fingerprint:
+        raise ConflictError(
+            "Cart has changed since preview was generated. Please preview your order again."
+        )
+
+    is_high_value = total_dec > HIGH_VALUE_ORDER_THRESHOLD
+    hv_token: str | None = None
+    updated_snapshot = dict(preview.cart_snapshot or {})
+    if is_high_value:
+        hv_token = f"hv_{secrets.token_urlsafe(18)}"
+        updated_snapshot["_high_value_required"] = True
+        updated_snapshot["_high_value_confirmed"] = True
+        updated_snapshot["_high_value_confirmed_at"] = current_time.isoformat()
+        updated_snapshot["_high_value_token"] = hv_token
+        preview.cart_snapshot = updated_snapshot
+        flag_modified(preview, "cart_snapshot")
+        db.commit()
+        db.refresh(preview)
+
+    item_count = sum(i["quantity"] for i in snapshot_items)
+    return OrderPreviewResponse(
+        confirmation_id=preview.confirmation_id,
+        user_id=preview.user_id,
+        restaurant_id=preview.restaurant_id,
+        restaurant_name=cart.restaurant.name,
+        items=[OrderPreviewItemResponse(**i) for i in snapshot_items],
+        item_count=item_count,
+        total_amount=float(total_dec),
+        delivery_address=preview.delivery_address,
+        cart_fingerprint=preview.cart_fingerprint,
+        created_at=preview.created_at,
+        expires_at=preview.expires_at,
+        prep_minutes=max_prep if max_prep > 0 else None,
+        high_value_confirmation_required=is_high_value,
+        high_value_confirmed=is_high_value,
+        high_value_confirmation_token=hv_token,
     )
 
 
@@ -370,6 +465,21 @@ def create_order_from_preview(
             raise ConflictError(
                 "Cart has changed since preview was generated. Please preview your order again."
             )
+
+        if total_dec > HIGH_VALUE_ORDER_THRESHOLD:
+            snap = preview.cart_snapshot or {}
+            expected_hv_token = snap.get("_high_value_token")
+            supplied_hv_token = (payload.high_value_confirmation_token or "").strip()
+            if (
+                snap.get("_high_value_confirmed") is not True
+                or not expected_hv_token
+                or not supplied_hv_token
+                or not secrets.compare_digest(supplied_hv_token, str(expected_hv_token))
+            ):
+                raise ConflictError(
+                    "High-value order above ₹2,000 requires an additional explicit confirmation "
+                    "before placement."
+                )
 
         order_items_to_create = [
             OrderItem(

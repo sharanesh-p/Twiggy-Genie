@@ -381,17 +381,31 @@ def create_mcp_server(
                 description="Optional address verification (must match preview_order address if provided)",
             ),
         ] = None,
+        high_value_confirmation_token: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=120,
+                description="Additional explicit confirmation token required when order total exceeds ₹2,000",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         token = _extract_bearer_token(ctx)
         cleaned_confirmation_id = _require_non_empty(confirmation_id, "confirmation_id")
         cleaned_address = delivery_address.strip() if delivery_address else None
         if cleaned_address is not None and len(cleaned_address) < 5:
             raise ToolError("delivery_address must contain at least 5 non-whitespace characters.")
+        cleaned_hv_token = (
+            high_value_confirmation_token.strip()
+            if high_value_confirmation_token and high_value_confirmation_token.strip()
+            else None
+        )
         try:
             order = await client.create_order(
                 confirmation_id=cleaned_confirmation_id,
                 auth_token=token,
                 delivery_address=cleaned_address,
+                high_value_confirmation_token=cleaned_hv_token,
             )
         except BackendClientError as exc:
             raise ToolError(exc.message) from exc

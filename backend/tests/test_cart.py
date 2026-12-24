@@ -168,3 +168,92 @@ def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClien
         ).status_code
         == 403
     )
+
+
+def test_cart_authoritative_decimal_pricing_tampering_clear_and_switch(
+    client: TestClient,
+    db_session,
+) -> None:
+    from sqlalchemy import select
+    from app.models.entities import MenuItem
+
+    _, headers_a = _auth_headers(client, "cart-dec-a@example.com")
+    _, headers_b = _auth_headers(client, "cart-dec-b@example.com")
+    spice_rest, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen", headers=headers_a)
+    dosa_rest, dosa_menu = _find_restaurant_and_items(client, "Dosa Darbar", headers=headers_a)
+
+    item_a = next(i for i in spice_menu if i["is_available"])
+    item_b = [i for i in spice_menu if i["is_available"] and i["id"] != item_a["id"]][0]
+    other_rest_item = next(i for i in dosa_menu if i["is_available"])
+
+    # Set decimal DB prices to verify exact Decimal arithmetic without float drift
+    db_a = db_session.scalar(select(MenuItem).where(MenuItem.id == item_a["id"]))
+    db_b = db_session.scalar(select(MenuItem).where(MenuItem.id == item_b["id"]))
+    assert db_a is not None and db_b is not None
+    db_a.price = 180.25
+    db_b.price = 210.50
+    db_session.commit()
+
+    # Client sends forged price — backend must ignore it and use DB authoritative price
+    add_a = client.post(
+        "/api/cart/items",
+        headers=headers_a,
+        json={"menu_item_id": item_a["id"], "quantity": 3, "unit_price": 0.01, "price": 0.01},
+    )
+    assert add_a.status_code == 201
+    assert add_a.json()["items"][0]["unit_price"] == 180.25
+    assert add_a.json()["items"][0]["subtotal"] == 540.75
+
+    add_b = client.post(
+        "/api/cart/items",
+        headers=headers_a,
+        json={"menu_item_id": item_b["id"], "quantity": 2},
+    )
+    assert add_b.status_code == 201
+    assert add_b.json()["total_amount"] == 961.75  # 540.75 + 421.00
+
+    # User B also adds item to verify clear on A does not affect B
+    b_add = client.post(
+        "/api/cart/items",
+        headers=headers_b,
+        json={"menu_item_id": other_rest_item["id"], "quantity": 1},
+    )
+    assert b_add.status_code == 201
+
+    # DB price change reflects immediately when cart is refreshed
+    db_a.price = 343.00
+    db_session.commit()
+    refreshed = client.get("/api/cart/me", headers=headers_a).json()
+    assert refreshed["total_amount"] == 1450.00  # 3*343.00 + 2*210.50
+
+    # Clear cart A resets items, total, and restaurant lock while leaving B intact
+    cleared = client.delete("/api/cart/me", headers=headers_a)
+    assert cleared.status_code == 200
+    assert cleared.json()["items"] == []
+    assert cleared.json()["restaurant_id"] is None
+    assert cleared.json()["total_amount"] == 0.0
+    assert len(client.get("/api/cart/me", headers=headers_b).json()["items"]) == 1
+
+    # After clear, user A can switch to Dosa Darbar cleanly
+    switched = client.post(
+        "/api/cart/items",
+        headers=headers_a,
+        json={"menu_item_id": other_rest_item["id"], "quantity": 1},
+    )
+    assert switched.status_code == 201
+    assert switched.json()["restaurant_id"] == dosa_rest["id"]
+
+    # Boundary: max quantity 50 allowed, incrementing to 51 rejected with 400
+    max_resp = client.patch(
+        f"/api/cart/items/{switched.json()['items'][0]['id']}",
+        headers=headers_a,
+        json={"quantity": 50},
+    )
+    assert max_resp.status_code == 200
+    overflow = client.post(
+        "/api/cart/items",
+        headers=headers_a,
+        json={"menu_item_id": other_rest_item["id"], "quantity": 1},
+    )
+    assert overflow.status_code == 400
+    assert client.get("/api/cart/me", headers=headers_a).json()["items"][0]["quantity"] == 50

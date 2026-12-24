@@ -49,6 +49,35 @@ def preview_order(
 
 
 @router.post(
+    "/preview/{confirmation_id}/confirm-high-value",
+    response_model=OrderPreviewResponse,
+    summary="Confirm high-value order preview (step 1 of 2)",
+    description=(
+        "Record the required first explicit confirmation for an order exceeding ₹2,000 and "
+        "return a high_value_confirmation_token bound to that exact preview, user, and cart state."
+    ),
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Confirmation belongs to another user"},
+        404: {"model": ErrorResponse, "description": "Invalid confirmation_id"},
+        409: {"model": ErrorResponse, "description": "Expired/reused confirmation or changed cart"},
+    },
+)
+def confirm_high_value_preview(
+    confirmation_id: str = Path(..., min_length=8, max_length=100, description="Preview confirmation_id"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrderPreviewResponse:
+    safety_context = safety_service.build_safety_context(current_user)
+    return order_service.confirm_high_value_preview(
+        db=db,
+        user_id=current_user.user_id,
+        confirmation_id=confirmation_id,
+        safety_context=safety_context,
+    )
+
+
+@router.post(
     "",
     response_model=OrderResponse,
     status_code=status.HTTP_201_CREATED,

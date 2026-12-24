@@ -330,9 +330,18 @@ export const api = {
     });
   },
 
-  placeOrder({ confirmationId, deliveryAddress = null }) {
+  confirmHighValuePreview(confirmationId) {
+    return request(`/api/orders/preview/${encodeURIComponent(confirmationId)}/confirm-high-value`, {
+      method: 'POST',
+    });
+  },
+
+  placeOrder({ confirmationId, deliveryAddress = null, highValueConfirmationToken = null }) {
     const body = { confirmation_id: confirmationId };
     if (deliveryAddress) body.delivery_address = deliveryAddress;
+    if (highValueConfirmationToken) {
+      body.high_value_confirmation_token = highValueConfirmationToken;
+    }
     return request('/api/orders', {
       method: 'POST',
       body: JSON.stringify(body),

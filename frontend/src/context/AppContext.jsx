@@ -489,6 +489,20 @@ export function AppProvider({ children }) {
     []
   );
 
+  const clearCart = useCallback(async () => {
+    setCartError(null);
+    try {
+      const updatedCart = await api.clearCart();
+      setCart(updatedCart);
+      setPendingConfirmation(null);
+      return { ok: true, cart: updatedCart };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not clear cart.';
+      setCartError(message);
+      return { ok: false, error: message };
+    }
+  }, []);
+
   const previewOrder = useCallback(async ({ deliveryAddress }) => {
     setCartError(null);
     try {
@@ -501,11 +515,28 @@ export function AppProvider({ children }) {
     }
   }, []);
 
+  const confirmHighValuePreview = useCallback(async (confirmationId) => {
+    setCartError(null);
+    try {
+      const preview = await api.confirmHighValuePreview(confirmationId);
+      return { ok: true, preview };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not confirm high-value order preview.';
+      setCartError(message);
+      return { ok: false, error: message };
+    }
+  }, []);
+
   const placeOrderFromPreview = useCallback(
-    async ({ confirmationId, deliveryAddress = null }) => {
+    async ({ confirmationId, deliveryAddress = null, highValueConfirmationToken = null }) => {
       setCartError(null);
       try {
-        const order = await api.placeOrder({ confirmationId, deliveryAddress });
+        const order = await api.placeOrder({
+          confirmationId,
+          deliveryAddress,
+          highValueConfirmationToken,
+        });
         await refreshCart();
         await refreshOrders();
         return { ok: true, order };
@@ -571,7 +602,9 @@ export function AppProvider({ children }) {
         addItemDirectly,
         updateCartQuantity,
         removeCartItem,
+        clearCart,
         previewOrder,
+        confirmHighValuePreview,
         placeOrderFromPreview,
         cancelOrder,
       }}

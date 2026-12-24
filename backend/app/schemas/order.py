@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.entities import OrderStatus
 
@@ -21,6 +21,12 @@ class OrderPreviewRequest(BaseModel):
         if len(cleaned) < 5:
             raise ValueError("delivery_address must contain at least 5 non-whitespace characters")
         return cleaned
+
+    @model_validator(mode="after")
+    def check_coordinates_pair(self) -> "OrderPreviewRequest":
+        if (self.origin_lat is None) != (self.origin_lng is None):
+            raise ValueError("origin_lat and origin_lng must both be provided together.")
+        return self
 
 
 class OrderPreviewItemResponse(BaseModel):
@@ -55,6 +61,9 @@ class OrderPreviewResponse(BaseModel):
     estimated_eta_minutes: int | None = None
     eta_source: str = "unavailable"
     eta_is_approximate: bool = True
+    high_value_confirmation_required: bool = False
+    high_value_confirmed: bool = False
+    high_value_confirmation_token: str | None = None
 
 
 class CreateOrderRequest(BaseModel):
@@ -75,6 +84,15 @@ class CreateOrderRequest(BaseModel):
         default=None,
         max_length=300,
         description="Optional address confirmation (defaults to preview delivery_address)",
+    )
+    high_value_confirmation_token: str | None = Field(
+        default=None,
+        max_length=120,
+        description=(
+            "Additional explicit confirmation token issued by "
+            "POST /api/orders/preview/{confirmation_id}/confirm-high-value "
+            "when total_amount exceeds ₹2,000"
+        ),
     )
 
     @field_validator("confirmation_id")

@@ -232,10 +232,13 @@ class TwiggyBackendClient:
         confirmation_id: str,
         auth_token: str,
         delivery_address: str | None = None,
+        high_value_confirmation_token: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"confirmation_id": confirmation_id}
         if delivery_address and delivery_address.strip():
             body["delivery_address"] = delivery_address.strip()
+        if high_value_confirmation_token and high_value_confirmation_token.strip():
+            body["high_value_confirmation_token"] = high_value_confirmation_token.strip()
         return await self._request(
             "POST",
             "/api/orders",

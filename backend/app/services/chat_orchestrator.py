@@ -199,6 +199,26 @@ class ChatOrchestrator:
             )
         return dict(cart_result.data.get("cart", {}))
 
+    def _record_backend_high_value_confirmation(
+        self,
+        *,
+        user_id: str,
+        confirmation_id: str,
+    ) -> str | None:
+        """Persist step-1 high-value confirmation server-side and return its bound token."""
+        from app.services import order_service
+
+        session_factory = getattr(self.store, "_session_factory", None)
+        if session_factory is None:
+            return None
+        with session_factory() as db:
+            updated = order_service.confirm_high_value_preview(
+                db=db,
+                user_id=user_id,
+                confirmation_id=confirmation_id,
+            )
+            return updated.high_value_confirmation_token
+
     async def _issue_backend_preview(
         self,
         *,
@@ -556,6 +576,10 @@ class ChatOrchestrator:
                         "confirmation_id": gate_result["confirmation_id"],
                         "delivery_address": gate_result["delivery_address"],
                     }
+                    if gate_result.get("high_value_confirmation_token"):
+                        tool_args["high_value_confirmation_token"] = gate_result[
+                            "high_value_confirmation_token"
+                        ]
 
                 call_key = (tc.name, json.dumps(tool_args, sort_keys=True, default=str))
                 if call_key in seen_tool_calls:
@@ -829,6 +853,12 @@ class ChatOrchestrator:
                 updated_snapshot = dict(existing_pending.cart_snapshot or {})
                 updated_snapshot["_high_value_reconfirm_required"] = True
                 updated_snapshot["_high_value_reconfirm_confirmed"] = True
+                hv_token = self._record_backend_high_value_confirmation(
+                    user_id=session.user_id,
+                    confirmation_id=existing_pending.confirmation_token,
+                )
+                if hv_token:
+                    updated_snapshot["_high_value_token"] = hv_token
                 refreshed_hv = PendingOrderConfirmation(
                     confirmation_token=existing_pending.confirmation_token,
                     cart_fingerprint=existing_pending.cart_fingerprint,
@@ -850,10 +880,17 @@ class ChatOrchestrator:
                         "delivery_address": candidate_address,
                     },
                 }
+            hv_token_to_pass = (existing_pending.cart_snapshot or {}).get("_high_value_token")
+            if total_amt > HIGH_VALUE_ORDER_THRESHOLD and not hv_token_to_pass:
+                hv_token_to_pass = self._record_backend_high_value_confirmation(
+                    user_id=session.user_id,
+                    confirmation_id=existing_pending.confirmation_token,
+                )
             return {
                 "blocked": False,
                 "confirmation_id": existing_pending.confirmation_token,
                 "delivery_address": candidate_address,
+                "high_value_confirmation_token": hv_token_to_pass,
             }
 
         # Never create a pending preview if the current user message did not express checkout intent
@@ -1047,6 +1084,12 @@ class ChatOrchestrator:
             updated_snapshot = dict(pending.cart_snapshot or {})
             updated_snapshot["_high_value_reconfirm_required"] = True
             updated_snapshot["_high_value_reconfirm_confirmed"] = True
+            hv_token = self._record_backend_high_value_confirmation(
+                user_id=session.user_id,
+                confirmation_id=pending.confirmation_token,
+            )
+            if hv_token:
+                updated_snapshot["_high_value_token"] = hv_token
             refreshed_hv = PendingOrderConfirmation(
                 confirmation_token=pending.confirmation_token,
                 cart_fingerprint=current_fingerprint,
@@ -1075,12 +1118,22 @@ class ChatOrchestrator:
                 "A confirmed backend order preview is required before placing the order."
             )
 
+        place_args: dict[str, Any] = {
+            "confirmation_id": confirmation_id,
+            "delivery_address": delivery_address,
+        }
+        hv_token_to_pass = (pending.cart_snapshot or {}).get("_high_value_token")
+        if total_amt > HIGH_VALUE_ORDER_THRESHOLD and not hv_token_to_pass:
+            hv_token_to_pass = self._record_backend_high_value_confirmation(
+                user_id=session.user_id,
+                confirmation_id=confirmation_id,
+            )
+        if hv_token_to_pass:
+            place_args["high_value_confirmation_token"] = hv_token_to_pass
+
         mcp_result = await self.mcp_client.call_tool(
             "place_order",
-            {
-                "confirmation_id": confirmation_id,
-                "delivery_address": delivery_address,
-            },
+            place_args,
             auth_token=auth_token,
         )
         if mcp_result.is_error:

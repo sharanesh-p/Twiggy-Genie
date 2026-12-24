@@ -525,7 +525,7 @@ def validate_and_sanitize_tool_call(
         "add_to_cart": {"menu_item_id", "quantity", "restaurant_id"},
         "view_cart": set(),
         "preview_order": {"delivery_address", "origin_lat", "origin_lng"},
-        "place_order": {"confirmation_id", "delivery_address"},
+        "place_order": {"confirmation_id", "delivery_address", "high_value_confirmation_token"},
         "track_order": {"order_id"},
         "cancel_order": {"order_id", "note"},
     }
@@ -635,6 +635,7 @@ def validate_and_sanitize_tool_call(
     if tool_name == "place_order":
         cid = args.get("confirmation_id")
         addr = args.get("delivery_address")
+        hv_tok = args.get("high_value_confirmation_token")
         if cid is not None:
             if not isinstance(cid, str) or len(cid) > 100:
                 return ToolValidationResult(
@@ -652,6 +653,15 @@ def validate_and_sanitize_tool_call(
                 )
             if addr.strip():
                 sanitized["delivery_address"] = " ".join(addr.strip().split())
+        if hv_tok is not None:
+            if not isinstance(hv_tok, str) or len(hv_tok) > 120:
+                return ToolValidationResult(
+                    valid=False,
+                    sanitized_args={},
+                    error_message="Argument 'high_value_confirmation_token' must be a string (max 120 chars).",
+                )
+            if hv_tok.strip():
+                sanitized["high_value_confirmation_token"] = hv_tok.strip()
         return ToolValidationResult(valid=True, sanitized_args=sanitized)
 
     if tool_name == "track_order":
