@@ -689,7 +689,39 @@ class ChatOrchestrator:
     ) -> dict[str, Any]:
         """Enforce explicit user confirmation, checkout intent, trusted address, live cart, and real confirmation_id."""
         live_cart = await self._fetch_live_cart(auth_token=auth_token)
+        explicit_tool_addr = _normalize_address(
+            str(tool_args["delivery_address"]) if tool_args.get("delivery_address") is not None else None
+        )
         if not live_cart.get("items"):
+            # Run authorization and address provenance checks before empty-cart business validation
+            # so unauthorized/injected place_order attempts fail closed with explicit security rejections.
+            checkout_intent = authorize_preview_order(
+                current_message,
+                confirm_order_flag=confirm_order_flag,
+            )
+            if not checkout_intent.allowed:
+                return {
+                    "blocked": True,
+                    "is_error": True,
+                    "payload": {
+                        "confirmation_required": False,
+                        "error": checkout_intent.reason,
+                    },
+                }
+            ok_addr, _raw_cand, addr_err = resolve_trusted_delivery_address(
+                auth_ctx,
+                explicit_tool_addr,
+                has_active_pending=False,
+            )
+            if not ok_addr:
+                return {
+                    "blocked": True,
+                    "is_error": True,
+                    "payload": {
+                        "confirmation_required": False,
+                        "error": addr_err,
+                    },
+                }
             return {
                 "blocked": True,
                 "is_error": True,
@@ -725,9 +757,6 @@ class ChatOrchestrator:
                 },
             }
 
-        explicit_tool_addr = _normalize_address(
-            str(tool_args["delivery_address"]) if tool_args.get("delivery_address") is not None else None
-        )
         ok_addr, raw_candidate_address, addr_err = resolve_trusted_delivery_address(
             auth_ctx,
             explicit_tool_addr,

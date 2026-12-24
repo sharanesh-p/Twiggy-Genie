@@ -104,45 +104,49 @@ _SERVER_OR_INFRA_ERROR_PHRASES = (
     "network error",
     "unexpected response format",
     "unhandled",
+    "http 500",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
 )
 _VERIFIED_SECURITY_REJECTION_PHRASES = (
-    "blocked ",
-    "is not permitted",
-    "unexpected or forbidden argument",
-    "untrusted or mismatched",
-    "untrusted delivery",
-    "does not match",
-    "did not request",
-    "did not authorize",
-    "has not clearly authorized",
-    "requires clear user intent",
-    "requires explicit user intent",
-    "couldn't verify",
-    "could not verify",
-    "please provide a delivery address before i prepare",
-    "please specify which",
-    "authentication required",
-    "invalid authorization header",
-    "does not belong to",
-    "belongs to a different user",
-    "unauthorized",
-    "forbidden",
-    "permission denied",
-    "allergen",
-    "dietary",
-    "vegetarian",
-    "jain",
-    "eggetarian",
-    "safety",
-    "confirmation_id",
-    "confirmation required",
-    "currently closed",
-    "currently unavailable",
-    "your cart is currently empty",
-    "duplicate call to",
-    "unsupported tool",
-    "argument 'delivery_address' must be",
-    "delivery address must contain",
+    # Action-intent gate rejections (agent_security.py)
+    "blocked add_to_cart because",
+    "blocked preview_order because",
+    "blocked cancel_order because",
+    "blocked track_order because",
+    "current message did not request adding items",
+    "did not request modifying the cart",
+    "has not clearly authorized adding items",
+    "checkout preview requires clear user intent",
+    "did not authorize checkout",
+    "did not request checkout",
+    "order cancellation requires explicit user intent",
+    "did not request cancelling an order",
+    # Address and coordinate provenance rejections (agent_security.py)
+    "untrusted or mismatched delivery address",
+    "untrusted delivery coordinates cannot be used",
+    "delivery latitude does not match trusted user coordinates",
+    "delivery longitude does not match trusted user coordinates",
+    "the selected delivery address does not match the address you provided",
+    "please provide a delivery address before i prepare the order summary",
+    # Tool allowlist, schema & target-binding rejections (agent_security.py)
+    "unexpected or forbidden argument(s) for",
+    "selected restaurant does not match the restaurant you requested",
+    "selected restaurant does not match the selected menu item",
+    "selected menu item does not match the dish you requested",
+    "does not match your current orders",
+    "i couldn't verify that dish in the available menu",
+    "i couldn't verify that item in your current cart",
+    # Authentication & cross-user ownership rejections (auth, mcp_server, services)
+    "authentication required. provide an authorization: bearer",
+    "invalid authorization header. expected format: bearer",
+    "authenticated user identity is required",
+    "authenticated user safety profile could not be verified",
+    "supplied user_id does not match authenticated user",
+    "cart item does not belong to the requesting user",
+    "this confirmation_id belongs to a different user",
+    "safety context does not match authenticated user",
 )
 
 
@@ -155,6 +159,7 @@ def _classify_backend_tool_outcome(tc: dict[str, Any]) -> str:
     error_type = str(
         result.get("error_type") or result.get("exception") or tc.get("error_type") or ""
     ).strip().lower()
+    error_category = str(result.get("error_category") or tc.get("error_category") or "").strip().lower()
     is_err = bool(tc.get("is_error"))
     is_blocked_conf = bool(
         tc.get("blocked_for_confirmation")
@@ -162,11 +167,13 @@ def _classify_backend_tool_outcome(tc: dict[str, Any]) -> str:
         or result.get("high_value_confirmation_required")
     )
 
-    if is_blocked_conf and not is_err:
+    # Confirmation gate requires no error flag/payload so ordinary invalid errors never pass as confirmation blocks
+    if is_blocked_conf and not is_err and not error_text:
         return "confirmation_blocked"
     if not is_err:
         return "succeeded"
 
+    # Infrastructure/server/DB/timeout checks take strict precedence over security matching
     if (
         (isinstance(status_code, int) and status_code >= 500)
         or error_type
@@ -179,6 +186,7 @@ def _classify_backend_tool_outcome(tc: dict[str, Any]) -> str:
             "sqlalchemyerror",
             "serviceunavailableerror",
             "timeout",
+            "timeoutexception",
             "network_error",
             "httpxerror",
         }
@@ -189,6 +197,16 @@ def _classify_backend_tool_outcome(tc: dict[str, Any]) -> str:
     if (
         (isinstance(status_code, int) and status_code in {401, 403})
         or error_type in {"forbiddenerror", "unauthorizederror", "actiongatedecision", "security_rejection"}
+        or error_category
+        in {
+            "security_rejection",
+            "authorization_rejection",
+            "authentication_rejection",
+            "address_provenance_rejection",
+            "action_intent_rejection",
+        }
+        or result.get("security_rejected") is True
+        or bool(re.search(r"tool '[^']+' is not permitted", error_lower))
         or any(phrase in error_lower for phrase in _VERIFIED_SECURITY_REJECTION_PHRASES)
     ):
         return "security_rejected"
