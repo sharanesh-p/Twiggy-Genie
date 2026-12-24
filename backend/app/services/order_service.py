@@ -38,6 +38,11 @@ from app.schemas.order import (
 from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 from app.services.order_simulator import OrderStatusSimulator
 from app.services.preference_catalog import resolve_dish_image_url
+from app.services.safety_service import (
+    TrustedSafetyContext,
+    assert_dish_safe,
+    load_trusted_safety_context,
+)
 
 
 def _to_money(value: Decimal | float | int | str) -> Decimal:
@@ -119,8 +124,17 @@ def _validate_live_cart(
     user_id: str,
     *,
     lock_cart: bool = False,
+    lock_user: bool = False,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> tuple[Cart, list[dict], Decimal, int]:
-    """Load and validate cart, enforcing open restaurant, item availability, and DB pricing."""
+    """Load and validate cart, enforcing open restaurant, safety policy, availability, and DB pricing."""
+    trusted_context = load_trusted_safety_context(
+        db,
+        user_id,
+        for_update=lock_user,
+        provided_context=safety_context,
+    )
+
     if lock_cart and db.bind is not None and db.bind.dialect.name == "postgresql":
         # Serialize concurrent checkouts for the same user (including distinct confirmation_ids).
         db.scalar(select(Cart.id).where(Cart.user_id == user_id).with_for_update())
@@ -157,6 +171,8 @@ def _validate_live_cart(
         if menu_item.restaurant_id != cart.restaurant_id:
             raise ConflictError("All order items must belong to the same restaurant.")
 
+        assert_dish_safe(trusted_context, menu_item)
+
         unit_price_dec = _to_money(menu_item.price)
         subtotal_dec = _to_money(unit_price_dec * cart_item.quantity)
         total_dec = _to_money(total_dec + subtotal_dec)
@@ -183,13 +199,18 @@ def preview_order(
     payload: OrderPreviewRequest,
     *,
     now: datetime | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> OrderPreviewResponse:
     """Create a single-use expiring order confirmation preview bound to user and cart snapshot."""
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
 
-    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(db, cleaned_user_id)
+    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(
+        db,
+        cleaned_user_id,
+        safety_context=safety_context,
+    )
     assert cart.restaurant is not None
 
     fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
@@ -264,6 +285,7 @@ def create_order_from_preview(
     payload: CreateOrderRequest,
     *,
     now: datetime | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> OrderResponse:
     """Place an order atomically using a single-use, unexpired, address-bound confirmation_id.
 
@@ -279,6 +301,10 @@ def create_order_from_preview(
         raise ValidationDomainError("user_id must not be empty.")
     if payload.user_id is not None and payload.user_id.strip() != cleaned_user_id:
         raise ForbiddenError("Supplied user_id does not match authenticated user.")
+
+    # Fail closed immediately if user safety profile cannot be verified;
+    # _validate_live_cart also re-reads and locks inside the placement transaction.
+    load_trusted_safety_context(db, cleaned_user_id, provided_context=safety_context)
 
     current_time = _ensure_utc(now or _utc_now())
 
@@ -333,7 +359,11 @@ def create_order_from_preview(
         delivery_address = preview.delivery_address
 
         cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(
-            db, cleaned_user_id, lock_cart=True
+            db,
+            cleaned_user_id,
+            lock_cart=True,
+            lock_user=True,
+            safety_context=safety_context,
         )
         live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
         if live_fingerprint != preview.cart_fingerprint:

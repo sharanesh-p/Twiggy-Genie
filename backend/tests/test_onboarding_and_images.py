@@ -275,7 +275,8 @@ def test_image_urls_attached_on_restaurants_menu_search_cart_and_orders(tmp_path
             json={"email": "img_buyer@example.com", "password": "StrongPassword!123"},
         ).json()
         headers = {"Authorization": f"Bearer {reg['access_token']}"}
-        cart = client.post("/api/cart/items", headers=headers, json={"menu_item_id": menu[0]["id"], "quantity": 1}).json()
+        safe_menu = client.get(f"/api/restaurants/{rests[0]['id']}/menu", headers=headers).json()
+        cart = client.post("/api/cart/items", headers=headers, json={"menu_item_id": safe_menu[0]["id"], "quantity": 1}).json()
         assert cart["items"][0]["image_url"].startswith("/images/dishes/")
 
         prev = client.post("/api/orders/preview", headers=headers, json={"delivery_address": "12 MG Road, Bengaluru"}).json()

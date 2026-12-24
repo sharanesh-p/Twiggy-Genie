@@ -30,6 +30,11 @@ from app.schemas.cart import (
     UpdateCartItemRequest,
 )
 from app.services.preference_catalog import resolve_dish_image_url
+from app.services.safety_service import (
+    TrustedSafetyContext,
+    assert_dish_safe,
+    load_trusted_safety_context,
+)
 
 MAX_ITEM_QUANTITY = 50
 
@@ -163,6 +168,7 @@ def add_item_to_cart(
     payload: AddCartItemRequest,
     *,
     authenticated_user_id: str | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> CartResponse:
     """Add a menu item to the authenticated user's cart safely under concurrent calls."""
     effective_user_id = (authenticated_user_id or payload.user_id or "").strip()
@@ -171,6 +177,12 @@ def add_item_to_cart(
     if payload.user_id is not None and authenticated_user_id is not None:
         if payload.user_id.strip() != authenticated_user_id.strip():
             raise ForbiddenError("Supplied user_id does not match authenticated user.")
+
+    trusted_context = load_trusted_safety_context(
+        db,
+        effective_user_id,
+        provided_context=safety_context,
+    )
 
     for attempt in range(3):
         menu_item = db.scalar(
@@ -186,6 +198,8 @@ def add_item_to_cart(
         if not menu_item.is_available:
             raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
 
+        assert_dish_safe(trusted_context, menu_item)
+
         authoritative_price = float(_to_money(menu_item.price))
 
         try:
@@ -195,6 +209,12 @@ def add_item_to_cart(
                 db.add(cart)
                 db.flush()
             else:
+                for existing_item in cart.items:
+                    assert_dish_safe(
+                        trusted_context,
+                        existing_item.menu_item,
+                        cart_conflict=True,
+                    )
                 if (
                     cart.items
                     and cart.restaurant_id is not None
@@ -242,6 +262,7 @@ def update_cart_item(
     payload: UpdateCartItemRequest,
     *,
     authenticated_user_id: str | None = None,
+    safety_context: TrustedSafetyContext | None = None,
 ) -> CartResponse:
     """Update the quantity of an existing cart item belonging to the authenticated user."""
     effective_user_id = (authenticated_user_id or payload.user_id or "").strip()
@@ -251,10 +272,18 @@ def update_cart_item(
         if payload.user_id.strip() != authenticated_user_id.strip():
             raise ForbiddenError("Supplied user_id does not match authenticated user.")
 
+    trusted_context = load_trusted_safety_context(
+        db,
+        effective_user_id,
+        provided_context=safety_context,
+    )
+
     stmt = (
         select(CartItem)
         .options(
-            selectinload(CartItem.cart),
+            selectinload(CartItem.cart)
+            .selectinload(Cart.items)
+            .selectinload(CartItem.menu_item),
             selectinload(CartItem.menu_item).selectinload(MenuItem.restaurant),
         )
         .where(CartItem.id == cart_item_id)
@@ -273,6 +302,15 @@ def update_cart_item(
 
     if not cart_item.menu_item.is_available:
         raise ConflictError(f"Menu item '{cart_item.menu_item.name}' is currently unavailable.")
+
+    assert_dish_safe(trusted_context, cart_item.menu_item)
+    for sibling_item in cart_item.cart.items:
+        if sibling_item.id != cart_item.id:
+            assert_dish_safe(
+                trusted_context,
+                sibling_item.menu_item,
+                cart_conflict=True,
+            )
 
     db.execute(
         update(CartItem)

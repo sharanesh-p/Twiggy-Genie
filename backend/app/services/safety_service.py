@@ -10,7 +10,15 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from app.core.exceptions import ValidationDomainError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    UnauthorizedError,
+    ValidationDomainError,
+)
 
 if TYPE_CHECKING:
     from app.models.entities import MenuItem, User
@@ -614,4 +622,67 @@ def evaluate_menu_item_safety(
         safe=False,
         reason=SafetyRejectionReason.INVALID_CONTEXT,
         message="Budget scope is missing or unsupported.",
+    )
+
+
+def load_trusted_safety_context(
+    db: Session,
+    user_id: str,
+    *,
+    for_update: bool = False,
+    provided_context: TrustedSafetyContext | None = None,
+) -> TrustedSafetyContext:
+    """Resolve the authoritative TrustedSafetyContext from the latest database User record.
+
+    Always fails closed if the user record is missing or the provided context does not
+    match the requested user_id. Re-reads the DB user row so profile updates made after
+    cart addition or order preview are enforced immediately.
+    """
+    from app.models.entities import User
+
+    cleaned_user_id = (user_id or "").strip()
+    if not cleaned_user_id:
+        raise UnauthorizedError("Authenticated user identity is required.")
+
+    if provided_context is not None:
+        if (provided_context.user_id or "").strip() != cleaned_user_id:
+            raise ForbiddenError("Safety context does not match authenticated user.")
+
+    stmt = select(User).where(User.user_id == cleaned_user_id)
+    if for_update and db.bind is not None and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    # Force fresh DB state so concurrent or same-session profile updates are never missed
+    stmt = stmt.execution_options(populate_existing=True)
+
+    user = db.scalar(stmt)
+    if user is None:
+        raise UnauthorizedError("Authenticated user safety profile could not be verified.")
+
+    return build_safety_context(user)
+
+
+def assert_dish_safe(
+    context: TrustedSafetyContext,
+    menu_item: "MenuItem",
+    *,
+    cart_conflict: bool = False,
+) -> None:
+    """Raise a safe domain error if the authoritative MenuItem fails safety validation."""
+    decision = evaluate_menu_item_safety(context, menu_item)
+    if decision.safe:
+        return
+
+    if decision.reason == SafetyRejectionReason.INVALID_CONTEXT:
+        raise ValidationDomainError(
+            "Safety profile could not be verified. Please review your dietary and allergen settings."
+        )
+
+    if cart_conflict:
+        raise ConflictError(
+            "Your cart contains an item that no longer satisfies your dietary or allergen "
+            "restrictions. Remove incompatible items or clear your cart before continuing."
+        )
+
+    raise ConflictError(
+        decision.message or "Dish does not satisfy your dietary or allergen restrictions."
     )

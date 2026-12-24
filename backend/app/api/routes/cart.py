@@ -9,7 +9,7 @@ from app.database.session import get_db
 from app.models.entities import User
 from app.schemas.cart import AddCartItemRequest, CartResponse, UpdateCartItemRequest
 from app.schemas.common import ErrorResponse
-from app.services import cart_service
+from app.services import cart_service, safety_service
 
 router = APIRouter(prefix="/cart", tags=["Cart"])
 
@@ -63,10 +63,12 @@ def add_cart_item(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
+    safety_context = safety_service.build_safety_context(current_user)
     return cart_service.add_item_to_cart(
         db=db,
         payload=payload,
         authenticated_user_id=current_user.user_id,
+        safety_context=safety_context,
     )
 
 
@@ -108,11 +110,13 @@ def update_cart_item(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CartResponse:
+    safety_context = safety_service.build_safety_context(current_user)
     return cart_service.update_cart_item(
         db=db,
         cart_item_id=cart_item_id,
         payload=payload,
         authenticated_user_id=current_user.user_id,
+        safety_context=safety_context,
     )
 
 

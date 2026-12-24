@@ -273,7 +273,7 @@ def create_mcp_server(
         token = _extract_bearer_token(ctx)
         try:
             if restaurant_id is not None:
-                restaurant = await client.get_restaurant(restaurant_id)
+                restaurant = await client.get_restaurant(restaurant_id, auth_token=token)
                 if not restaurant.get("is_open", True) or not restaurant.get("is_available", False):
                     raise ToolError(
                         f"Restaurant '{restaurant.get('name', restaurant_id)}' is currently closed/unavailable."

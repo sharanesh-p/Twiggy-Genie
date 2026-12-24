@@ -15,7 +15,7 @@ from app.schemas.order import (
     OrderPreviewResponse,
     OrderResponse,
 )
-from app.services import order_service
+from app.services import order_service, safety_service
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -39,10 +39,12 @@ def preview_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderPreviewResponse:
+    safety_context = safety_service.build_safety_context(current_user)
     return order_service.preview_order(
         db=db,
         user_id=current_user.user_id,
         payload=payload,
+        safety_context=safety_context,
     )
 
 
@@ -69,10 +71,12 @@ def create_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderResponse:
+    safety_context = safety_service.build_safety_context(current_user)
     return order_service.create_order_from_preview(
         db=db,
         user_id=current_user.user_id,
         payload=payload,
+        safety_context=safety_context,
     )
 
 

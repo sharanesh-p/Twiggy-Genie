@@ -13,10 +13,14 @@ def _auth_headers(client: TestClient, email: str = "cartuser@example.com") -> tu
     return body["user"]["user_id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
-def _find_restaurant_and_items(client: TestClient, restaurant_name: str):
-    restaurants = client.get("/api/restaurants").json()
+def _find_restaurant_and_items(
+    client: TestClient,
+    restaurant_name: str,
+    headers: dict[str, str] | None = None,
+):
+    restaurants = client.get("/api/restaurants", headers=headers).json()
     rest = next(r for r in restaurants if r["name"] == restaurant_name)
-    menu = client.get(f"/api/restaurants/{rest['id']}/menu").json()
+    menu = client.get(f"/api/restaurants/{rest['id']}/menu", headers=headers).json()
     return rest, menu
 
 
@@ -32,7 +36,7 @@ def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
     assert empty_resp.json()["total_amount"] == 0.0
     assert empty_resp.json()["user_id"] == user_id
 
-    rest, menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
+    rest, menu = _find_restaurant_and_items(client, "Spice Route Kitchen", headers=headers)
     avail_items = [item for item in menu if item["is_available"]]
     item1 = avail_items[0]
     item2 = avail_items[1]
@@ -86,7 +90,7 @@ def test_cart_lifecycle_add_view_update_remove(client: TestClient) -> None:
 
 def test_cart_rejects_invalid_quantities(client: TestClient) -> None:
     _, headers = _auth_headers(client, "cart-qty@example.com")
-    _, menu = _find_restaurant_and_items(client, "Dosa Darbar")
+    _, menu = _find_restaurant_and_items(client, "Dosa Darbar", headers=headers)
     avail_item = next(item for item in menu if item["is_available"])
 
     for bad_qty in (0, -3, 51):
@@ -100,7 +104,7 @@ def test_cart_rejects_invalid_quantities(client: TestClient) -> None:
 
 def test_cart_rejects_unavailable_item_and_unavailable_restaurant(client: TestClient) -> None:
     _, headers = _auth_headers(client, "cart-unavail@example.com")
-    _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
+    _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen", headers=headers)
     unavailable_item = next(item for item in spice_menu if not item["is_available"])
 
     resp_item = client.post(
@@ -110,7 +114,7 @@ def test_cart_rejects_unavailable_item_and_unavailable_restaurant(client: TestCl
     )
     assert resp_item.status_code == 409
 
-    _, closed_menu = _find_restaurant_and_items(client, "Nizam Royal Biryani")
+    _, closed_menu = _find_restaurant_and_items(client, "Nizam Royal Biryani", headers=headers)
     closed_rest_item = next(item for item in closed_menu if item["is_available"])
 
     resp_rest = client.post(
@@ -125,8 +129,8 @@ def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClien
     owner_id, owner_headers = _auth_headers(client, "cart-owner@example.com")
     _, other_headers = _auth_headers(client, "cart-other@example.com")
 
-    _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen")
-    _, dosa_menu = _find_restaurant_and_items(client, "Dosa Darbar")
+    _, spice_menu = _find_restaurant_and_items(client, "Spice Route Kitchen", headers=owner_headers)
+    _, dosa_menu = _find_restaurant_and_items(client, "Dosa Darbar", headers=owner_headers)
 
     spice_item = next(item for item in spice_menu if item["is_available"])
     dosa_item = next(item for item in dosa_menu if item["is_available"])

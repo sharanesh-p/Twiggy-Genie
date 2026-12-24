@@ -570,6 +570,46 @@ async def test_mcp_discovery_enforces_stored_profile_and_concurrent_safety_isola
         assert sesame_fallback["restaurants"] == []
         assert sesame_menu["menu_count"] == 0
         assert sesame_menu["menu_items"] == []
+
+        # M5.3: MCP add_to_cart preflight forwards auth_token AND direct menu_item_id submission is rejected when unsafe
+        from app.models.entities import MenuItem
+
+        with SM() as s:
+            r001_items = s.query(MenuItem).filter_by(restaurant_id=r001_id).all()
+            nonveg_or_egg = next(i for i in r001_items if i.veg_type in {"egg", "nonveg"})
+            safe_jain_dish = next(i for i in r001_items if i.veg_type == "veg" and i.jain_friendly)
+            peanut_dish = next(i for i in r001_items if "peanut" in (i.allergens or []))
+
+        async with open_mcp_session(backend_app, auth_token=tok_jain) as sess_j:
+            # Preflight with restaurant_id forwards Jain user's Bearer token (blocks unsafe dish)
+            preflight_err = await sess_j.call_tool(
+                "add_to_cart",
+                {"restaurant_id": r001_id, "menu_item_id": nonveg_or_egg.id, "quantity": 1},
+            )
+            assert preflight_err.is_error
+
+            # Omitting restaurant_id skips MCP preflight, yet backend still rejects unsafe dish!
+            direct_err = await sess_j.call_tool(
+                "add_to_cart",
+                {"menu_item_id": nonveg_or_egg.id, "quantity": 1},
+            )
+            assert direct_err.is_error
+
+            # Compatible safe dish succeeds cleanly
+            ok_add = await sess_j.call_tool(
+                "add_to_cart",
+                {"restaurant_id": r001_id, "menu_item_id": safe_jain_dish.id, "quantity": 1},
+            )
+            assert not ok_add.is_error
+            assert _parse_tool_payload(ok_add)["cart"]["item_count"] == 1
+
+        async with open_mcp_session(backend_app, auth_token=tok_peanut) as sess_p:
+            # Peanut-allergic user cannot bypass via direct menu_item_id
+            peanut_err = await sess_p.call_tool(
+                "add_to_cart",
+                {"menu_item_id": peanut_dish.id, "quantity": 1},
+            )
+            assert peanut_err.is_error
     finally:
         backend_app.dependency_overrides.clear()
         engine.dispose()

@@ -483,6 +483,18 @@ def test_postgres_concurrent_checkout_and_invalidations(isolated_pg) -> None:
         rest_id = d001.restaurant_id
 
     uid = "usr_pg_conc_checkout"
+    uid2 = "usr_pg_two_confs"
+    uid3 = "usr_pg_invalidations"
+    with session_factory() as s:
+        s.add_all(
+            [
+                User(user_id=uid, diet="nonveg", allergens=[]),
+                User(user_id=uid2, diet="nonveg", allergens=[]),
+                User(user_id=uid3, diet="nonveg", allergens=[]),
+            ]
+        )
+        s.commit()
+
     with session_factory() as s:
         cart_service.add_item_to_cart(
             s,
@@ -527,7 +539,6 @@ def test_postgres_concurrent_checkout_and_invalidations(isolated_pg) -> None:
         assert used_preview is not None and used_preview.order_id == orders[0].id
 
     # Test two different confirmation IDs for same cart -> only 1 succeeds
-    uid2 = "usr_pg_two_confs"
     with session_factory() as s:
         cart_service.add_item_to_cart(
             s,
@@ -552,7 +563,6 @@ def test_postgres_concurrent_checkout_and_invalidations(isolated_pg) -> None:
     assert sum(1 for k, _ in r2 if k == "ok") == 1
 
     # Invalidations & rollback checks
-    uid3 = "usr_pg_invalidations"
     with session_factory() as s:
         cart_service.add_item_to_cart(s, AddCartItemRequest(menu_item_id=d001_id, quantity=1), authenticated_user_id=uid3)
         p_addr = order_service.preview_order(s, uid3, OrderPreviewRequest(delivery_address="11 Church St, Bengaluru"))
@@ -631,8 +641,20 @@ def test_postgres_concurrent_cart_operations(isolated_pg) -> None:
         item_ids_r1 = [i.id for i in r1_items[:6]]
         r2_item_id = r2_item.id
 
-    # 1) 6 concurrent adds of qty 2 to SAME dish -> exactly 1 row, qty 12
     uid_same = "usr_pg_cart_same"
+    uid_diff = "usr_pg_cart_diff"
+    uid_mix = "usr_pg_cart_mix"
+    with session_factory() as s:
+        s.add_all(
+            [
+                User(user_id=uid_same, diet="nonveg", allergens=[]),
+                User(user_id=uid_diff, diet="nonveg", allergens=[]),
+                User(user_id=uid_mix, diet="nonveg", allergens=[]),
+            ]
+        )
+        s.commit()
+
+    # 1) 6 concurrent adds of qty 2 to SAME dish -> exactly 1 row, qty 12
     barrier = threading.Barrier(6)
 
     def add_same(_idx: int):
@@ -655,7 +677,6 @@ def test_postgres_concurrent_cart_operations(isolated_pg) -> None:
         assert rows[0].quantity == 12
 
     # 2) Concurrent initial cart creation with 6 different dishes from same restaurant
-    uid_diff = "usr_pg_cart_diff"
     b_diff = threading.Barrier(6)
 
     def add_diff(idx: int):
@@ -677,7 +698,6 @@ def test_postgres_concurrent_cart_operations(isolated_pg) -> None:
         assert len(rows) == 6
 
     # 3) Concurrent additions from DIFFERENT restaurants never violate single-restaurant rule
-    uid_mix = "usr_pg_cart_mix"
     b_mix = threading.Barrier(2)
 
     def add_mixed(mid: int):

@@ -99,7 +99,9 @@ def test_first_time_and_returning_customer_end_to_end_journey(tmp_path: Path) ->
         user_id = reg.json()["user"]["user_id"]
         headers = {"Authorization": f"Bearer {token}"}
 
-        # 12-17: Add, update, remove, re-add two items
+        # 12-17: Add, update, remove, re-add two items from authenticated safe menu
+        safe_menu = client.get(f"/api/restaurants/{r001['id']}/menu", headers=headers).json()
+        d1, d2 = safe_menu[0], safe_menu[1]
         add1 = client.post("/api/cart/items", headers=headers, json={"menu_item_id": d1["id"], "quantity": 2})
         assert add1.status_code == 201
         ci_id = add1.json()["items"][0]["id"]

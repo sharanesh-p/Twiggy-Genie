@@ -18,7 +18,7 @@ from app.database.migrations import (  # noqa: E402
 )
 from app.database.session import Base, init_db  # noqa: E402
 from app.core.exceptions import ConflictError  # noqa: E402
-from app.models.entities import MenuItem, OrderStatus, Restaurant  # noqa: E402
+from app.models.entities import MenuItem, OrderStatus, Restaurant, User  # noqa: E402
 from app.schemas.cart import AddCartItemRequest  # noqa: E402
 from app.schemas.order import CreateOrderRequest, OrderPreviewRequest  # noqa: E402
 from app.services import cart_service, order_service, restaurant_service  # noqa: E402
@@ -170,6 +170,14 @@ def test_commerce_operations_work_with_official_dataset_records(test_db_engine) 
 
         menu = restaurant_service.get_restaurant_menu(session, r001.id)
         assert len(menu) == 25
+
+        session.add_all(
+            [
+                User(user_id="official-test-user", diet="veg", allergens=[]),
+                User(user_id="official-closed-user", diet="nonveg", allergens=[]),
+            ]
+        )
+        session.flush()
 
         cart = cart_service.add_item_to_cart(
             db=session,
