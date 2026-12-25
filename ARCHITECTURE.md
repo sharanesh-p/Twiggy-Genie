@@ -1,3 +1,5 @@
+> **Current production baseline (verified 25 December 2026):** Twiggy Genie is deployed at https://twiggy-genie-web.onrender.com, with the FastAPI backend at https://twiggy-genie-backend-zmq0.onrender.com and the Streamable HTTP MCP endpoint at https://twiggy-genie-mcp-nk7m.onrender.com/mcp. The deployed MCP server exposes **8 canonical tools** and the backend reports Gemini configured with MCP connected. Production smoke testing verified service health and security headers; authenticated production mutations, payment, and restaurant fulfillment were intentionally not exercised. See [DEPLOYMENT.md](DEPLOYMENT.md) for current status and verification boundaries.
+
 # Twiggy Genie — System Architecture
 
 ## 1. Architectural Overview
