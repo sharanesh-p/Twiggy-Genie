@@ -28,7 +28,7 @@ services:
       - key: JWT_SECRET_KEY
         sync: false
       - key: MCP_SERVER_URL
-        value: https://twiggy-genie-mcp.onrender.com/mcp
+        value: https://twiggy-genie-mcp-nk7m.onrender.com/mcp
       - key: MCP_CLIENT_TIMEOUT
         value: "45.0"
       - key: CORS_ORIGINS
@@ -59,7 +59,7 @@ services:
       - key: MCP_PATH
         value: /mcp
       - key: BACKEND_BASE_URL
-        value: https://twiggy-genie-backend.onrender.com
+        value: https://twiggy-genie-backend-zmq0.onrender.com
       - key: MCP_REQUEST_TIMEOUT
         value: "45.0"
       - key: LOG_LEVEL
@@ -70,10 +70,23 @@ services:
     runtime: static
     buildCommand: cd frontend && npm ci && npm run build
     staticPublishPath: frontend/dist
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: Content-Security-Policy-Report-Only
+        value: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://twiggy-genie-backend-zmq0.onrender.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     routes:
       - type: rewrite
         source: /*
         destination: /index.html
     envVars:
       - key: VITE_API_BASE_URL
-        value: https://twiggy-genie-backend.onrender.com
+        value: https://twiggy-genie-backend-zmq0.onrender.com

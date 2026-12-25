@@ -182,7 +182,7 @@ All 8 MCP tools enforce request-scoped `Authorization: Bearer <token>` authentic
 | `add_to_cart` | `menu_item_id`, `quantity`, `restaurant_id?` | Add an item to the authenticated user's cart enforcing safety, availability & provenance |
 | `view_cart` | *(none)* | View the authenticated user's active cart items and backend-calculated totals |
 | `preview_order` | `delivery_address`, `origin_lat?`, `origin_lng?` | Validate cart & safety, estimate ETA, and issue a single-use expiring `confirmation_id` |
-| `place_order` | `confirmation_id`, `delivery_address?` | Place an order using a valid server-issued `confirmation_id` after explicit confirmation |
+| `place_order` | `confirmation_id`, `delivery_address?`, `high_value_confirmation_token?` | Place an order using a valid server-issued `confirmation_id` after explicit confirmation (and step-1 token above ₹2,000) |
 | `track_order` | `order_id` | Retrieve owned order details, synced status, and history |
 | `cancel_order` | `order_id`, `note?` | Cancel an eligible owned order (`PLACED` or `ACCEPTED`) |
 
@@ -228,7 +228,7 @@ Copy `.env.example` to `.env` (never commit `.env` or real API keys) and configu
   ```env
   LLM_PROVIDER=gemini
   LLM_API_KEY=<your_local_gemini_api_key>
-  LLM_MODEL=gemini-2.5-flash
+  LLM_MODEL=gemini-3.5-flash-lite
   LLM_TEMPERATURE=0.2
   ```
 
@@ -266,9 +266,9 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
 ### 4. Example Natural-Language Interactions
 
 1. `"Find a South Indian restaurant near Jayanagar."` -> invokes `search_restaurants`
-2. `"Show me its vegetarian menu."` -> invokes `get_restaurant_menu`
+2. `"Show me its vegetarian menu."` -> invokes `get_menu`
 3. `"Add two Mysore Masala Dosas to my cart."` -> invokes `add_to_cart`
-4. `"Place my order to 42 MG Road, Bengaluru."` -> summarizes cart and sets `requires_confirmation: true`
+4. `"Place my order to 42 MG Road, Bengaluru."` -> previews cart (`preview_order`) and sets `requires_confirmation: true`
 5. `"Yes, confirm my order."` (or `POST /api/chat/confirm` with `confirm: true`) -> invokes `place_order` and returns the real order ID and status
 
 ### 5. Testing (Automated & Optional Live Provider)
@@ -385,7 +385,7 @@ npm run build
     export TEST_POSTGRES_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"
     cd backend && python scripts/run_postgres_tests.py
     ```
-  - *Verification Status:* Prepared and skipped locally (`4 skipped`) because Docker and PostgreSQL server binaries are not installed in the current Windows environment; live Render PostgreSQL was intentionally left untouched.
+  - *Verification Status:* `7` `@pytest.mark.postgres` integration tests (covering migrations `001`–`010`, concurrent cart/checkout serialization, allergy acknowledgement locking, and `ON DELETE SET NULL`). Skipped automatically when `TEST_POSTGRES_URL` is unset. Previously verified `7/7` passing on isolated local PostgreSQL 16; production runs managed PostgreSQL 18 on Render (`twiggy-genie-db`).
 
 ## Current Project Status
 
@@ -395,7 +395,10 @@ npm run build
 - **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
 - **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
 - **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests, `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`.
-- **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments (`31` backend tests, `4` MCP tests, `3` frontend tests).
+- **Multi-Restaurant Cart & Atomic Parent/Child Checkout (`a0b52cd`):** Unified cart supports items from multiple open restaurants (`DELETE /api/cart/restaurants/{restaurant_id}`), creating one parent `Checkout` + N child `Order` rows atomically (`010_multi_restaurant_checkouts`, `GET /api/orders/checkouts/{checkout_ref}`), enforcing the `> ₹2,000` confirmation gate on the combined aggregate total.
+- **Live Render Deployment:** Backend & MCP live on commit `4041d9c` (`https://twiggy-genie-backend-zmq0.onrender.com`, `https://twiggy-genie-mcp-nk7m.onrender.com/mcp`) and Frontend live at `https://twiggy-genie-web.onrender.com/`, backed by Render PostgreSQL 18 (`twiggy-genie-db`).
+- **Stage 3 (Historical Note):** Initial prototype exposed 9 tools; superseded by the **8 canonical JWT-authenticated MCP tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`).
+- **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments.
 - **Official Round 2 Dataset & Database Foundation:** Integrated unmodified official `twiggy_genie_v1` dataset (`120` restaurants `R001`–`R120`, `3,000` dishes `D0001`–`D3000`, `40` intents), added `dataset_id` mapping and all dataset columns to `Restaurant` and `MenuItem`, added versioned non-destructive migrations (`backend/app/database/migrations.py`), and verified (`37` backend tests, `5` MCP tests, `4` frontend tests + production build).
 - **M6 – Official 40-Intent Evaluation Harness (`backend/app/evaluation/`, [documentation/EVALUATION_M6.md](documentation/EVALUATION_M6.md)):**
   - Validates and runs all 40 official intents from `dataset/intents.json` against the full 120-restaurant, 3,000-dish dataset using isolated temporary SQLite databases, fresh per-intent evaluation users (`POST /api/eval/token`), and real Streamable HTTP MCP execution.

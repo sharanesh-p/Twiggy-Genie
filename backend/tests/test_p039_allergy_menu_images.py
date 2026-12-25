@@ -207,6 +207,16 @@ def test_compact_menu_reply_and_rule_17() -> None:
     )
     assert compact_menu_reply_when_cards_present(md_table, menu_tools) == "Here is the menu for Chaat Hub 1."
 
+    # Concise recommendation / budget / confirmation prose must be preserved
+    recommendation = (
+        "I recommend these safe options under ₹250 from Chaat Hub 1:\n"
+        "- Idli Sambar — ₹150\n"
+        "- Masala Dosa — ₹220\n"
+        "- Medu Vada — ₹120\n"
+        "Would you like me to add one to your cart?"
+    )
+    assert compact_menu_reply_when_cards_present(recommendation, menu_tools) == recommendation
+
 
 @pytest.mark.anyio
 async def test_mcp_forwards_images_and_blocks_allergy_bypass(

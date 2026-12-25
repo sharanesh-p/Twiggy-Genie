@@ -823,3 +823,29 @@ async def test_mcp_client_unwraps_nested_exception_group_and_redacts_secrets(
     assert fake_jwt not in combined
     assert "sk-secretvalue123" not in combined
     assert "[REDACTED]" in combined
+
+
+@pytest.mark.anyio
+async def test_mcp_client_classifies_nested_timeout_inside_exception_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TimeoutException wrapped in nested BaseExceptionGroup raises the dedicated timeout error."""
+    from contextlib import asynccontextmanager
+
+    import app.services.mcp_client as mcp_client_mod
+    from app.core.exceptions import ServiceUnavailableError
+
+    timeout_group = BaseExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [BaseExceptionGroup("inner", [httpx2.ReadTimeout("Simulated read timeout")])],
+    )
+
+    @asynccontextmanager
+    async def _timeout_stream(*_args, **_kwargs):
+        raise timeout_group
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(mcp_client_mod, "streamable_http_client", _timeout_stream)
+    client = MCPClient(server_url="http://127.0.0.1:8999/mcp")
+    with pytest.raises(ServiceUnavailableError, match="Timed out waiting for MCP tool 'search_restaurants'"):
+        await client.call_tool("search_restaurants", {"location": "Bengaluru"})

@@ -33,6 +33,23 @@ def _redact_sensitive_text(text: str) -> str:
     return redacted
 
 
+def _contains_exception_type(
+    exc: BaseException,
+    target_type: type[BaseException],
+    *,
+    max_depth: int = 8,
+) -> bool:
+    """Return True when exc or any nested leaf inside a BaseExceptionGroup matches target_type."""
+    if isinstance(exc, target_type):
+        return True
+    if isinstance(exc, BaseExceptionGroup) and max_depth > 0:
+        return any(
+            _contains_exception_type(sub, target_type, max_depth=max_depth - 1)
+            for sub in exc.exceptions
+        )
+    return False
+
+
 def _format_exception_summary(
     exc: BaseException,
     *,
@@ -138,6 +155,15 @@ class MCPClient:
                 "Timed out connecting to Twiggy MCP Server. Please verify the MCP server is running."
             ) from exc
         except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
+            if _contains_exception_type(exc, httpx2.TimeoutException):
+                logger.warning(
+                    "Timed out discovering MCP tools from %s: %s",
+                    self.server_url,
+                    _format_exception_summary(exc),
+                )
+                raise ServiceUnavailableError(
+                    "Timed out connecting to Twiggy MCP Server. Please verify the MCP server is running."
+                ) from exc
             logger.error(
                 "Failed to discover MCP tools from %s: %s",
                 self.server_url,
@@ -178,6 +204,15 @@ class MCPClient:
                 f"Timed out waiting for MCP tool '{tool_name}'."
             ) from exc
         except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
+            if _contains_exception_type(exc, httpx2.TimeoutException):
+                logger.warning(
+                    "MCP tool '%s' timed out: %s",
+                    tool_name,
+                    _format_exception_summary(exc),
+                )
+                raise ServiceUnavailableError(
+                    f"Timed out waiting for MCP tool '{tool_name}'."
+                ) from exc
             logger.error(
                 "MCP communication error calling '%s': %s",
                 tool_name,
