@@ -573,3 +573,42 @@ def test_city_address_consistency_validation_on_register_and_profile_update(
     )
     assert unrelated_patch.status_code == 200
     assert unrelated_patch.json()["full_name"] == "Karthik R"
+
+
+def test_production_startup_fails_fast_without_jwt_secret_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production lifespan startup must reject missing/placeholder JWT_SECRET_KEY without leaking values."""
+    import app.main as app_main
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(app_main, "init_db", lambda: None)
+    monkeypatch.setenv("APP_ENV", "production")
+
+    try:
+        # Missing JWT_SECRET_KEY
+        monkeypatch.setenv("JWT_SECRET_KEY", "")
+        get_settings.cache_clear()
+        with pytest.raises(ValueError, match="JWT_SECRET_KEY must be configured in production"):
+            with TestClient(app_main.app):
+                pass
+
+        # Placeholder JWT_SECRET_KEY
+        placeholder = "change_me_to_a_long_random_secret"
+        monkeypatch.setenv("JWT_SECRET_KEY", placeholder)
+        get_settings.cache_clear()
+        with pytest.raises(ValueError, match="JWT_SECRET_KEY must be configured in production") as exc_info:
+            with TestClient(app_main.app):
+                pass
+        assert placeholder not in str(exc_info.value)
+
+        # Valid JWT_SECRET_KEY allows startup without exposing secret value
+        valid_secret = "unit-test-only-valid-jwt-secret-key-987654"
+        monkeypatch.setenv("JWT_SECRET_KEY", valid_secret)
+        get_settings.cache_clear()
+        with TestClient(app_main.app) as prod_client:
+            resp = prod_client.get("/health")
+            assert resp.status_code == 200
+            assert valid_secret not in resp.text
+    finally:
+        get_settings.cache_clear()

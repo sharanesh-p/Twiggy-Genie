@@ -13,6 +13,8 @@ services:
     startCommand: PYTHONPATH=backend python dataset/seed.py && cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.4"
       - key: APP_ENV
         value: production
       - key: APP_DEBUG
@@ -23,20 +25,24 @@ services:
         fromDatabase:
           name: twiggy-genie-db
           property: connectionString
+      - key: JWT_SECRET_KEY
+        sync: false
       - key: MCP_SERVER_URL
         value: https://twiggy-genie-mcp.onrender.com/mcp
+      - key: MCP_CLIENT_TIMEOUT
+        value: "45.0"
       - key: CORS_ORIGINS
         value: https://twiggy-genie-web.onrender.com
       - key: LLM_PROVIDER
-        value: openai_compatible
+        value: gemini
       - key: LLM_API_KEY
         sync: false
       - key: LLM_MODEL
-        sync: false
-      - key: LLM_BASE_URL
-        value: https://api.openai.com/v1
+        value: gemini-3.5-flash-lite
       - key: LLM_TEMPERATURE
         value: "0.2"
+      - key: LLM_TIMEOUT
+        value: "120.0"
 
   - type: web
     name: twiggy-genie-mcp
@@ -46,12 +52,16 @@ services:
     startCommand: cd mcp_server && python -m src.main
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.4"
       - key: MCP_HOST
         value: 0.0.0.0
       - key: MCP_PATH
         value: /mcp
       - key: BACKEND_BASE_URL
         value: https://twiggy-genie-backend.onrender.com
+      - key: MCP_REQUEST_TIMEOUT
+        value: "45.0"
       - key: LOG_LEVEL
         value: INFO
 

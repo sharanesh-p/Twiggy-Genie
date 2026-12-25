@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize database schema on startup."""
+    """Validate production JWT configuration and initialize database schema on startup."""
+    get_settings().resolved_jwt_secret()
     init_db()
     yield
 
