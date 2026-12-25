@@ -71,6 +71,29 @@ def test_register_hashes_password_and_rejects_duplicate_email(
     assert dup_resp.status_code == 409
 
 
+def test_register_concurrent_duplicate_integrity_error_returns_409(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulated unique-constraint race during register returns 409 Conflict instead of 500."""
+    from sqlalchemy.orm import Session as _Session
+
+    original_commit = _Session.commit
+    raised = False
+
+    def _race_commit(self):
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise IntegrityError("INSERT INTO users ...", {}, Exception("UNIQUE constraint failed: users.email"))
+        return original_commit(self)
+
+    monkeypatch.setattr(_Session, "commit", _race_commit)
+    resp = client.post("/api/auth/register", json=_register_payload(email="race.user@example.com"))
+    assert resp.status_code == 409
+    assert "already exists" in resp.json()["detail"].lower()
+
+
 def test_login_success_and_invalid_password_rejection(client: TestClient) -> None:
     reg = client.post("/api/auth/register", json=_register_payload())
     assert reg.status_code == 201

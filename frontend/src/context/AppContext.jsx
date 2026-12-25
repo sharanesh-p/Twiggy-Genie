@@ -311,10 +311,15 @@ export function AppProvider({ children }) {
   }, [refreshProfile]);
 
   useEffect(() => {
-    refreshHealth();
     refreshCart();
     refreshOrders();
-  }, [refreshHealth, refreshCart, refreshOrders]);
+  }, [refreshCart, refreshOrders]);
+
+  useEffect(() => {
+    if (authUser?.user_id) {
+      refreshHealth();
+    }
+  }, [authUser?.user_id, refreshHealth]);
 
   useEffect(() => {
     if (authInitialized && authUser?.user_id && sessionId) {

@@ -91,6 +91,7 @@
 ## 2. Live Demonstration Sequence (Exact Prompts & Expected Outputs)
 
 > **Safety reminder:** Stop at **Checkout Preview** or use an isolated local account for any demo order. Never trigger real payments.
+> **Cold-start tip:** Because Render Free-tier services sleep after inactivity, hit `/health` and `/api/chat/health` ~60 seconds before starting the live demo to warm both backend and MCP (measured `865 ms` / `1,128 ms` once warm).
 
 | Step | Surface | Action / Exact Prompt | Expected Output |
 |---:|---|---|---|

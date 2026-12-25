@@ -9,6 +9,7 @@ from argon2.exceptions import InvalidHashError, VerifyMismatchError
 import jwt
 from jwt import ExpiredSignatureError, InvalidTokenError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -137,7 +138,11 @@ def register_user(db: Session, payload: RegisterRequest) -> tuple[User, str]:
         onboarding_step=1,
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("An account with this email already exists.") from exc
     db.refresh(user)
     token = create_access_token(user.user_id, is_eval=False)
     return user, token

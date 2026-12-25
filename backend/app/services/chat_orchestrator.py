@@ -179,7 +179,8 @@ _MENU_COMPACT_PRESERVE_RE = re.compile(
     r"safe option(?:s)?|safe alternative(?:s)?|dietary|budget|exceeds?|not safe|"
     r"unavailable|not available|warning|acknowledge|someone else|filtered out|"
     r"prohibited|won['’]t|shouldn['’]t|exclude(?:d|s)?|"
-    r"recommend(?:ed|ation|s)?|confirm(?:ation|ing)?|would you like|shall i|add .* to your cart|"
+    r"recommend(?:ed|ation|s)?|confirm(?:ation|ing)?|would you like|shall i|"
+    r"add\s+[^.\n]{0,60}\s+to your cart|"
     r"under\s*(?:₹|rs\.?|inr)?\s*\d+|within your"
     r")\b",
     re.IGNORECASE,

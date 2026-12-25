@@ -93,6 +93,9 @@ describe('Standalone LoginPage, SignupPage, auth redirects, account switching, a
     // Signed-out /cart redirects directly to standalone /login (preserving intended destination)
     expect(await screen.findByRole('heading', { name: /Sign in to Twiggy Genie/i })).toBeInTheDocument();
     expect(screen.queryByLabelText(/Main navigation/i)).not.toBeInTheDocument();
+    // Do not trigger heavy live MCP health discovery while signed out
+    const calledUrls = fetchMock.mock.calls.map(([u]) => String(u));
+    expect(calledUrls.some((u) => u.includes('/api/chat/health'))).toBe(false);
 
     // Password visibility toggle
     const pwInput = screen.getByLabelText(/^Password$/i);
