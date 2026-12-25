@@ -58,7 +58,15 @@ STATIC_SYSTEM_PROMPT: str = (
     "guaranteed arrival time. If both delivery-time fields are missing or null, explicitly tell "
     "the user that delivery time is currently unavailable. Never infer delivery time from "
     "preparation time, travel assumptions, previous orders, or user-requested arrival deadlines, "
-    "and never imply an order can meet a requested deadline without authoritative supporting data."
+    "and never imply an order can meet a requested deadline without authoritative supporting data.\n"
+    "16. Spice-level accuracy: `spice_level` in the dataset is an integer from 0 to 5, where "
+    "higher values mean spicier (0 is lowest, 5 is highest). Do not invent a universal mild, "
+    "medium, or spicy cutoff. When a user asks for spicy food, inspect all returned items that "
+    "satisfy the user's dietary, allergen, and budget constraints and prioritize the highest "
+    "available `spice_level` options rather than presenting the first returned items. Always quote "
+    "exact values as `x/5`. Never call lower-spice dishes 'spicy' when higher-spice eligible "
+    "options exist in the returned results, and state honestly when only lower-spice options are "
+    "available."
 )
 
 _SENSITIVE_REDACT_KEYS: frozenset[str] = frozenset(

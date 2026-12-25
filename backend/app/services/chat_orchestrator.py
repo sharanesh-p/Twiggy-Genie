@@ -4,6 +4,7 @@ from collections.abc import Callable
 import hashlib
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -54,6 +55,276 @@ logger = logging.getLogger(__name__)
 _CART_MUTATING_TOOLS = {"add_to_cart"}
 _REQUIRED_CANONICAL_TOOLS = CANONICAL_MCP_TOOLS
 HIGH_VALUE_ORDER_THRESHOLD = 2000.0
+
+_UNAVAILABLE_DELIVERY_TIME_NOTE = (
+    "Note: Delivery time is currently unavailable, so I cannot confirm whether this order "
+    "will meet your requested arrival time. Any prep time shown is kitchen preparation time only."
+)
+_CITY_CENTER_ETA_NOTE = (
+    "Note: The delivery ETA shown is an approximate estimate based on a city-center reference "
+    "point and is not a guaranteed arrival time."
+)
+
+_DELIVERY_TIME_REQUEST_RE = re.compile(
+    r"(?:"
+    r"\b(?:arrives?|arriving|deliver(?:s|ed|ing)?|get\s+(?:it|here|my\s+order|the\s+order|food)|reach(?:es)?)"
+    r"\s+(?:in|within|under|before|by|in\s+about|in\s+around|in\s+under)\s+"
+    r"(?:\d+|half\s+an|an?|one|two)\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours)\b"
+    r"|\b(?:arrives?|arriving|deliver(?:s|ed|ing)?)\s+(?:by|before)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b"
+    r"|\b(?:delivery\s+(?:time|times|eta|duration|window|estimate|estimates)|"
+    r"estimated\s+(?:delivery|arrival)(?:\s+time)?|"
+    r"arrival\s+(?:time|deadline|window)|"
+    r"how\s+long\s+(?:will|does|for)\s+(?:the\s+)?(?:delivery|my\s+order\s+to\s+arrive|it\s+take\s+to\s+(?:arrive|deliver)))\b"
+    r"|\b(?:fast|quick)\s+delivery\b(?!\s*(?:fee|fees|charge|charges|cost|price|pricing|discount|promo)\b)"
+    r"|(?<!what\sdoes\s)(?<!meaning\sof\s)\beta\b(?!\s*(?:address|note|mean\w*|stand\w*\s+for)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_ALREADY_DISCLOSES_UNAVAILABLE_RE = re.compile(
+    r"(?:"
+    r"\bdelivery\s+(?:time|times|eta|estimate|estimates|arrival)\b.{0,45}\b"
+    r"(?:unavailable|not\s+available|unknown|missing|cannot\s+confirm|can't\s+confirm|not\s+provided|not\s+listed)\b"
+    r"|\b(?:unavailable|not\s+available|unknown|missing)\b.{0,30}\bdelivery\s+(?:time|times|eta|estimate)\b"
+    r"|\bno\s+delivery\s+(?:time|times|eta|estimate|estimates|arrival)\b.{0,25}\b"
+    r"(?:available|provided|listed|shown|found|given)\b"
+    r"|\b(?:cannot|can't|unable\s+to)\s+(?:confirm|guarantee|verify|estimate)\b.{0,45}\b"
+    r"(?:delivery|arrival|deadline|time\s*frame)\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_ALREADY_DISCLOSES_CITY_CENTER_APPROX_RE = re.compile(
+    r"(?:"
+    r"\bcity[\s-]cent(?:er|re)\b.{0,65}\b(?:approx\w*|not\s+(?:a\s+)?guarantee\w*|unconfirmed|rough\s+estimate)\b"
+    r"|\b(?:approx\w*|not\s+(?:a\s+)?guarantee\w*|unconfirmed|rough\s+estimate)\b.{0,65}\bcity[\s-]cent(?:er|re)\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_POSITIVE_GUARANTEE_RE = re.compile(
+    r"(?<!not\s)(?<!not\sa\s)(?<!no\s)(?<!never\s)(?<!cannot\s)(?<!can't\s)(?<!isn't\s)(?<!aren't\s)\bguaranteed\b",
+    re.IGNORECASE,
+)
+
+
+def _valid_eta_minutes(value: Any) -> int | float | None:
+    """Return a finite non-negative numeric ETA in minutes, or None if missing/invalid."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _extract_restaurant_eta_from_dict(
+    payload: dict[str, Any],
+    *,
+    delivery_time_key: str = "delivery_time",
+) -> tuple[bool, int | float | None]:
+    """Return (has_authoritative_evidence, eta_minutes).
+
+    Distinguishes explicit null values from missing or malformed non-null values
+    (strings, booleans, negative numbers, NaN, Infinity). Never treats prep_minutes as ETA.
+    """
+    has_dt_key = delivery_time_key in payload
+    has_eta_key = "estimated_eta_minutes" in payload
+    if not (has_dt_key or has_eta_key):
+        return False, None
+
+    explicit_null = False
+    if has_eta_key:
+        raw_eta = payload.get("estimated_eta_minutes")
+        if raw_eta is None:
+            explicit_null = True
+        else:
+            est_eta = _valid_eta_minutes(raw_eta)
+            if est_eta is not None:
+                return True, est_eta
+
+    if has_dt_key:
+        raw_dt_val = payload.get(delivery_time_key)
+        if raw_dt_val is None:
+            explicit_null = True
+        else:
+            raw_dt = _valid_eta_minutes(raw_dt_val)
+            if raw_dt is not None:
+                return True, raw_dt
+
+    return (True, None) if explicit_null else (False, None)
+
+
+def _merge_eta_record(
+    pool: dict[Any, dict[str, Any]],
+    key: Any,
+    name: str,
+    eta_minutes: int | float | None,
+) -> None:
+    existing = pool.get(key)
+    if existing is None:
+        pool[key] = {"name": name, "eta": eta_minutes}
+        return
+    if not existing["name"] and name:
+        existing["name"] = name
+    if existing["eta"] is None and eta_minutes is not None:
+        existing["eta"] = eta_minutes
+
+
+def ensure_delivery_time_disclosure(
+    user_message: str,
+    reply: str,
+    executed_tools: list[ToolExecutionRecord],
+) -> str:
+    """Deterministically enforce unavailable-delivery-time and city-center ETA disclosures.
+
+    Pure helper operating strictly on the current turn's message, LLM reply, and successful
+    tool execution records. Preserves per-restaurant association so an ETA on one restaurant
+    never suppresses disclosure for a different restaurant.
+    """
+    if not reply or not executed_tools:
+        return reply
+
+    preview_records: list[dict[str, Any]] = []
+    menu_records: dict[Any, dict[str, Any]] = {}
+    search_records: dict[Any, dict[str, Any]] = {}
+    all_records: dict[Any, dict[str, Any]] = {}
+
+    for idx, tc in enumerate(executed_tools):
+        if tc.is_error or not isinstance(tc.result, dict):
+            continue
+        res = tc.result
+
+        if tc.tool_name == "preview_order":
+            preview = res.get("preview")
+            if isinstance(preview, dict):
+                has_ev, eta_val = _extract_restaurant_eta_from_dict(preview)
+                if has_ev:
+                    p_rid = preview.get("restaurant_id")
+                    preview_records.append(
+                        {
+                            "restaurant_id": (
+                                p_rid
+                                if isinstance(p_rid, int) and not isinstance(p_rid, bool)
+                                else None
+                            ),
+                            "name": str(preview.get("restaurant_name") or "").strip(),
+                            "eta": eta_val,
+                            "eta_source": preview.get("eta_source"),
+                        }
+                    )
+        elif tc.tool_name == "get_menu":
+            rest = res.get("restaurant")
+            if isinstance(rest, dict):
+                has_ev, eta_val = _extract_restaurant_eta_from_dict(rest)
+                if has_ev:
+                    rid = rest.get("restaurant_id")
+                    name = str(rest.get("name") or "").strip()
+                    key = rid if isinstance(rid, int) and not isinstance(rid, bool) else (name.lower(), f"menu_{idx}")
+                    _merge_eta_record(menu_records, key, name, eta_val)
+                    _merge_eta_record(all_records, key, name, eta_val)
+        elif tc.tool_name == "search_restaurants":
+            restaurants = res.get("restaurants")
+            if isinstance(restaurants, list):
+                for r_idx, rest in enumerate(restaurants):
+                    if not isinstance(rest, dict):
+                        continue
+                    has_ev, eta_val = _extract_restaurant_eta_from_dict(rest)
+                    if not has_ev:
+                        continue
+                    rid = rest.get("restaurant_id")
+                    name = str(rest.get("name") or "").strip()
+                    key = rid if isinstance(rid, int) and not isinstance(rid, bool) else (name.lower(), f"sr_{idx}_{r_idx}")
+                    _merge_eta_record(search_records, key, name, eta_val)
+                    _merge_eta_record(all_records, key, name, eta_val)
+            matching_items = res.get("matching_items")
+            if isinstance(matching_items, list):
+                for m_idx, item in enumerate(matching_items):
+                    if not isinstance(item, dict):
+                        continue
+                    has_ev, eta_val = _extract_restaurant_eta_from_dict(
+                        item,
+                        delivery_time_key="restaurant_delivery_time",
+                    )
+                    if not has_ev:
+                        continue
+                    rid = item.get("restaurant_id")
+                    name = str(item.get("restaurant_name") or "").strip()
+                    key = rid if isinstance(rid, int) and not isinstance(rid, bool) else (name.lower(), f"sm_{idx}_{m_idx}")
+                    _merge_eta_record(search_records, key, name, eta_val)
+                    _merge_eta_record(all_records, key, name, eta_val)
+
+    additions: list[str] = []
+
+    # 1. Companion check: disclose city-center approximation when a preview returned one.
+    latest_preview = preview_records[-1] if preview_records else None
+    if latest_preview is not None:
+        disclosed_approx = bool(_ALREADY_DISCLOSES_CITY_CENTER_APPROX_RE.search(reply))
+        has_positive_guarantee = bool(_POSITIVE_GUARANTEE_RE.search(reply))
+        if (
+            latest_preview["eta"] is not None
+            and latest_preview.get("eta_source") == "city_center_estimate"
+            and (not disclosed_approx or has_positive_guarantee)
+        ):
+            additions.append(_CITY_CENTER_ETA_NOTE)
+
+    # 2. Unavailable delivery-time disclosure for explicit deadline/delivery-duration requests.
+    # Evaluate preview ETA and other mentioned restaurant ETA records independently so a
+    # preview ETA for Restaurant A never suppresses disclosure for Restaurant B.
+    if _DELIVERY_TIME_REQUEST_RE.search(user_message or "") and not _ALREADY_DISCLOSES_UNAVAILABLE_RE.search(reply):
+        preview_rid = latest_preview["restaurant_id"] if latest_preview is not None else None
+        preview_name_norm = latest_preview["name"].lower() if latest_preview is not None else ""
+
+        mentioned_other: list[dict[str, Any]] = []
+        seen_mentioned_names: set[str] = set()
+        for rec_key, rec in all_records.items():
+            name = rec["name"]
+            if len(name) < 2:
+                continue
+            norm_name = name.lower()
+            if latest_preview is not None and (
+                (preview_rid is not None and rec_key == preview_rid)
+                or (preview_name_norm and norm_name == preview_name_norm)
+            ):
+                continue
+            if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", reply, re.IGNORECASE):
+                if norm_name not in seen_mentioned_names:
+                    seen_mentioned_names.add(norm_name)
+                    mentioned_other.append(rec)
+
+        if latest_preview is not None:
+            missing_names: list[str] = []
+            if latest_preview["eta"] is None:
+                missing_names.append(latest_preview["name"] or "your previewed order")
+            missing_names.extend(rec["name"] for rec in mentioned_other if rec["eta"] is None)
+
+            total_eval = 1 + len(mentioned_other)
+            if len(missing_names) == total_eval:
+                additions.append(_UNAVAILABLE_DELIVERY_TIME_NOTE)
+            elif missing_names:
+                joined = ", ".join(missing_names)
+                additions.append(
+                    f"Note: Delivery time is currently unavailable for {joined}, so I cannot "
+                    "confirm whether this order will meet your requested arrival time. Any prep "
+                    "time shown is kitchen preparation time only."
+                )
+        elif mentioned_other:
+            missing_names = [rec["name"] for rec in mentioned_other if rec["eta"] is None]
+            if len(missing_names) == len(mentioned_other):
+                additions.append(_UNAVAILABLE_DELIVERY_TIME_NOTE)
+            elif missing_names:
+                joined = ", ".join(missing_names)
+                additions.append(
+                    f"Note: Delivery time is currently unavailable for {joined}, so I cannot "
+                    "confirm whether this order will meet your requested arrival time. Any prep "
+                    "time shown is kitchen preparation time only."
+                )
+        else:
+            applicable = list(menu_records.values()) if menu_records else list(search_records.values())
+            if applicable and all(rec["eta"] is None for rec in applicable):
+                additions.append(_UNAVAILABLE_DELIVERY_TIME_NOTE)
+
+    if not additions:
+        return reply
+    return f"{reply.rstrip()}\n\n" + "\n".join(additions)
 
 _QUESTION_START_RE = re.compile(
     r"^(should|can|could|would|will|do|did|is|are|what|when|where|how|why)\b",
@@ -680,6 +951,12 @@ class ChatOrchestrator:
                 "I reached the maximum number of tool steps for this request. "
                 "Please review your current cart or rephrase your next step."
             )
+
+        final_reply = ensure_delivery_time_disclosure(
+            request.message,
+            final_reply,
+            executed_tools,
+        )
 
         self.store.append_message(session, "user", request.message)
         self.store.append_message(session, "assistant", final_reply)

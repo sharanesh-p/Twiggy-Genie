@@ -11,6 +11,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, ServiceUnavailableError
+from app.models.entities import MenuItem, Restaurant
+from app.schemas.chat import ToolExecutionRecord
+from app.services.chat_orchestrator import ensure_delivery_time_disclosure
 from app.services.llm_provider import (
     GeminiLLMProvider,
     LLMMessage,
@@ -380,3 +383,347 @@ async def test_m4_gemini_provider_timeout_rate_limit_auth_and_malformed_args() -
     assert len(res_fc.tool_calls) == 1
     assert res_fc.tool_calls[0].name == "view_cart"
     assert res_fc.tool_calls[0].arguments == {}
+
+
+def test_ensure_delivery_time_disclosure_appends_once_and_preserves_existing() -> None:
+    """Deadline request + null delivery_time appends note once; existing disclosure is not duplicated."""
+    tools = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 85},
+            is_error=False,
+            result={
+                "success": True,
+                "restaurant": {"restaurant_id": 85, "name": "Sweet Corner 85", "delivery_time": None},
+                "menu_items": [{"menu_item_id": 2114, "name": "Mysore Masala Dosa", "prep_minutes": 12}],
+            },
+        )
+    ]
+    base_reply = "Sweet Corner 85 offers Mysore Masala Dosa (Prep time: 12 mins)."
+    msg = "order something spicy under 300 that arrives in 30 minutes"
+
+    updated = ensure_delivery_time_disclosure(msg, base_reply, tools)
+    assert updated.startswith(base_reply)
+    assert (
+        "Note: Delivery time is currently unavailable, so I cannot confirm whether this order "
+        "will meet your requested arrival time. Any prep time shown is kitchen preparation time only."
+    ) in updated
+    # Calling again does not duplicate
+    assert ensure_delivery_time_disclosure(msg, updated, tools) == updated
+
+    # Existing disclosures in LLM reply are preserved without duplication (F6)
+    already = (
+        f"{base_reply} Delivery time is currently unavailable, so I cannot confirm a 30-minute arrival."
+    )
+    assert ensure_delivery_time_disclosure(msg, already, tools) == already
+    already_no_est = f"{base_reply} No delivery estimate is provided right now."
+    assert ensure_delivery_time_disclosure(msg, already_no_est, tools) == already_no_est
+
+
+def test_ensure_delivery_time_disclosure_respects_authoritative_eta_and_non_deadline_queries() -> None:
+    """Non-null ETA, browse requests, address-only, and F5 false-positive phrases stay untouched."""
+    null_menu = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={
+                "restaurant": {"restaurant_id": 1, "name": "Chaat Hub 1", "delivery_time": None},
+                "menu_items": [{"menu_item_id": 1, "name": "Masala Dosa", "prep_minutes": 15}],
+            },
+        )
+    ]
+    eta_menu = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={
+                "restaurant": {"restaurant_id": 1, "name": "Chaat Hub 1", "delivery_time": 25},
+                "menu_items": [],
+            },
+        )
+    ]
+    reply = "Chaat Hub 1 has Masala Dosa."
+
+    # Non-null authoritative delivery_time suppresses unavailable note
+    assert ensure_delivery_time_disclosure("arrives in 30 minutes", reply, eta_menu) == reply
+    # Ordinary browse query
+    assert ensure_delivery_time_disclosure("find Masala Dosa under 300", reply, null_menu) == reply
+    # Address-only delivery request
+    assert ensure_delivery_time_disclosure("deliver to 10 MG Road, Bengaluru", reply, null_menu) == reply
+    assert ensure_delivery_time_disclosure("deliver to 10 MG Road, under 300", reply, null_menu) == reply
+    # Prep-minutes-only query is not an arrival deadline
+    assert ensure_delivery_time_disclosure("show dishes with 15 mins prep", reply, null_menu) == reply
+    # F5: avoid false positives on definitional/fee questions
+    assert ensure_delivery_time_disclosure("what does ETA mean?", reply, null_menu) == reply
+    assert ensure_delivery_time_disclosure("is there a fast delivery fee?", reply, null_menu) == reply
+    # Genuine ETA / fast delivery requests still trigger
+    assert "unavailable" in ensure_delivery_time_disclosure("what is the ETA for this?", reply, null_menu).lower()
+    assert "unavailable" in ensure_delivery_time_disclosure("I need fast delivery", reply, null_menu).lower()
+
+
+def test_ensure_delivery_time_disclosure_never_treats_prep_minutes_or_malformed_data_as_eta() -> None:
+    """F2: explicit null triggers disclosure; malformed non-null values (str, bool, negative, NaN, Inf) are skipped."""
+    prep_only = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={
+                "restaurant": {"restaurant_id": 1, "name": "Chaat Hub 1", "delivery_time": None},
+                "menu_items": [{"menu_item_id": 1, "name": "Masala Dosa", "prep_minutes": 10}],
+            },
+        )
+    ]
+    reply = "Chaat Hub 1 has Masala Dosa (10 mins prep)."
+    assert "unavailable" in ensure_delivery_time_disclosure("deliver within 20 minutes", reply, prep_only).lower()
+
+    # Insufficient/missing keys or errored tool
+    malformed = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={"restaurant": {"restaurant_id": 1, "name": "Chaat Hub 1"}},
+        ),
+        ToolExecutionRecord(
+            tool_name="search_restaurants",
+            arguments={"location": "Bengaluru"},
+            is_error=True,
+            result={"restaurants": [{"restaurant_id": 2, "name": "Bad Rest", "delivery_time": None}]},
+        ),
+    ]
+    assert ensure_delivery_time_disclosure("arrives in 30 minutes", reply, malformed) == reply
+
+    # Malformed non-null ETA values must NOT be treated as authoritative null evidence
+    for bad_value in ("30 mins", True, False, -5, float("nan"), float("inf"), float("-inf")):
+        bad_tools = [
+            ToolExecutionRecord(
+                tool_name="get_menu",
+                arguments={"restaurant_id": 1},
+                is_error=False,
+                result={
+                    "restaurant": {
+                        "restaurant_id": 1,
+                        "name": "Chaat Hub 1",
+                        "delivery_time": bad_value,
+                        "estimated_eta_minutes": bad_value,
+                    },
+                    "menu_items": [],
+                },
+            )
+        ]
+        assert ensure_delivery_time_disclosure("arrives in 30 minutes", reply, bad_tools) == reply
+
+
+def test_ensure_delivery_time_disclosure_preserves_restaurant_association() -> None:
+    """F1: preview or menu ETA for Restaurant A must never suppress unavailable disclosure for Restaurant B."""
+    mixed_tools = [
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={"restaurant": {"restaurant_id": 1, "name": "Fast Kitchen", "delivery_time": 25}},
+        ),
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 2},
+            is_error=False,
+            result={"restaurant": {"restaurant_id": 2, "name": "Slow Kitchen", "delivery_time": None}},
+        ),
+    ]
+    msg = "arrives in 30 minutes"
+
+    # Mentioning only Slow Kitchen (null) must still disclose unavailability
+    out_slow = ensure_delivery_time_disclosure(msg, "Try Slow Kitchen tonight.", mixed_tools)
+    assert "Delivery time is currently unavailable, so I cannot confirm" in out_slow
+
+    # Mentioning only Fast Kitchen (25) must NOT disclose unavailability
+    reply_fast = "Try Fast Kitchen tonight (25 mins)."
+    assert ensure_delivery_time_disclosure(msg, reply_fast, mixed_tools) == reply_fast
+
+    # Mentioning both discloses specifically for Slow Kitchen without falsely marking Fast Kitchen unavailable
+    out_both = ensure_delivery_time_disclosure(msg, "Options: Fast Kitchen and Slow Kitchen.", mixed_tools)
+    assert "Delivery time is currently unavailable for Slow Kitchen" in out_both
+    assert "unavailable for Fast Kitchen" not in out_both
+
+    # F1: preview_order ETA for Fast Kitchen must NOT suppress disclosure for unrelated Slow Kitchen
+    preview_and_menu = [
+        ToolExecutionRecord(
+            tool_name="preview_order",
+            arguments={"delivery_address": "10 MG Road, Bengaluru"},
+            is_error=False,
+            result={
+                "success": True,
+                "preview": {
+                    "restaurant_id": 1,
+                    "restaurant_name": "Fast Kitchen",
+                    "estimated_eta_minutes": 34,
+                    "eta_source": "origin_coordinates",
+                },
+            },
+        ),
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 2},
+            is_error=False,
+            result={"restaurant": {"restaurant_id": 2, "name": "Slow Kitchen", "delivery_time": None}},
+        ),
+    ]
+    out_mixed_preview = ensure_delivery_time_disclosure(
+        "preview my order and suggest another arriving in 30 minutes",
+        "Your Fast Kitchen preview ETA is 34 minutes. Another option is Slow Kitchen.",
+        preview_and_menu,
+    )
+    assert "Delivery time is currently unavailable for Slow Kitchen" in out_mixed_preview
+    assert "unavailable for Fast Kitchen" not in out_mixed_preview
+
+    # Preview-only reply mentioning Fast Kitchen (non-null) stays untouched
+    preview_only_reply = "Your Fast Kitchen preview ETA is 34 minutes."
+    assert (
+        ensure_delivery_time_disclosure("arrives in 30 minutes", preview_only_reply, preview_and_menu)
+        == preview_only_reply
+    )
+
+    # Preview with null ETA + other restaurant with valid ETA scopes disclosure to previewed restaurant
+    null_preview_and_fast = [
+        ToolExecutionRecord(
+            tool_name="preview_order",
+            arguments={"delivery_address": "10 MG Road, Bengaluru"},
+            is_error=False,
+            result={
+                "success": True,
+                "preview": {
+                    "restaurant_id": 2,
+                    "restaurant_name": "Slow Kitchen",
+                    "estimated_eta_minutes": None,
+                    "eta_source": "unavailable",
+                },
+            },
+        ),
+        ToolExecutionRecord(
+            tool_name="get_menu",
+            arguments={"restaurant_id": 1},
+            is_error=False,
+            result={"restaurant": {"restaurant_id": 1, "name": "Fast Kitchen", "delivery_time": 25}},
+        ),
+    ]
+    out_null_prev = ensure_delivery_time_disclosure(
+        "arrives in 30 minutes",
+        "Your Slow Kitchen preview is ready. Fast Kitchen delivers in 25 mins.",
+        null_preview_and_fast,
+    )
+    assert "Delivery time is currently unavailable for Slow Kitchen" in out_null_prev
+    assert "unavailable for Fast Kitchen" not in out_null_prev
+
+
+def test_ensure_delivery_time_disclosure_city_center_estimate_caveat() -> None:
+    """F3: city_center_estimate requires explicit approximation/non-guarantee disclosure."""
+    preview_tools = [
+        ToolExecutionRecord(
+            tool_name="preview_order",
+            arguments={"delivery_address": "10 MG Road, Bengaluru"},
+            is_error=False,
+            result={
+                "success": True,
+                "preview": {
+                    "restaurant_id": 85,
+                    "restaurant_name": "Sweet Corner 85",
+                    "estimated_eta_minutes": 34,
+                    "eta_source": "city_center_estimate",
+                },
+            },
+        )
+    ]
+    reply = "Your order summary shows an ETA of 34 minutes."
+    updated = ensure_delivery_time_disclosure("preview my order", reply, preview_tools)
+    assert "city-center reference point" in updated
+    assert "not a guaranteed arrival time" in updated
+    assert "currently unavailable" not in updated
+    # Calling again does not duplicate caveat
+    assert ensure_delivery_time_disclosure("preview my order", updated, preview_tools) == updated
+
+    # F3: bare mention of "city-center estimate" is insufficient
+    bare = "Your order summary shows a 34-minute city-center estimate."
+    bare_out = ensure_delivery_time_disclosure("preview my order", bare, preview_tools)
+    assert "not a guaranteed arrival time" in bare_out
+
+    # F3: "guaranteed" wording with city-center estimate MUST still receive the caveat
+    guaranteed = "Your order is guaranteed in 34 minutes based on a city-center estimate."
+    guaranteed_out = ensure_delivery_time_disclosure("preview my order", guaranteed, preview_tools)
+    assert "not a guaranteed arrival time" in guaranteed_out
+
+    # Properly disclosed as approximate and not guaranteed -> untouched
+    already = "Estimated delivery is ~34 minutes (approximate city-center estimate, not guaranteed)."
+    assert ensure_delivery_time_disclosure("preview my order", already, preview_tools) == already
+
+
+@pytest.mark.anyio
+async def test_chat_orchestrator_applies_delivery_disclosure_before_persistence(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """End-to-end check that handle_chat persists the appended unavailable-time disclosure."""
+    rest = Restaurant(
+        name="Spice Hub Test",
+        city="Bengaluru",
+        cuisine="South Indian",
+        cuisine_type="South Indian",
+        description="South Indian kitchen",
+        location="Bengaluru",
+        rating=4.5,
+        delivery_time=None,
+        is_open=True,
+        is_available=True,
+    )
+    db_session.add(rest)
+    db_session.flush()
+    db_session.add(
+        MenuItem(
+            restaurant_id=rest.id,
+            name="Mysore Masala Dosa",
+            veg_type="veg",
+            jain_friendly=False,
+            spice_level=4,
+            allergens=[],
+            allergens_verified=True,
+            price=250.0,
+            prep_minutes=12,
+            is_vegetarian=True,
+            is_available=True,
+        )
+    )
+    db_session.commit()
+
+    mock_llm = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=[
+                    LLMToolCall(id="dt_1", name="get_menu", arguments={"restaurant_id": rest.id})
+                ]
+            ),
+            LLMResponse(text="Spice Hub Test offers Mysore Masala Dosa for ₹250 (Prep time: 12 mins)."),
+        ]
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: mock_llm,
+    ) as (api_client, store):
+        _uid, headers = await mint_auth_headers(api_client)
+        resp = await api_client.post(
+            "/api/chat",
+            json={"message": "order something spicy under 300 that arrives in 30 minutes"},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "Delivery time is currently unavailable" in body["reply"]
+        assert "kitchen preparation time only" in body["reply"]
+
+        sess_resp = await api_client.get(f"/api/chat/sessions/{body['session_id']}", headers=headers)
+        assert sess_resp.status_code == 200
+        assistant_msgs = [m for m in sess_resp.json()["messages"] if m["role"] == "assistant"]
+        assert assistant_msgs[-1]["content"] == body["reply"]
