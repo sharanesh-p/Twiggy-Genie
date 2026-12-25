@@ -121,6 +121,7 @@ export function OrdersPage() {
                       </h2>
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 2 }}>
                         Placed on {formatDateTime(order.created_at)}
+                        {order.checkout_ref ? ` · Checkout ${order.checkout_ref}` : ''}
                       </div>
                     </div>
 

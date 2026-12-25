@@ -476,6 +476,8 @@ def build_pending_order_summary(pending: PendingOrderConfirmation) -> PendingOrd
     items = [
         PendingOrderItemSummary(
             menu_item_id=item["menu_item_id"],
+            restaurant_id=item.get("restaurant_id"),
+            restaurant_name=item.get("restaurant_name"),
             item_name=item["item_name"],
             quantity=item["quantity"],
             unit_price=round(float(item["unit_price"]), 2),
@@ -483,11 +485,20 @@ def build_pending_order_summary(pending: PendingOrderConfirmation) -> PendingOrd
         )
         for item in cart.get("items", [])
     ]
+    groups = list(cart.get("restaurant_groups") or [])
+    r_count = int(cart.get("restaurant_count") or (len(groups) if groups else 1))
     return PendingOrderSummary(
         confirmation_token=pending.confirmation_token,
         restaurant_id=cart.get("restaurant_id"),
-        restaurant_name=cart.get("restaurant_name"),
+        restaurant_name=(
+            cart.get("restaurant_name")
+            if r_count <= 1
+            else f"{r_count} restaurants"
+        ),
+        restaurant_count=r_count,
+        is_multi_restaurant=bool(cart.get("is_multi_restaurant") or r_count > 1),
         items=items,
+        restaurant_groups=groups,
         item_count=int(cart.get("item_count", 0)),
         total_amount=round(float(cart.get("total_amount", 0.0)), 2),
         delivery_address=pending.delivery_address,

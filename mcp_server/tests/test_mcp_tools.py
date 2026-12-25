@@ -370,8 +370,8 @@ async def test_mcp_cross_user_ownership_changed_cart_and_concurrent_isolation(is
         )
         assert not ok_add.is_error
 
-        # Mixed-restaurant conflict rejected
-        mix_err = await session_a.call_tool(
+        # Multi-restaurant addition succeeds in the unified cart without clearing existing items
+        ok_mix = await session_a.call_tool(
             "add_to_cart",
             {
                 "restaurant_id": dosa["restaurant_id"],
@@ -379,8 +379,22 @@ async def test_mcp_cross_user_ownership_changed_cart_and_concurrent_isolation(is
                 "quantity": 1,
             },
         )
-        assert mix_err.is_error
-        assert "another restaurant" in _error_text(mix_err).lower()
+        assert not ok_mix.is_error
+        mix_cart = _parse_tool_payload(ok_mix)["cart"]
+        assert mix_cart["is_multi_restaurant"] is True
+        assert mix_cart["restaurant_count"] == 2
+        assert len(mix_cart["restaurant_groups"]) == 2
+
+        # Mismatched restaurant_id ownership claim still rejected
+        bad_owner = await session_a.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": spice["restaurant_id"],
+                "menu_item_id": dosa_menu[0]["menu_item_id"],
+                "quantity": 1,
+            },
+        )
+        assert bad_owner.is_error
 
         stale_preview = _parse_tool_payload(
             await session_a.call_tool(

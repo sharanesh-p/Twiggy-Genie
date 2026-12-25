@@ -59,6 +59,7 @@ class OrderStatusSimulator:
             select(Order)
             .options(
                 selectinload(Order.restaurant),
+                selectinload(Order.checkout),
                 selectinload(Order.items).selectinload(OrderItem.menu_item),
                 selectinload(Order.status_history),
             )

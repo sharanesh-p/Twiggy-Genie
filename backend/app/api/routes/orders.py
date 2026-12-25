@@ -10,6 +10,7 @@ from app.models.entities import User
 from app.schemas.common import ErrorResponse
 from app.schemas.order import (
     CancelOrderRequest,
+    CheckoutResponse,
     CreateOrderRequest,
     OrderPreviewRequest,
     OrderPreviewResponse,
@@ -126,6 +127,25 @@ def list_my_orders(
     db: Session = Depends(get_db),
 ) -> list[OrderResponse]:
     return order_service.list_user_orders(db=db, user_id=current_user.user_id)
+
+
+@router.get(
+    "/checkouts/{checkout_ref}",
+    response_model=CheckoutResponse,
+    summary="Get parent checkout with all restaurant orders",
+    description="Retrieve a multi-restaurant checkout summary and all child restaurant orders owned by the user.",
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Checkout belongs to another user"},
+        404: {"model": ErrorResponse, "description": "Checkout not found"},
+    },
+)
+def get_checkout(
+    checkout_ref: str = Path(..., min_length=4, max_length=100, description="Checkout reference ID"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CheckoutResponse:
+    return order_service.get_checkout(db=db, checkout_ref=checkout_ref, user_id=current_user.user_id)
 
 
 @router.get(

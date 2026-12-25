@@ -22,6 +22,11 @@ class AddCartItemRequest(BaseModel):
     )
     menu_item_id: int = Field(..., gt=0, description="ID of the menu item to add")
     quantity: int = Field(..., gt=0, le=50, description="Item quantity (1 to 50)")
+    restaurant_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="Optional restaurant ID validated against the menu item owner",
+    )
     allergy_acknowledgement_token: str | None = Field(
         default=None,
         max_length=120,
@@ -73,6 +78,8 @@ class CartItemResponse(BaseModel):
 
     id: int
     menu_item_id: int
+    restaurant_id: int | None = None
+    restaurant_name: str | None = None
     item_name: str
     is_vegetarian: bool
     veg_type: str = "veg"
@@ -84,13 +91,37 @@ class CartItemResponse(BaseModel):
     image_url: str | None = None
 
 
+class CartRestaurantGroupResponse(BaseModel):
+    """Restaurant-scoped group inside the unified customer cart."""
+
+    restaurant_id: int
+    restaurant_name: str
+    cuisine_type: str | None = None
+    location: str | None = None
+    is_open: bool = True
+    is_available: bool = True
+    image_url: str | None = None
+    items: list[CartItemResponse]
+    item_count: int
+    subtotal_amount: float
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
+    total_amount: float
+
+
 class CartResponse(BaseModel):
-    """Serialized shopping cart for the authenticated user."""
+    """Serialized unified shopping cart (supporting single or multiple restaurants)."""
 
     id: int | None
     user_id: str
     restaurant_id: int | None
     restaurant_name: str | None
+    restaurant_count: int = 0
+    is_multi_restaurant: bool = False
     items: list[CartItemResponse]
+    restaurant_groups: list[CartRestaurantGroupResponse] = Field(default_factory=list)
     item_count: int
+    subtotal_amount: float = 0.0
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
     total_amount: float

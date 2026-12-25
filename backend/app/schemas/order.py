@@ -34,11 +34,33 @@ class OrderPreviewItemResponse(BaseModel):
 
     menu_item_id: int
     dataset_id: str | None = None
+    restaurant_id: int | None = None
+    restaurant_name: str | None = None
     item_name: str
     quantity: int
     unit_price: float
     subtotal: float
     image_url: str | None = None
+
+
+class OrderPreviewRestaurantGroupResponse(BaseModel):
+    """Per-restaurant breakdown inside a multi-restaurant checkout preview."""
+
+    restaurant_id: int
+    restaurant_name: str
+    image_url: str | None = None
+    items: list[OrderPreviewItemResponse]
+    item_count: int
+    subtotal_amount: float
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
+    total_amount: float
+    distance_km: float | None = None
+    prep_minutes: int | None = None
+    travel_minutes: int | None = None
+    estimated_eta_minutes: int | None = None
+    eta_source: str = "unavailable"
+    eta_is_approximate: bool = True
 
 
 class OrderPreviewResponse(BaseModel):
@@ -48,8 +70,14 @@ class OrderPreviewResponse(BaseModel):
     user_id: str
     restaurant_id: int
     restaurant_name: str
+    restaurant_count: int = 1
+    is_multi_restaurant: bool = False
     items: list[OrderPreviewItemResponse]
+    restaurant_groups: list[OrderPreviewRestaurantGroupResponse] = Field(default_factory=list)
     item_count: int
+    subtotal_amount: float = 0.0
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
     total_amount: float
     delivery_address: str
     cart_fingerprint: str
@@ -165,6 +193,11 @@ class OrderResponse(BaseModel):
     user_id: str
     restaurant_id: int
     restaurant_name: str
+    checkout_id: int | None = None
+    checkout_ref: str | None = None
+    subtotal_amount: float | None = None
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
     total_amount: float
     order_status: OrderStatus
     delivery_address: str
@@ -172,3 +205,19 @@ class OrderResponse(BaseModel):
     status_updated_at: datetime | None = None
     items: list[OrderItemResponse]
     status_history: list[OrderStatusEventResponse] = []
+    created_orders: list["OrderResponse"] | None = None
+
+
+class CheckoutResponse(BaseModel):
+    """Parent checkout summary grouping all restaurant orders created atomically together."""
+
+    id: int
+    checkout_ref: str
+    user_id: str
+    delivery_address: str
+    subtotal_amount: float
+    delivery_fee: float = 0.0
+    tax_amount: float = 0.0
+    total_amount: float
+    created_at: datetime
+    orders: list[OrderResponse]

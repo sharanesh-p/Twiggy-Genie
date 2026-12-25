@@ -77,6 +77,8 @@ class PendingOrderItemSummary(BaseModel):
     """Summary of an item awaiting explicit order confirmation."""
 
     menu_item_id: int
+    restaurant_id: int | None = None
+    restaurant_name: str | None = None
     item_name: str
     quantity: int
     unit_price: float
@@ -89,7 +91,10 @@ class PendingOrderSummary(BaseModel):
     confirmation_token: str
     restaurant_id: int | None
     restaurant_name: str | None
+    restaurant_count: int = 1
+    is_multi_restaurant: bool = False
     items: list[PendingOrderItemSummary]
+    restaurant_groups: list[dict[str, Any]] = Field(default_factory=list)
     item_count: int
     total_amount: float
     delivery_address: str | None = None

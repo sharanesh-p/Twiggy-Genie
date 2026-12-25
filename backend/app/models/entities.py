@@ -179,6 +179,46 @@ class CartItem(Base):
     menu_item: Mapped["MenuItem"] = relationship(back_populates="cart_items")
 
 
+class Checkout(Base):
+    """Parent checkout grouping 1..N atomic restaurant orders placed together."""
+
+    __tablename__ = "checkouts"
+    __table_args__ = (
+        CheckConstraint("subtotal_amount >= 0", name="ck_checkout_subtotal_non_negative"),
+        CheckConstraint("delivery_fee >= 0", name="ck_checkout_delivery_fee_non_negative"),
+        CheckConstraint("tax_amount >= 0", name="ck_checkout_tax_non_negative"),
+        CheckConstraint("total_amount >= 0", name="ck_checkout_total_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    checkout_ref: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    delivery_address: Mapped[str] = mapped_column(String(300), nullable=False)
+    subtotal_amount: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
+    delivery_fee: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False),
+        nullable=False,
+        default=0.0,
+    )
+    tax_amount: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False),
+        nullable=False,
+        default=0.0,
+    )
+    total_amount: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
+    confirmation_id: Mapped[str | None] = mapped_column(String(100), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+    orders: Mapped[list["Order"]] = relationship(
+        back_populates="checkout",
+        order_by="Order.id",
+    )
+
+
 class Order(Base):
     """Placed food order with backend-calculated total and status."""
 
@@ -193,6 +233,12 @@ class Order(Base):
         Integer,
         ForeignKey("restaurants.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+    checkout_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("checkouts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
     total_amount: Mapped[float] = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False)
     order_status: Mapped[OrderStatus] = mapped_column(
@@ -213,6 +259,7 @@ class Order(Base):
     )
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="orders")
+    checkout: Mapped["Checkout | None"] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",

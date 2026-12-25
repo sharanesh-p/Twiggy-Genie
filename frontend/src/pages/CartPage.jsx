@@ -27,6 +27,7 @@ export function CartPage() {
     refreshCart,
     updateCartQuantity,
     removeCartItem,
+    removeRestaurantGroup,
     clearCart,
     previewOrder,
     confirmHighValuePreview,
@@ -35,6 +36,7 @@ export function CartPage() {
   } = useApp();
 
   const [busyItemId, setBusyItemId] = useState(null);
+  const [busyRestaurantId, setBusyRestaurantId] = useState(null);
   const [clearingCart, setClearingCart] = useState(false);
   const [address, setAddress] = useState(authUser?.delivery_address || '');
   const [preview, setPreview] = useState(null);
@@ -66,11 +68,23 @@ export function CartPage() {
   };
 
   const handleRemove = async (cartItemId) => {
-    if (busyItemId !== null || clearingCart || checkoutBusy) return;
+    if (busyItemId !== null || busyRestaurantId !== null || clearingCart || checkoutBusy) return;
     setBusyItemId(cartItemId);
     setPreview(null);
     await removeCartItem(cartItemId);
     setBusyItemId(null);
+  };
+
+  const handleRemoveRestaurant = async (restaurantId) => {
+    if (busyItemId !== null || busyRestaurantId !== null || clearingCart || checkoutBusy) return;
+    setBusyRestaurantId(restaurantId);
+    setPreview(null);
+    setCheckoutMsg(null);
+    const res = await removeRestaurantGroup(restaurantId);
+    setBusyRestaurantId(null);
+    if (!res.ok) {
+      setCheckoutMsg({ type: 'error', text: res.error });
+    }
   };
 
   const handleClearCart = async () => {
@@ -139,9 +153,16 @@ export function CartPage() {
     setCheckoutBusy(false);
     if (res.ok) {
       setPreview(null);
+      const created = Array.isArray(res.order.created_orders) && res.order.created_orders.length > 1
+        ? res.order.created_orders
+        : [res.order];
+      const summaryText =
+        created.length > 1
+          ? `Placed ${created.length} restaurant orders atomically (${created.map((o) => `#${o.id} ${o.restaurant_name}`).join(', ')}).`
+          : `Order #${res.order.id} placed (${res.order.order_status}).`;
       setCheckoutMsg({
         type: 'success',
-        text: `Order #${res.order.id} placed (${res.order.order_status}).`,
+        text: summaryText,
       });
     } else {
       setCheckoutMsg({ type: 'error', text: res.error });
@@ -199,7 +220,7 @@ export function CartPage() {
           <div>
             <h1 className="page-title">Your Cart</h1>
             <p className="page-subtitle">
-              Authenticated single-restaurant cart with backend-verified pricing
+              Unified multi-restaurant cart with backend-verified pricing and atomic checkout
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -229,8 +250,10 @@ export function CartPage() {
           loading={cartLoading}
           error={cartError}
           busyItemId={busyItemId}
+          busyRestaurantId={busyRestaurantId}
           onUpdateQty={handleUpdateQty}
           onRemoveItem={handleRemove}
+          onRemoveRestaurant={handleRemoveRestaurant}
           onCheckoutWithGenie={handleCheckoutWithGenie}
         />
 
@@ -265,7 +288,28 @@ export function CartPage() {
                 <div style={{ overflowWrap: 'anywhere' }}>
                   <strong>Confirmation ID:</strong> <code>{preview.confirmation_id}</code>
                 </div>
-                {Array.isArray(preview.items) && preview.items.length > 0 && (
+                {Array.isArray(preview.restaurant_groups) && preview.restaurant_groups.length > 1 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, margin: '4px 0' }}>
+                    {preview.restaurant_groups.map((grp) => (
+                      <div key={grp.restaurant_id} className="confirm-items" style={{ margin: 0 }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: 4 }}>
+                          {grp.restaurant_name} · Subtotal: {formatINR(grp.subtotal_amount)}
+                          {grp.estimated_eta_minutes != null
+                            ? ` · ~${grp.estimated_eta_minutes} mins`
+                            : ''}
+                        </div>
+                        {grp.items.map((item) => (
+                          <div key={item.menu_item_id} className="confirm-item-row">
+                            <span>
+                              {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
+                            </span>
+                            <strong>{formatINR(item.subtotal)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                ) : Array.isArray(preview.items) && preview.items.length > 0 ? (
                   <div className="confirm-items" style={{ margin: '4px 0' }}>
                     {preview.items.map((item) => (
                       <div key={item.menu_item_id} className="confirm-item-row">
@@ -276,7 +320,7 @@ export function CartPage() {
                       </div>
                     ))}
                   </div>
-                )}
+                ) : null}
                 <div>
                   <strong>Total:</strong> {formatINR(preview.total_amount)} ·{' '}
                   <strong>Address:</strong> {preview.delivery_address}

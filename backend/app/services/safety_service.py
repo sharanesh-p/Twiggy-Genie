@@ -767,6 +767,12 @@ def format_allergy_warning_message(
     )
 
 
+def derive_cart_restaurant_id(restaurant_ids: Iterable[int]) -> int | None:
+    """Return the restaurant ID if the cart holds items from exactly 1 restaurant, else None."""
+    distinct = {int(rid) for rid in restaurant_ids}
+    return next(iter(distinct)) if len(distinct) == 1 else None
+
+
 def compute_cart_state_fingerprint(
     restaurant_id: int | None,
     items: Sequence[tuple[int, int, Decimal | float | int | str]],
@@ -1099,9 +1105,10 @@ def confirm_allergy_acknowledgement(
         .where(Cart.user_id == cleaned_user_id)
         .execution_options(populate_existing=True)
     )
+    live_items = list(cart.items) if cart else []
     live_fp = compute_cart_state_fingerprint(
-        cart.restaurant_id if cart and cart.items else None,
-        [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in (cart.items if cart else [])],
+        derive_cart_restaurant_id(ci.menu_item.restaurant_id for ci in live_items),
+        [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in live_items],
     )
     if live_fp != ack.cart_fingerprint:
         raise ConflictError(

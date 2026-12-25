@@ -293,11 +293,14 @@ export const api = {
     return request('/api/cart/me', { method: 'DELETE' });
   },
 
-  addToCart({ menuItemId, quantity, allergyAcknowledgementToken = null }) {
+  addToCart({ menuItemId, quantity, restaurantId = null, allergyAcknowledgementToken = null }) {
     const body = {
       menu_item_id: menuItemId,
       quantity,
     };
+    if (restaurantId) {
+      body.restaurant_id = restaurantId;
+    }
     if (allergyAcknowledgementToken) {
       body.allergy_acknowledgement_token = allergyAcknowledgementToken;
     }
@@ -326,6 +329,12 @@ export const api = {
 
   removeCartItem({ cartItemId }) {
     return request(`/api/cart/items/${cartItemId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  removeRestaurantFromCart(restaurantId) {
+    return request(`/api/cart/restaurants/${encodeURIComponent(restaurantId)}`, {
       method: 'DELETE',
     });
   },

@@ -21,30 +21,35 @@ from app.core.exceptions import (
 from app.models.entities import (
     Cart,
     CartItem,
+    Checkout,
     MenuItem,
     Order,
     OrderItem,
     OrderPreview,
     OrderStatus,
     OrderStatusHistory,
+    Restaurant,
 )
 from app.schemas.order import (
+    CheckoutResponse,
     CreateOrderRequest,
     OrderItemResponse,
     OrderPreviewItemResponse,
     OrderPreviewRequest,
     OrderPreviewResponse,
+    OrderPreviewRestaurantGroupResponse,
     OrderResponse,
     OrderStatusEventResponse,
 )
 from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 from app.services.order_simulator import OrderStatusSimulator
-from app.services.preference_catalog import resolve_dish_image_url
+from app.services.preference_catalog import resolve_dish_image_url, resolve_restaurant_image_url
 from app.services.safety_service import (
     SafetyRejectionReason,
     TrustedSafetyContext,
     assert_dish_safe,
     compute_cart_state_fingerprint,
+    derive_cart_restaurant_id,
     evaluate_menu_item_safety,
     has_valid_allergen_acknowledgement,
     load_trusted_safety_context,
@@ -69,7 +74,7 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _compute_cart_fingerprint(restaurant_id: int, items: list[dict]) -> str:
+def _compute_cart_fingerprint(restaurant_id: int | None, items: list[dict]) -> str:
     canonical = {
         "restaurant_id": restaurant_id,
         "items": sorted(
@@ -88,7 +93,11 @@ def _compute_cart_fingerprint(restaurant_id: int, items: list[dict]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _build_order_response(order: Order) -> OrderResponse:
+def _build_order_response(
+    order: Order,
+    *,
+    created_orders: list[OrderResponse] | None = None,
+) -> OrderResponse:
     item_responses = [
         OrderItemResponse(
             id=item.id,
@@ -114,19 +123,61 @@ def _build_order_response(order: Order) -> OrderResponse:
         )
         for ev in (order.status_history or [])
     ]
+    total_float = float(_to_money(order.total_amount))
     return OrderResponse(
         id=order.id,
         user_id=order.user_id,
         restaurant_id=order.restaurant_id,
         restaurant_name=order.restaurant.name,
-        total_amount=float(_to_money(order.total_amount)),
+        checkout_id=order.checkout_id,
+        checkout_ref=order.checkout.checkout_ref if order.checkout is not None else None,
+        subtotal_amount=total_float,
+        delivery_fee=0.0,
+        tax_amount=0.0,
+        total_amount=total_float,
         order_status=order.order_status,
         delivery_address=order.delivery_address,
         created_at=order.created_at,
         status_updated_at=order.status_updated_at or order.created_at,
         items=item_responses,
         status_history=history_responses,
+        created_orders=created_orders,
     )
+
+
+def _group_snapshot_items(
+    cart_items: list[CartItem],
+    snapshot_items: list[dict],
+) -> list[dict]:
+    """Group validated snapshot items by restaurant_id sorted ascending."""
+    rest_by_id: dict[int, Restaurant] = {}
+    for ci in cart_items:
+        rest_by_id[ci.menu_item.restaurant_id] = ci.menu_item.restaurant
+
+    grouped: dict[int, dict] = {}
+    for snap in snapshot_items:
+        rid = int(snap["restaurant_id"])
+        g = grouped.get(rid)
+        if g is None:
+            rest = rest_by_id[rid]
+            g = {
+                "restaurant": rest,
+                "restaurant_id": rid,
+                "restaurant_name": rest.name,
+                "items": [],
+                "item_count": 0,
+                "subtotal_dec": Decimal("0.00"),
+                "max_prep": 0,
+            }
+            grouped[rid] = g
+        g["items"].append(snap)
+        g["item_count"] += int(snap["quantity"])
+        g["subtotal_dec"] = _to_money(g["subtotal_dec"] + _to_money(snap["subtotal"]))
+        prep = int(snap.get("_prep_minutes") or 0)
+        if prep > g["max_prep"]:
+            g["max_prep"] = prep
+
+    return [grouped[rid] for rid in sorted(grouped.keys())]
 
 
 def _validate_live_cart(
@@ -137,8 +188,8 @@ def _validate_live_cart(
     lock_user: bool = False,
     rollback_before_allergy_raise: bool = False,
     safety_context: TrustedSafetyContext | None = None,
-) -> tuple[Cart, list[dict], Decimal, int]:
-    """Load and validate cart, enforcing open restaurant, safety policy, availability, and DB pricing."""
+) -> tuple[Cart, list[dict], Decimal, int, list[dict]]:
+    """Validate EVERY restaurant group and item in the unified cart atomically."""
     trusted_context = load_trusted_safety_context(
         db,
         user_id,
@@ -154,7 +205,9 @@ def _validate_live_cart(
         select(Cart)
         .options(
             selectinload(Cart.restaurant),
-            selectinload(Cart.items).selectinload(CartItem.menu_item),
+            selectinload(Cart.items)
+            .selectinload(CartItem.menu_item)
+            .selectinload(MenuItem.restaurant),
         )
         .where(Cart.user_id == user_id)
     )
@@ -164,27 +217,37 @@ def _validate_live_cart(
     cart = db.scalar(cart_stmt)
     if cart is None or not cart.items:
         raise ValidationDomainError("Cannot preview or place an order because the cart is empty.")
-    if cart.restaurant is None:
-        raise ValidationDomainError("Cart is missing an associated restaurant.")
-    if not cart.restaurant.is_open or not cart.restaurant.is_available:
-        raise ConflictError(
-            f"Restaurant '{cart.restaurant.name}' is currently closed/unavailable."
-        )
 
     total_dec = Decimal("0.00")
     max_prep = 0
     snapshot_items: list[dict] = []
+    live_fp_rid = derive_cart_restaurant_id(ci.menu_item.restaurant_id for ci in cart.items)
     live_fp = compute_cart_state_fingerprint(
-        cart.restaurant_id,
+        live_fp_rid,
         [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in cart.items],
     )
 
+    # Validate EVERY restaurant group before accepting any item
+    seen_restaurants: dict[int, Restaurant] = {}
     for cart_item in cart.items:
         menu_item = cart_item.menu_item
+        rest = menu_item.restaurant
+        if rest is None:
+            raise ValidationDomainError(f"Menu item '{menu_item.name}' is missing its restaurant.")
+        seen_restaurants[rest.id] = rest
+
+    for rest_id in sorted(seen_restaurants.keys()):
+        rest = seen_restaurants[rest_id]
+        if not rest.is_open or not rest.is_available:
+            raise ConflictError(
+                f"Restaurant '{rest.name}' is currently closed/unavailable."
+            )
+
+    for cart_item in cart.items:
+        menu_item = cart_item.menu_item
+        rest = menu_item.restaurant
         if not menu_item.is_available:
             raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
-        if menu_item.restaurant_id != cart.restaurant_id:
-            raise ConflictError("All order items must belong to the same restaurant.")
 
         decision = evaluate_menu_item_safety(trusted_context, menu_item)
         if not decision.safe:
@@ -222,17 +285,21 @@ def _validate_live_cart(
         unit_price_dec = _to_money(menu_item.price)
         subtotal_dec = _to_money(unit_price_dec * cart_item.quantity)
         total_dec = _to_money(total_dec + subtotal_dec)
-        if menu_item.prep_minutes is not None and menu_item.prep_minutes > max_prep:
-            max_prep = int(menu_item.prep_minutes)
+        item_prep = int(menu_item.prep_minutes) if menu_item.prep_minutes is not None else 0
+        if item_prep > max_prep:
+            max_prep = item_prep
 
         snapshot_items.append(
             {
                 "menu_item_id": menu_item.id,
                 "dataset_id": menu_item.dataset_id,
+                "restaurant_id": rest.id,
+                "restaurant_name": rest.name,
                 "item_name": menu_item.name,
                 "quantity": cart_item.quantity,
                 "unit_price": float(unit_price_dec),
                 "subtotal": float(subtotal_dec),
+                "_prep_minutes": item_prep,
                 "image_url": resolve_dish_image_url(
                     menu_item.dataset_id,
                     menu_item.name,
@@ -241,7 +308,58 @@ def _validate_live_cart(
             }
         )
 
-    return cart, snapshot_items, total_dec, max_prep
+    groups = _group_snapshot_items(list(cart.items), snapshot_items)
+    return cart, snapshot_items, total_dec, max_prep, groups
+
+
+def _serialize_preview_group(
+    group: dict,
+    *,
+    origin_lat: float | None,
+    origin_lng: float | None,
+    city_centers: dict | None,
+) -> tuple[OrderPreviewRestaurantGroupResponse, dict]:
+    rest = group["restaurant"]
+    max_prep = group["max_prep"]
+    prep_for_eta = (
+        max_prep
+        if max_prep > 0
+        else (rest.delivery_time if rest.delivery_time is not None else 0)
+    )
+    eta = estimate_delivery_eta(
+        rest,
+        prep_minutes=prep_for_eta,
+        origin_lat=origin_lat,
+        origin_lng=origin_lng,
+        city_centers=city_centers,
+    )
+    clean_items = [
+        {k: v for k, v in item.items() if k != "_prep_minutes"}
+        for item in group["items"]
+    ]
+    sub_float = float(group["subtotal_dec"])
+    resp_model = OrderPreviewRestaurantGroupResponse(
+        restaurant_id=group["restaurant_id"],
+        restaurant_name=group["restaurant_name"],
+        image_url=resolve_restaurant_image_url(
+            rest.dataset_id,
+            rest.image_url,
+            cuisine=rest.cuisine_type or rest.cuisine,
+        ),
+        items=[OrderPreviewItemResponse(**i) for i in clean_items],
+        item_count=group["item_count"],
+        subtotal_amount=sub_float,
+        delivery_fee=0.0,
+        tax_amount=0.0,
+        total_amount=sub_float,
+        distance_km=eta.distance_km,
+        prep_minutes=eta.prep_minutes if max_prep > 0 else None,
+        travel_minutes=eta.travel_minutes,
+        estimated_eta_minutes=eta.estimated_eta_minutes,
+        eta_source=eta.eta_source,
+        eta_is_approximate=eta.is_approximate,
+    )
+    return resp_model, resp_model.model_dump(mode="json")
 
 
 def preview_order(
@@ -252,19 +370,28 @@ def preview_order(
     now: datetime | None = None,
     safety_context: TrustedSafetyContext | None = None,
 ) -> OrderPreviewResponse:
-    """Create a single-use expiring order confirmation preview bound to user and cart snapshot."""
+    """Create a single-use expiring order confirmation preview bound to user and multi-restaurant cart."""
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
 
-    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(
+    cart, snapshot_items, total_dec, max_prep, groups = _validate_live_cart(
         db,
         cleaned_user_id,
         safety_context=safety_context,
     )
-    assert cart.restaurant is not None
-
-    fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+    clean_snapshot_items = [
+        {k: v for k, v in item.items() if k != "_prep_minutes"}
+        for item in snapshot_items
+    ]
+    fp_rid = derive_cart_restaurant_id(g["restaurant_id"] for g in groups)
+    fingerprint = _compute_cart_fingerprint(fp_rid, clean_snapshot_items)
+    primary_restaurant_id = groups[0]["restaurant_id"]
+    primary_restaurant_name = (
+        groups[0]["restaurant_name"]
+        if len(groups) == 1
+        else f"{len(groups)} restaurants"
+    )
     current_time = _ensure_utc(now or _utc_now())
     expires_at = current_time + timedelta(
         minutes=get_settings().order_confirmation_expire_minutes
@@ -272,26 +399,39 @@ def preview_order(
     confirmation_id = f"conf_{secrets.token_urlsafe(24)}"
 
     city_centers = compute_city_centers(db)
-    prep_for_eta = (
-        max_prep
-        if max_prep > 0
-        else (cart.restaurant.delivery_time if cart.restaurant.delivery_time is not None else 0)
-    )
-    eta = estimate_delivery_eta(
-        cart.restaurant,
-        prep_minutes=prep_for_eta,
-        origin_lat=payload.origin_lat,
-        origin_lng=payload.origin_lng,
-        city_centers=city_centers,
+    group_models: list[OrderPreviewRestaurantGroupResponse] = []
+    group_dicts: list[dict] = []
+    for g in groups:
+        model, as_dict = _serialize_preview_group(
+            g,
+            origin_lat=payload.origin_lat,
+            origin_lng=payload.origin_lng,
+            city_centers=city_centers,
+        )
+        group_models.append(model)
+        group_dicts.append(as_dict)
+
+    # Top-level ETA: exact group ETA for single-restaurant; longest ETA for multi-restaurant
+    eta_candidates = [gm for gm in group_models if gm.estimated_eta_minutes is not None]
+    top_eta_group = (
+        max(eta_candidates, key=lambda gm: gm.estimated_eta_minutes or 0)
+        if eta_candidates
+        else group_models[0]
     )
 
-    item_count = sum(i["quantity"] for i in snapshot_items)
+    item_count = sum(i["quantity"] for i in clean_snapshot_items)
     high_value_required = total_dec > HIGH_VALUE_ORDER_THRESHOLD
     cart_snapshot = {
-        "restaurant_id": cart.restaurant_id,
-        "restaurant_name": cart.restaurant.name,
-        "items": snapshot_items,
+        "restaurant_id": fp_rid,
+        "restaurant_name": primary_restaurant_name,
+        "restaurant_count": len(groups),
+        "is_multi_restaurant": len(groups) > 1,
+        "items": clean_snapshot_items,
+        "restaurant_groups": group_dicts,
         "item_count": item_count,
+        "subtotal_amount": float(total_dec),
+        "delivery_fee": 0.0,
+        "tax_amount": 0.0,
         "total_amount": float(total_dec),
         "_high_value_required": high_value_required,
         "_high_value_confirmed": False,
@@ -300,7 +440,7 @@ def preview_order(
     preview = OrderPreview(
         confirmation_id=confirmation_id,
         user_id=cleaned_user_id,
-        restaurant_id=cart.restaurant_id,
+        restaurant_id=primary_restaurant_id,
         cart_fingerprint=fingerprint,
         cart_snapshot=cart_snapshot,
         delivery_address=payload.delivery_address,
@@ -315,21 +455,27 @@ def preview_order(
     return OrderPreviewResponse(
         confirmation_id=preview.confirmation_id,
         user_id=preview.user_id,
-        restaurant_id=preview.restaurant_id,
-        restaurant_name=cart.restaurant.name,
-        items=[OrderPreviewItemResponse(**i) for i in snapshot_items],
+        restaurant_id=primary_restaurant_id,
+        restaurant_name=primary_restaurant_name,
+        restaurant_count=len(groups),
+        is_multi_restaurant=len(groups) > 1,
+        items=[OrderPreviewItemResponse(**i) for i in clean_snapshot_items],
+        restaurant_groups=group_models,
         item_count=item_count,
+        subtotal_amount=float(total_dec),
+        delivery_fee=0.0,
+        tax_amount=0.0,
         total_amount=float(total_dec),
         delivery_address=preview.delivery_address,
         cart_fingerprint=fingerprint,
         created_at=preview.created_at,
         expires_at=preview.expires_at,
-        distance_km=eta.distance_km,
-        prep_minutes=eta.prep_minutes if max_prep > 0 else None,
-        travel_minutes=eta.travel_minutes,
-        estimated_eta_minutes=eta.estimated_eta_minutes,
-        eta_source=eta.eta_source,
-        eta_is_approximate=eta.is_approximate,
+        distance_km=top_eta_group.distance_km if len(groups) == 1 else None,
+        prep_minutes=top_eta_group.prep_minutes if max_prep > 0 else None,
+        travel_minutes=top_eta_group.travel_minutes if len(groups) == 1 else None,
+        estimated_eta_minutes=top_eta_group.estimated_eta_minutes,
+        eta_source=top_eta_group.eta_source,
+        eta_is_approximate=top_eta_group.eta_is_approximate,
         high_value_confirmation_required=high_value_required,
         high_value_confirmed=False,
         high_value_confirmation_token=None,
@@ -344,11 +490,7 @@ def confirm_high_value_preview(
     now: datetime | None = None,
     safety_context: TrustedSafetyContext | None = None,
 ) -> OrderPreviewResponse:
-    """Record the required first explicit confirmation for a high-value order (> ₹2,000).
-
-    Issues a single-preview-bound high_value_confirmation_token that must accompany
-    POST /api/orders along with confirmation_id.
-    """
+    """Record the required first explicit confirmation for an aggregate checkout above ₹2,000."""
     cleaned_user_id = user_id.strip()
     if not cleaned_user_id:
         raise ValidationDomainError("user_id must not be empty.")
@@ -372,16 +514,19 @@ def confirm_high_value_preview(
     if current_time > _ensure_utc(preview.expires_at):
         raise ConflictError("This confirmation_id has expired. Please preview your order again.")
 
-    cart, snapshot_items, total_dec, max_prep = _validate_live_cart(
+    _cart, snapshot_items, total_dec, max_prep, groups = _validate_live_cart(
         db,
         cleaned_user_id,
         lock_cart=True,
         lock_user=True,
         safety_context=safety_context,
     )
-    assert cart.restaurant is not None
-
-    live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+    clean_snapshot_items = [
+        {k: v for k, v in item.items() if k != "_prep_minutes"}
+        for item in snapshot_items
+    ]
+    fp_rid = derive_cart_restaurant_id(g["restaurant_id"] for g in groups)
+    live_fingerprint = _compute_cart_fingerprint(fp_rid, clean_snapshot_items)
     if live_fingerprint != preview.cart_fingerprint:
         raise ConflictError(
             "Cart has changed since preview was generated. Please preview your order again."
@@ -401,14 +546,30 @@ def confirm_high_value_preview(
         db.commit()
         db.refresh(preview)
 
-    item_count = sum(i["quantity"] for i in snapshot_items)
+    primary_restaurant_name = (
+        groups[0]["restaurant_name"]
+        if len(groups) == 1
+        else f"{len(groups)} restaurants"
+    )
+    city_centers = compute_city_centers(db)
+    group_models = [
+        _serialize_preview_group(g, origin_lat=None, origin_lng=None, city_centers=city_centers)[0]
+        for g in groups
+    ]
+    item_count = sum(i["quantity"] for i in clean_snapshot_items)
     return OrderPreviewResponse(
         confirmation_id=preview.confirmation_id,
         user_id=preview.user_id,
-        restaurant_id=preview.restaurant_id,
-        restaurant_name=cart.restaurant.name,
-        items=[OrderPreviewItemResponse(**i) for i in snapshot_items],
+        restaurant_id=groups[0]["restaurant_id"],
+        restaurant_name=primary_restaurant_name,
+        restaurant_count=len(groups),
+        is_multi_restaurant=len(groups) > 1,
+        items=[OrderPreviewItemResponse(**i) for i in clean_snapshot_items],
+        restaurant_groups=group_models,
         item_count=item_count,
+        subtotal_amount=float(total_dec),
+        delivery_fee=0.0,
+        tax_amount=0.0,
         total_amount=float(total_dec),
         delivery_address=preview.delivery_address,
         cart_fingerprint=preview.cart_fingerprint,
@@ -500,7 +661,7 @@ def create_order_from_preview(
                 )
         delivery_address = preview.delivery_address
 
-        cart, snapshot_items, total_dec, _max_prep = _validate_live_cart(
+        cart, snapshot_items, total_dec, _max_prep, groups = _validate_live_cart(
             db,
             cleaned_user_id,
             lock_cart=True,
@@ -508,7 +669,12 @@ def create_order_from_preview(
             rollback_before_allergy_raise=True,
             safety_context=safety_context,
         )
-        live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)
+        clean_snapshot_items = [
+            {k: v for k, v in item.items() if k != "_prep_minutes"}
+            for item in snapshot_items
+        ]
+        fp_rid = derive_cart_restaurant_id(g["restaurant_id"] for g in groups)
+        live_fingerprint = _compute_cart_fingerprint(fp_rid, clean_snapshot_items)
         if live_fingerprint != preview.cart_fingerprint:
             raise ConflictError(
                 "Cart has changed since preview was generated. Please preview your order again."
@@ -529,41 +695,67 @@ def create_order_from_preview(
                     "before placement."
                 )
 
-        order_items_to_create = [
-            OrderItem(
-                menu_item_id=item["menu_item_id"],
-                item_name=item["item_name"],
-                quantity=item["quantity"],
-                unit_price=item["unit_price"],
-            )
-            for item in snapshot_items
-        ]
-
-        order = Order(
+        # Atomic parent Checkout + 1..N child restaurant Orders in one transaction
+        checkout_ref = f"chk_{secrets.token_urlsafe(12)}"
+        checkout = Checkout(
+            checkout_ref=checkout_ref,
             user_id=cleaned_user_id,
-            restaurant_id=cart.restaurant_id,
-            total_amount=float(total_dec),
-            order_status=OrderStatus.PLACED,
             delivery_address=delivery_address,
+            subtotal_amount=float(total_dec),
+            delivery_fee=0.0,
+            tax_amount=0.0,
+            total_amount=float(total_dec),
+            confirmation_id=preview.confirmation_id,
             created_at=current_time,
-            status_updated_at=current_time,
-            items=order_items_to_create,
-            status_history=[
-                OrderStatusHistory(
-                    status=OrderStatus.PLACED,
-                    previous_status=None,
-                    note="Order placed with verified confirmation",
-                    transitioned_at=current_time,
-                )
-            ],
         )
-        db.add(order)
+        db.add(checkout)
         db.flush()
 
-        # Bind confirmation record atomically so retries cannot duplicate orders
-        preview.order_id = order.id
+        created_order_rows: list[Order] = []
+        for g in groups:
+            order_items_to_create = [
+                OrderItem(
+                    menu_item_id=item["menu_item_id"],
+                    item_name=item["item_name"],
+                    quantity=item["quantity"],
+                    unit_price=item["unit_price"],
+                )
+                for item in g["items"]
+            ]
+            order = Order(
+                user_id=cleaned_user_id,
+                restaurant_id=g["restaurant_id"],
+                checkout_id=checkout.id,
+                total_amount=float(g["subtotal_dec"]),
+                order_status=OrderStatus.PLACED,
+                delivery_address=delivery_address,
+                created_at=current_time,
+                status_updated_at=current_time,
+                items=order_items_to_create,
+                status_history=[
+                    OrderStatusHistory(
+                        status=OrderStatus.PLACED,
+                        previous_status=None,
+                        note="Order placed with verified confirmation",
+                        transitioned_at=current_time,
+                    )
+                ],
+            )
+            db.add(order)
+            created_order_rows.append(order)
 
-        # Clear cart only after order and snapshots succeed
+        db.flush()
+        created_order_ids = [o.id for o in created_order_rows]
+
+        # Bind confirmation record atomically so retries cannot duplicate orders
+        preview.order_id = created_order_ids[0]
+        updated_snap = dict(preview.cart_snapshot or {})
+        updated_snap["_created_order_ids"] = created_order_ids
+        updated_snap["_checkout_ref"] = checkout.checkout_ref
+        preview.cart_snapshot = updated_snap
+        flag_modified(preview, "cart_snapshot")
+
+        # Clear cart only after parent checkout and all child restaurant orders succeed
         cart.items.clear()
         cart.restaurant_id = None
         db.commit()
@@ -574,17 +766,25 @@ def create_order_from_preview(
         db.rollback()
         raise
 
-    created_order = db.scalar(
-        select(Order)
-        .options(
-            selectinload(Order.restaurant),
-            selectinload(Order.items).selectinload(OrderItem.menu_item),
-            selectinload(Order.status_history),
-        )
-        .where(Order.id == order.id)
+    hydrated_orders = list(
+        db.scalars(
+            select(Order)
+            .options(
+                selectinload(Order.restaurant),
+                selectinload(Order.checkout),
+                selectinload(Order.items).selectinload(OrderItem.menu_item),
+                selectinload(Order.status_history),
+            )
+            .where(Order.id.in_(created_order_ids))
+            .order_by(Order.id.asc())
+        ).all()
     )
-    assert created_order is not None
-    return _build_order_response(created_order)
+    assert hydrated_orders
+    serialized_all = [_build_order_response(o) for o in hydrated_orders]
+    return _build_order_response(
+        hydrated_orders[0],
+        created_orders=serialized_all if len(serialized_all) > 1 else None,
+    )
 
 
 def create_order(db: Session, payload: CreateOrderRequest) -> OrderResponse:
@@ -629,6 +829,49 @@ def list_user_orders(
     )
     synced_orders = [sim.sync_order_by_elapsed_time(db, oid, cleaned_user_id) for oid in order_ids]
     return [_build_order_response(order) for order in synced_orders]
+
+
+def get_checkout(
+    db: Session,
+    checkout_ref: str,
+    user_id: str,
+    *,
+    simulator: OrderStatusSimulator | None = None,
+) -> CheckoutResponse:
+    """Return an owned parent checkout and all its child restaurant orders."""
+    cleaned_user_id = user_id.strip()
+    cleaned_ref = checkout_ref.strip()
+    if not cleaned_user_id:
+        raise ValidationDomainError("user_id must not be empty.")
+    checkout = db.scalar(
+        select(Checkout)
+        .options(
+            selectinload(Checkout.orders).selectinload(Order.restaurant),
+            selectinload(Checkout.orders).selectinload(Order.checkout),
+            selectinload(Checkout.orders).selectinload(Order.items).selectinload(OrderItem.menu_item),
+            selectinload(Checkout.orders).selectinload(Order.status_history),
+        )
+        .where(Checkout.checkout_ref == cleaned_ref)
+    )
+    if checkout is None:
+        raise NotFoundError(f"Checkout '{cleaned_ref}' was not found.")
+    if checkout.user_id != cleaned_user_id:
+        raise ForbiddenError("You do not have permission to view another user's checkout.")
+
+    sim = simulator or OrderStatusSimulator()
+    synced = [sim.sync_order_by_elapsed_time(db, o.id, cleaned_user_id) for o in checkout.orders]
+    return CheckoutResponse(
+        id=checkout.id,
+        checkout_ref=checkout.checkout_ref,
+        user_id=checkout.user_id,
+        delivery_address=checkout.delivery_address,
+        subtotal_amount=float(_to_money(checkout.subtotal_amount)),
+        delivery_fee=float(_to_money(checkout.delivery_fee)),
+        tax_amount=float(_to_money(checkout.tax_amount)),
+        total_amount=float(_to_money(checkout.total_amount)),
+        created_at=checkout.created_at,
+        orders=[_build_order_response(o) for o in synced],
+    )
 
 
 def advance_order_status(

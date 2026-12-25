@@ -37,18 +37,40 @@ export function OrderConfirmationCard({
     <section className="confirm-card" aria-label="Order confirmation required">
       <h3>Confirm Your Order</h3>
       <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
-        Restaurant: <strong>{pendingOrder.restaurant_name || 'Selected Restaurant'}</strong>
+        {Array.isArray(pendingOrder.restaurant_groups) && pendingOrder.restaurant_groups.length > 1 ? (
+          <>Restaurants: <strong>{pendingOrder.restaurant_groups.length} restaurants (atomic checkout)</strong></>
+        ) : (
+          <>Restaurant: <strong>{pendingOrder.restaurant_name || 'Selected Restaurant'}</strong></>
+        )}
       </div>
 
       <div className="confirm-items">
-        {(pendingOrder.items || []).map((item) => (
-          <div key={item.menu_item_id} className="confirm-item-row">
-            <span>
-              {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
-            </span>
-            <strong>{formatINR(item.subtotal)}</strong>
-          </div>
-        ))}
+        {Array.isArray(pendingOrder.restaurant_groups) && pendingOrder.restaurant_groups.length > 1 ? (
+          pendingOrder.restaurant_groups.map((grp) => (
+            <div key={grp.restaurant_id} style={{ marginBottom: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 2 }}>
+                {grp.restaurant_name} — {formatINR(grp.subtotal_amount)}
+              </div>
+              {(grp.items || []).map((item) => (
+                <div key={item.menu_item_id} className="confirm-item-row">
+                  <span>
+                    {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
+                  </span>
+                  <strong>{formatINR(item.subtotal)}</strong>
+                </div>
+              ))}
+            </div>
+          ))
+        ) : (
+          (pendingOrder.items || []).map((item) => (
+            <div key={item.menu_item_id} className="confirm-item-row">
+              <span>
+                {item.quantity} × {item.item_name} ({formatINR(item.unit_price)})
+              </span>
+              <strong>{formatINR(item.subtotal)}</strong>
+            </div>
+          ))
+        )}
         <div className="confirm-total-row">
           <span>Total ({pendingOrder.item_count} items)</span>
           <span>{formatINR(pendingOrder.total_amount)}</span>

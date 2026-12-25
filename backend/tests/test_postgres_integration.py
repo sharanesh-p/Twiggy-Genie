@@ -35,6 +35,8 @@ from app.database.migrations import (  # noqa: E402
     MIGRATION_VERSION_006,
     MIGRATION_VERSION_007,
     MIGRATION_VERSION_008,
+    MIGRATIONS,
+    _apply_010_multi_restaurant_checkouts,
     apply_migrations,
 )
 from app.database.session import Base, get_db, normalize_database_url  # noqa: E402
@@ -43,6 +45,7 @@ from app.models.entities import (  # noqa: E402
     AllergyAcknowledgement,
     Cart,
     CartItem,
+    Checkout,
     MenuItem,
     Order,
     OrderItem,
@@ -716,27 +719,29 @@ def test_postgres_concurrent_cart_operations(isolated_pg) -> None:
         rows = list(s.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
         assert len(rows) == 6
 
-    # 3) Concurrent additions from DIFFERENT restaurants never violate single-restaurant rule
+    # 3) Concurrent additions from DIFFERENT restaurants BOTH succeed safely in unified cart
     b_mix = threading.Barrier(2)
 
     def add_mixed(mid: int):
         with session_factory() as s:
             b_mix.wait(timeout=10)
-            try:
-                cart_service.add_item_to_cart(
-                    s,
-                    AddCartItemRequest(menu_item_id=mid, quantity=1),
-                    authenticated_user_id=uid_mix,
-                )
-                return "ok"
-            except ConflictError:
-                return "conflict"
+            cart_service.add_item_to_cart(
+                s,
+                AddCartItemRequest(menu_item_id=mid, quantity=1),
+                authenticated_user_id=uid_mix,
+            )
+            return "ok"
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         mix_res = list(pool.map(add_mixed, [item_ids_r1[0], r2_item_id]))
 
-    assert mix_res.count("ok") == 1
-    assert mix_res.count("conflict") == 1
+    assert mix_res == ["ok", "ok"]
+    with session_factory() as s:
+        mix_cart = cart_service.get_cart(s, uid_mix)
+        assert mix_cart.restaurant_count == 2
+        assert mix_cart.is_multi_restaurant is True
+        assert mix_cart.restaurant_id is None
+        assert len(mix_cart.items) == 2
 
 
 def test_postgres_api_end_to_end_journey(isolated_pg) -> None:
@@ -1213,3 +1218,172 @@ def test_postgres_concurrent_update_and_remove_cart_item_serialization(isolated_
         assert prev.json().get("requires_allergy_acknowledgement") is True
     finally:
         app.dependency_overrides.clear()
+
+
+def test_postgres_migration_010_multi_restaurant_checkouts(isolated_pg) -> None:
+    """Verify migration 010 upgrade from pre-010 schema, FK, indexes, idempotency, and order preservation."""
+    engine, session_factory, _db_name = isolated_pg
+
+    # 1. Start from realistic pre-010 PostgreSQL schema containing an existing order
+    Base.metadata.create_all(bind=engine)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE orders DROP COLUMN IF EXISTS checkout_id CASCADE"))
+        conn.execute(text("DROP TABLE IF EXISTS checkouts"))
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version VARCHAR(64) PRIMARY KEY, "
+                "description VARCHAR(255) NOT NULL, "
+                "applied_at VARCHAR(64) NOT NULL"
+                ")"
+            )
+        )
+        for version, description, _fn in MIGRATIONS:
+            if version == "010_multi_restaurant_checkouts":
+                continue
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, description, applied_at) "
+                    "VALUES (:version, :description, :applied_at) "
+                    "ON CONFLICT (version) DO NOTHING"
+                ),
+                {"version": version, "description": description, "applied_at": now_iso},
+            )
+
+    with engine.begin() as conn:
+        rest_id = conn.execute(
+            text(
+                "INSERT INTO restaurants "
+                "(dataset_id, name, city, cuisine, cuisine_type, description, location, "
+                "latitude, longitude, rating, is_open, is_available) "
+                "VALUES ('R910', 'PG Migration 010 Kitchen', 'Bengaluru', 'North Indian', "
+                "'North Indian', 'Pre-010 migration test restaurant', 'Bengaluru', "
+                "12.9716, 77.5946, 4.4, true, true) RETURNING id"
+            )
+        ).scalar_one()
+        item_id = conn.execute(
+            text(
+                "INSERT INTO menu_items "
+                "(restaurant_id, name, veg_type, jain_friendly, allergens, allergens_verified, "
+                "price, prep_minutes, is_vegetarian, is_available) "
+                "VALUES (:rid, 'Legacy Dal Tadka', 'veg', true, '[]', true, "
+                "220.00, 15, true, true) RETURNING id"
+            ),
+            {"rid": rest_id},
+        ).scalar_one()
+        legacy_order_id = conn.execute(
+            text(
+                "INSERT INTO orders "
+                "(user_id, restaurant_id, total_amount, order_status, delivery_address, created_at) "
+                "VALUES ('legacy-user-010', :rid, 220.00, 'PLACED', '42 Indiranagar, Bengaluru', NOW()) "
+                "RETURNING id"
+            ),
+            {"rid": rest_id},
+        ).scalar_one()
+        conn.execute(
+            text(
+                "INSERT INTO order_items (order_id, menu_item_id, item_name, quantity, unit_price) "
+                "VALUES (:oid, :mid, 'Legacy Dal Tadka', 1, 220.00)"
+            ),
+            {"oid": legacy_order_id, "mid": item_id},
+        )
+
+    pre_inspector = inspect(engine)
+    assert "checkouts" not in set(pre_inspector.get_table_names())
+    assert "checkout_id" not in {c["name"] for c in pre_inspector.get_columns("orders")}
+
+    # 2. Apply migration 010
+    newly_applied = apply_migrations(engine)
+    assert newly_applied == ["010_multi_restaurant_checkouts"]
+
+    # 3. Verify checkouts table and columns exist
+    inspector = inspect(engine)
+    assert "checkouts" in set(inspector.get_table_names())
+    checkout_cols = {c["name"] for c in inspector.get_columns("checkouts")}
+    assert {
+        "id",
+        "checkout_ref",
+        "user_id",
+        "delivery_address",
+        "subtotal_amount",
+        "delivery_fee",
+        "tax_amount",
+        "total_amount",
+        "confirmation_id",
+        "created_at",
+    }.issubset(checkout_cols)
+
+    # 4. Verify orders.checkout_id exists, is nullable, and FK references checkouts.id ON DELETE SET NULL
+    order_cols_by_name = {c["name"]: c for c in inspector.get_columns("orders")}
+    assert "checkout_id" in order_cols_by_name
+    assert order_cols_by_name["checkout_id"]["nullable"] is True
+
+    fks = inspector.get_foreign_keys("orders")
+    checkout_fks = [
+        fk
+        for fk in fks
+        if fk.get("constrained_columns") == ["checkout_id"]
+        and fk.get("referred_table") == "checkouts"
+        and fk.get("referred_columns") == ["id"]
+    ]
+    assert len(checkout_fks) == 1
+    assert (checkout_fks[0].get("options") or {}).get("ondelete", "").upper() == "SET NULL"
+
+    # 5. Verify indexes exist
+    checkout_indexes = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes("checkouts")}
+    assert checkout_indexes.get("ix_checkouts_user_id") == ["user_id"]
+    order_indexes = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes("orders")}
+    assert order_indexes.get("ix_orders_checkout_id") == ["checkout_id"]
+
+    # 6. Verify migration idempotency (both registry re-run and direct DDL re-run)
+    assert apply_migrations(engine) == []
+    _apply_010_multi_restaurant_checkouts(engine)
+
+    # 7. Verify existing pre-010 order and its line item remain completely intact
+    with session_factory() as db:
+        legacy_order = db.get(Order, legacy_order_id)
+        assert legacy_order is not None
+        assert legacy_order.user_id == "legacy-user-010"
+        assert legacy_order.restaurant_id == rest_id
+        assert legacy_order.checkout_id is None
+        assert float(legacy_order.total_amount) == 220.0
+        assert legacy_order.order_status == OrderStatus.PLACED
+        assert legacy_order.delivery_address == "42 Indiranagar, Bengaluru"
+        assert len(legacy_order.items) == 1
+        assert legacy_order.items[0].item_name == "Legacy Dal Tadka"
+        assert legacy_order.items[0].quantity == 1
+
+        # 8. Verify ORM write + ON DELETE SET NULL FK enforcement on PostgreSQL
+        chk = Checkout(
+            checkout_ref="chk_pg_mig010_test",
+            user_id="legacy-user-010",
+            delivery_address="42 Indiranagar, Bengaluru",
+            subtotal_amount=220.0,
+            delivery_fee=0.0,
+            tax_amount=0.0,
+            total_amount=220.0,
+            confirmation_id="conf_pg_mig010_test",
+        )
+        db.add(chk)
+        db.flush()
+        linked_order = Order(
+            user_id="legacy-user-010",
+            restaurant_id=rest_id,
+            checkout_id=chk.id,
+            total_amount=220.0,
+            order_status=OrderStatus.PLACED,
+            delivery_address="42 Indiranagar, Bengaluru",
+        )
+        db.add(linked_order)
+        db.commit()
+        linked_order_id = linked_order.id
+        chk_id = chk.id
+
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM checkouts WHERE id = :cid"), {"cid": chk_id})
+
+    with session_factory() as db:
+        reloaded = db.get(Order, linked_order_id)
+        assert reloaded is not None
+        assert reloaded.checkout_id is None

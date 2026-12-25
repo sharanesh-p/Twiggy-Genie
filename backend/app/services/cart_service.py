@@ -27,14 +27,16 @@ from app.schemas.cart import (
     AddCartItemRequest,
     CartItemResponse,
     CartResponse,
+    CartRestaurantGroupResponse,
     UpdateCartItemRequest,
 )
-from app.services.preference_catalog import resolve_dish_image_url
+from app.services.preference_catalog import resolve_dish_image_url, resolve_restaurant_image_url
 from app.services.safety_service import (
     SafetyRejectionReason,
     TrustedSafetyContext,
     assert_dish_safe,
     compute_cart_state_fingerprint,
+    derive_cart_restaurant_id,
     evaluate_menu_item_safety,
     has_valid_allergen_acknowledgement,
     load_trusted_safety_context,
@@ -64,7 +66,9 @@ def _load_cart_by_user(db: Session, user_id: str, *, for_update: bool = False) -
         select(Cart)
         .options(
             selectinload(Cart.restaurant),
-            selectinload(Cart.items).selectinload(CartItem.menu_item),
+            selectinload(Cart.items)
+            .selectinload(CartItem.menu_item)
+            .selectinload(MenuItem.restaurant),
         )
         .where(Cart.user_id == user_id)
         .execution_options(populate_existing=True)
@@ -81,47 +85,109 @@ def _build_cart_response(cart: Cart | None, user_id: str) -> CartResponse:
             user_id=user_id,
             restaurant_id=None,
             restaurant_name=None,
+            restaurant_count=0,
+            is_multi_restaurant=False,
             items=[],
+            restaurant_groups=[],
             item_count=0,
+            subtotal_amount=0.0,
+            delivery_fee=0.0,
+            tax_amount=0.0,
             total_amount=0.0,
         )
 
     item_responses: list[CartItemResponse] = []
+    groups_map: dict[int, dict] = {}
     total_dec = Decimal("0.00")
     item_count = 0
 
     for item in cart.items:
-        unit_price_dec = _to_money(item.menu_item.price)
+        menu_item = item.menu_item
+        rest = menu_item.restaurant
+        unit_price_dec = _to_money(menu_item.price)
         subtotal_dec = _to_money(unit_price_dec * item.quantity)
         total_dec = _to_money(total_dec + subtotal_dec)
         item_count += item.quantity
-        item_responses.append(
-            CartItemResponse(
-                id=item.id,
-                menu_item_id=item.menu_item_id,
-                item_name=item.menu_item.name,
-                is_vegetarian=item.menu_item.veg_type == "veg",
-                veg_type=item.menu_item.veg_type,
-                quantity=item.quantity,
-                unit_price=float(unit_price_dec),
-                subtotal=float(subtotal_dec),
-                allergens=list(item.menu_item.allergens or []),
-                allergens_verified=bool(getattr(item.menu_item, "allergens_verified", False)),
-                image_url=resolve_dish_image_url(
-                    item.menu_item.dataset_id,
-                    item.menu_item.name,
-                    item.menu_item.image_url,
+        serialized = CartItemResponse(
+            id=item.id,
+            menu_item_id=item.menu_item_id,
+            restaurant_id=menu_item.restaurant_id,
+            restaurant_name=rest.name if rest is not None else "",
+            item_name=menu_item.name,
+            is_vegetarian=menu_item.veg_type == "veg",
+            veg_type=menu_item.veg_type,
+            quantity=item.quantity,
+            unit_price=float(unit_price_dec),
+            subtotal=float(subtotal_dec),
+            allergens=list(menu_item.allergens or []),
+            allergens_verified=bool(getattr(menu_item, "allergens_verified", False)),
+            image_url=resolve_dish_image_url(
+                menu_item.dataset_id,
+                menu_item.name,
+                menu_item.image_url,
+            ),
+        )
+        item_responses.append(serialized)
+        g = groups_map.get(menu_item.restaurant_id)
+        if g is None:
+            g = {
+                "restaurant": rest,
+                "items": [],
+                "item_count": 0,
+                "subtotal_dec": Decimal("0.00"),
+            }
+            groups_map[menu_item.restaurant_id] = g
+        g["items"].append(serialized)
+        g["item_count"] += item.quantity
+        g["subtotal_dec"] = _to_money(g["subtotal_dec"] + subtotal_dec)
+
+    restaurant_groups: list[CartRestaurantGroupResponse] = []
+    for rid in sorted(groups_map.keys()):
+        g = groups_map[rid]
+        rest = g["restaurant"]
+        group_sub = float(g["subtotal_dec"])
+        restaurant_groups.append(
+            CartRestaurantGroupResponse(
+                restaurant_id=rid,
+                restaurant_name=rest.name if rest is not None else f"Restaurant #{rid}",
+                cuisine_type=(rest.cuisine_type or rest.cuisine) if rest is not None else None,
+                location=(rest.location or rest.city) if rest is not None else None,
+                is_open=bool(rest.is_open) if rest is not None else True,
+                is_available=bool(rest.is_available) if rest is not None else True,
+                image_url=(
+                    resolve_restaurant_image_url(
+                        rest.dataset_id,
+                        rest.image_url,
+                        cuisine=rest.cuisine_type or rest.cuisine,
+                    )
+                    if rest is not None
+                    else None
                 ),
+                items=g["items"],
+                item_count=g["item_count"],
+                subtotal_amount=group_sub,
+                delivery_fee=0.0,
+                tax_amount=0.0,
+                total_amount=group_sub,
             )
         )
+
+    restaurant_count = len(restaurant_groups)
+    single_group = restaurant_groups[0] if restaurant_count == 1 else None
 
     return CartResponse(
         id=cart.id,
         user_id=cart.user_id,
-        restaurant_id=cart.restaurant_id,
-        restaurant_name=cart.restaurant.name if cart.restaurant else None,
+        restaurant_id=single_group.restaurant_id if single_group is not None else None,
+        restaurant_name=single_group.restaurant_name if single_group is not None else None,
+        restaurant_count=restaurant_count,
+        is_multi_restaurant=restaurant_count > 1,
         items=item_responses,
+        restaurant_groups=restaurant_groups,
         item_count=item_count,
+        subtotal_amount=float(total_dec),
+        delivery_fee=0.0,
+        tax_amount=0.0,
         total_amount=float(total_dec),
     )
 
@@ -202,6 +268,11 @@ def add_item_to_cart(
         if menu_item is None:
             raise NotFoundError(f"Menu item with id {payload.menu_item_id} was not found.")
 
+        if payload.restaurant_id is not None and payload.restaurant_id != menu_item.restaurant_id:
+            raise ConflictError(
+                f"Menu item {menu_item.id} does not belong to restaurant {payload.restaurant_id}."
+            )
+
         _assert_restaurant_open(menu_item.restaurant)
 
         if not menu_item.is_available:
@@ -221,7 +292,9 @@ def add_item_to_cart(
                 else []
             )
             current_fp = compute_cart_state_fingerprint(
-                cart.restaurant_id if cart is not None and cart.items else None,
+                derive_cart_restaurant_id(
+                    ci.menu_item.restaurant_id for ci in (cart.items if cart is not None else [])
+                ),
                 current_cart_items,
             )
 
@@ -247,15 +320,6 @@ def add_item_to_cart(
                             existing_item.menu_item,
                             cart_conflict=True,
                         )
-                if (
-                    cart.items
-                    and cart.restaurant_id is not None
-                    and cart.restaurant_id != menu_item.restaurant_id
-                ):
-                    raise ConflictError(
-                        "Cart already contains items from another restaurant. "
-                        "Remove existing items before adding from a different restaurant."
-                    )
 
             resulting_qty = existing_qty + payload.quantity
             if resulting_qty > MAX_ITEM_QUANTITY:
@@ -310,17 +374,23 @@ def add_item_to_cart(
                 )
 
             db.flush()
+            post_rows = db.execute(
+                select(
+                    CartItem.menu_item_id,
+                    CartItem.quantity,
+                    MenuItem.price,
+                    MenuItem.restaurant_id,
+                )
+                .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
+                .where(CartItem.cart_id == cart.id)
+            ).all()
+            cart.restaurant_id = derive_cart_restaurant_id(rid for _mid, _qty, _p, rid in post_rows)
             if ack_to_consume is not None:
                 from datetime import datetime, timezone
 
-                post_rows = db.execute(
-                    select(CartItem.menu_item_id, CartItem.quantity, MenuItem.price)
-                    .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
-                    .where(CartItem.cart_id == cart.id)
-                ).all()
                 post_fp = compute_cart_state_fingerprint(
-                    cart.restaurant_id if post_rows else None,
-                    [(int(mid), int(qty), price) for mid, qty, price in post_rows],
+                    cart.restaurant_id,
+                    [(int(mid), int(qty), price) for mid, qty, price, _rid in post_rows],
                 )
                 ack_to_consume.cart_fingerprint = post_fp
                 ack_to_consume.used_at = datetime.now(timezone.utc)
@@ -395,7 +465,7 @@ def update_cart_item(
         raise ConflictError(f"Menu item '{cart_item.menu_item.name}' is currently unavailable.")
 
     current_fp = compute_cart_state_fingerprint(
-        cart_item.cart.restaurant_id,
+        derive_cart_restaurant_id(ci.menu_item.restaurant_id for ci in cart_item.cart.items),
         [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in cart_item.cart.items],
     )
 
@@ -456,17 +526,23 @@ def update_cart_item(
         )
     )
     db.flush()
+    post_rows = db.execute(
+        select(
+            CartItem.menu_item_id,
+            CartItem.quantity,
+            MenuItem.price,
+            MenuItem.restaurant_id,
+        )
+        .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
+        .where(CartItem.cart_id == cart_item.cart_id)
+    ).all()
+    cart_item.cart.restaurant_id = derive_cart_restaurant_id(rid for _mid, _qty, _p, rid in post_rows)
     if ack_to_consume is not None:
         from datetime import datetime, timezone
 
-        post_rows = db.execute(
-            select(CartItem.menu_item_id, CartItem.quantity, MenuItem.price)
-            .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
-            .where(CartItem.cart_id == cart_item.cart_id)
-        ).all()
         post_fp = compute_cart_state_fingerprint(
-            cart_item.cart.restaurant_id if post_rows else None,
-            [(int(mid), int(qty), price) for mid, qty, price in post_rows],
+            cart_item.cart.restaurant_id,
+            [(int(mid), int(qty), price) for mid, qty, price, _rid in post_rows],
         )
         ack_to_consume.cart_fingerprint = post_fp
         ack_to_consume.used_at = datetime.now(timezone.utc)
@@ -504,12 +580,43 @@ def remove_cart_item(db: Session, cart_item_id: int, user_id: str) -> CartRespon
     db.delete(cart_item)
     db.flush()
 
-    remaining_item = db.scalar(select(CartItem.id).where(CartItem.cart_id == cart_id))
-    if remaining_item is None:
-        cart = db.get(Cart, cart_id)
-        if cart is not None:
-            cart.restaurant_id = None
+    remaining_rids = db.execute(
+        select(MenuItem.restaurant_id)
+        .join(CartItem, CartItem.menu_item_id == MenuItem.id)
+        .where(CartItem.cart_id == cart_id)
+    ).scalars().all()
+    cart = db.get(Cart, cart_id)
+    if cart is not None:
+        cart.restaurant_id = derive_cart_restaurant_id(remaining_rids)
 
+    db.commit()
+    db.expire_all()
+
+    refreshed_cart = _load_cart_by_user(db, cleaned_user_id)
+    return _build_cart_response(refreshed_cart, cleaned_user_id)
+
+
+def remove_restaurant_from_cart(db: Session, restaurant_id: int, user_id: str) -> CartResponse:
+    """Remove all items belonging to one restaurant without affecting other restaurants in the cart."""
+    cleaned_user_id = user_id.strip()
+    cart = _load_cart_by_user(db, cleaned_user_id, for_update=True)
+    if cart is None or not cart.items:
+        raise NotFoundError(f"No items from restaurant {restaurant_id} were found in your cart.")
+
+    matching = [ci for ci in cart.items if ci.menu_item.restaurant_id == restaurant_id]
+    if not matching:
+        raise NotFoundError(f"No items from restaurant {restaurant_id} were found in your cart.")
+
+    for ci in matching:
+        db.delete(ci)
+    db.flush()
+
+    remaining_rids = db.execute(
+        select(MenuItem.restaurant_id)
+        .join(CartItem, CartItem.menu_item_id == MenuItem.id)
+        .where(CartItem.cart_id == cart.id)
+    ).scalars().all()
+    cart.restaurant_id = derive_cart_restaurant_id(remaining_rids)
     db.commit()
     db.expire_all()
 

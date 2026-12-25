@@ -205,15 +205,19 @@ class TwiggyBackendClient:
         *,
         menu_item_id: int,
         quantity: int,
+        restaurant_id: int | None = None,
         auth_token: str,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "menu_item_id": menu_item_id,
+            "quantity": quantity,
+        }
+        if restaurant_id is not None:
+            body["restaurant_id"] = restaurant_id
         return await self._request(
             "POST",
             "/api/cart/items",
-            json_body={
-                "menu_item_id": menu_item_id,
-                "quantity": quantity,
-            },
+            json_body=body,
             auth_token=auth_token,
         )
 

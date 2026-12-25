@@ -53,8 +53,9 @@ def clear_my_cart(
     status_code=status.HTTP_201_CREATED,
     summary="Add item to cart",
     description=(
-        "Add a menu item to the authenticated user's cart. Enforces single-restaurant carts, "
-        "positive quantities (1..50), open restaurant & item availability, and DB pricing."
+        "Add a menu item from any open restaurant to the authenticated user's unified cart. "
+        "Validates optional restaurant_id ownership, positive quantity (1..50), availability, "
+        "safety/allergy checks, and authoritative DB pricing."
     ),
     responses={
         401: {"model": ErrorResponse, "description": "Unauthorized"},
@@ -179,5 +180,27 @@ def remove_cart_item(
     return cart_service.remove_cart_item(
         db=db,
         cart_item_id=cart_item_id,
+        user_id=current_user.user_id,
+    )
+
+
+@router.delete(
+    "/restaurants/{restaurant_id}",
+    response_model=CartResponse,
+    summary="Remove all items from a restaurant group",
+    description="Remove every cart item belonging to restaurant_id without affecting other restaurants.",
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        404: {"model": ErrorResponse, "description": "No items from this restaurant in cart"},
+    },
+)
+def remove_restaurant_group(
+    restaurant_id: int = Path(..., gt=0, description="Restaurant ID whose items should be removed"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartResponse:
+    return cart_service.remove_restaurant_from_cart(
+        db=db,
+        restaurant_id=restaurant_id,
         user_id=current_user.user_id,
     )

@@ -233,11 +233,20 @@ def test_cart_addition_enforces_diets_allergens_and_identity(
     ).status_code == 403
     assert uid_real != uid_other
 
-    # 14-15: Availability, quantity limit, and single-restaurant lock remain intact
+    # 14-15: Availability, quantity limit, and multi-restaurant cart safety remain intact
     assert client.post("/api/cart/items", headers=real_h, json={"menu_item_id": ids["unavail_veg"], "quantity": 1}).status_code == 409
     assert client.post("/api/cart/items", headers=real_h, json={"menu_item_id": ids["jain_ok"], "quantity": 51}).status_code == 422
     assert client.post("/api/cart/items", headers=real_h, json={"menu_item_id": ids["jain_ok"], "quantity": 1}).status_code == 201
-    assert client.post("/api/cart/items", headers=real_h, json={"menu_item_id": ids["rest_b_jain"], "quantity": 1}).status_code == 409
+    multi = client.post("/api/cart/items", headers=real_h, json={"menu_item_id": ids["rest_b_jain"], "quantity": 1})
+    assert multi.status_code == 201
+    assert multi.json()["restaurant_count"] == 2
+    # Mismatched restaurant_id ownership claim must still be rejected
+    rest_a_id = db_session.get(MenuItem, ids["jain_ok"]).restaurant_id
+    assert client.post(
+        "/api/cart/items",
+        headers=real_h,
+        json={"menu_item_id": ids["rest_b_jain"], "restaurant_id": rest_a_id, "quantity": 1},
+    ).status_code == 409
 
 
 # ---------------------------------------------------------------------------

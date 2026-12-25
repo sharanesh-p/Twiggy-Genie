@@ -25,8 +25,14 @@ function makeEmptyCart(uid = '') {
     user_id: uid,
     restaurant_id: null,
     restaurant_name: null,
+    restaurant_count: 0,
+    is_multi_restaurant: false,
     items: [],
+    restaurant_groups: [],
     item_count: 0,
+    subtotal_amount: 0,
+    delivery_fee: 0,
+    tax_amount: 0,
     total_amount: 0,
   };
 }
@@ -545,6 +551,24 @@ export function AppProvider({ children }) {
     []
   );
 
+  const removeRestaurantGroup = useCallback(
+    async (restaurantId) => {
+      setCartError(null);
+      try {
+        const updatedCart = await api.removeRestaurantFromCart(restaurantId);
+        setCart(updatedCart);
+        setPendingConfirmation(null);
+        return { ok: true, cart: updatedCart };
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Could not remove restaurant items from cart.';
+        setCartError(message);
+        return { ok: false, error: message };
+      }
+    },
+    []
+  );
+
   const clearCart = useCallback(async () => {
     setCartError(null);
     try {
@@ -766,6 +790,7 @@ export function AppProvider({ children }) {
         addItemDirectly,
         updateCartQuantity,
         removeCartItem,
+        removeRestaurantGroup,
         clearCart,
         previewOrder,
         confirmHighValuePreview,

@@ -143,13 +143,18 @@ def test_cart_rejects_mixing_restaurants_and_unauthorized_user(client: TestClien
     assert add_ok.status_code == 201
     cart_item_id = add_ok.json()["items"][0]["id"]
 
-    # Mixing items from another restaurant must fail
+    # Mixing items from another restaurant is allowed in the unified multi-restaurant cart
     mix_resp = client.post(
         "/api/cart/items",
         headers=owner_headers,
         json={"menu_item_id": dosa_item["id"], "quantity": 1},
     )
-    assert mix_resp.status_code == 409
+    assert mix_resp.status_code == 201
+    mixed = mix_resp.json()
+    assert mixed["is_multi_restaurant"] is True
+    assert mixed["restaurant_count"] == 2
+    assert len(mixed["restaurant_groups"]) == 2
+    assert mixed["item_count"] == 2
 
     # Another authenticated user cannot read, modify, or delete owner's cart
     assert client.get(f"/api/cart/{owner_id}", headers=other_headers).status_code == 403

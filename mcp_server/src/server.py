@@ -262,8 +262,8 @@ def create_mcp_server(
     @server.tool(
         name="add_to_cart",
         description=(
-            "Add a menu item to the authenticated user's cart. "
-            "Enforces restaurant/item availability, positive quantity (1-50), and single-restaurant carts."
+            "Add a menu item from any open restaurant to the authenticated user's unified cart. "
+            "Enforces restaurant/item ownership, availability, safety/allergies, and positive quantity (1-50)."
         ),
     )
     async def add_to_cart(
@@ -291,6 +291,7 @@ def create_mcp_server(
             cart = await client.add_cart_item(
                 menu_item_id=menu_item_id,
                 quantity=quantity,
+                restaurant_id=restaurant_id,
                 auth_token=token,
             )
         except BackendClientError as exc:
