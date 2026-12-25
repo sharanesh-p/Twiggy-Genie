@@ -40,13 +40,13 @@ The React SPA (`frontend/`) communicates exclusively with the FastAPI Commerce B
 - **Backend & AI Orchestration (`backend/` `pytest`):** 251 passed, 7 skipped (isolated SQLite DBs; mocked `ScriptedLLMProvider` for AI tests + real Streamable HTTP MCP execution).
 - **MCP Server (`mcp_server/` `pytest`):** 8 passed, 0 failed (real Streamable HTTP `ClientSession` against FastAPI backend + isolated SQLite DB).
 - **Frontend (`frontend/` `npm test` & `npm run build`):** 56 passed, 0 failed in Vitest (mocked `/api/chat` and `/api/chat/confirm`); Vite production bundle built cleanly.
-- **Browser Visual & REST Verification:** Verified desktop (`1440x900`) and mobile (`390x844`) UI against live FastAPI (`:8000`) and MCP Server (`:8001/mcp`).
+- **Production browser smoke test:** Chrome 159 checked the deployed frontend at desktop (`1440x900`), tablet (`768x1024`), and mobile (`390x844`) viewports. Five screenshots were captured; public routes returned HTTP 200, protected routes redirected signed-out visitors to `/login`, with zero console errors, failed HTTP requests, or viewport overflow. Authenticated production UI journeys were not tested.
 - **Live Gemini evaluation (isolated test database):** 25 official intents were executed with the real Gemini provider and real Streamable HTTP MCP integration: 13 PASS, 1 ERROR, 11 REQUIRES_REVIEW, and 15 NOT_RUN; strict pass rate 52%. This is an engineering evaluation result, not an official competition score. The error was a transient MCP failure; unresolved review cases include known dataset coverage gaps. This run is not a substitute for authenticated production ordering verification.
 
 ## 10. Known Limitations
 - **Authenticated identity:** Customer REST routes and all 8 canonical MCP tools use verified JWT Bearer authentication. The production read-only smoke audit confirmed unauthenticated and malformed-token probes were rejected; it did not exercise an authenticated production mutation.
 - **Conversation persistence:** Conversation state is stored through the database-backed conversation store; verify configured database durability and retention separately.
-- **Order Lifecycle Scope:** Orders initialize in `PLACED` status without a payment gateway, taxes/delivery fees, or background courier simulation.
+- **Order Lifecycle Scope:** The application creates and tracks internal order records with simulated status transitions. No third-party payment gateway or external restaurant/courier fulfillment integration is included or verified. Checkout totals/fees are backend-calculated; do not represent them as payment captures or tax invoices.
 - **Deployment & Live LLM:** The web application, backend, and MCP service are deployed on Render. Backend chat health reported Gemini configured and MCP connected on 25 December 2026. Production order creation, payment, and restaurant fulfillment were not verified.
 
 ## 11. Final Submission Checklist
