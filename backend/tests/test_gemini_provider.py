@@ -402,3 +402,329 @@ async def test_openai_compatible_provider_unchanged(
         assert resp.status_code == 200
         assert resp.json()["reply"] == "Found Bella Napoli Pizzeria!"
         assert len(recorded_payloads) == 2
+
+
+def _gemini_ok_json(text: str = "TWIGGY_GEMINI_TEST_OK") -> dict[str, Any]:
+    return {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": text}],
+                }
+            }
+        ]
+    }
+
+
+def _gemini_error_json(status_code: int, message: str, status: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "code": status_code,
+            "message": message,
+            "status": status,
+        }
+    }
+
+
+def test_gemini_default_retry_configuration_is_bounded() -> None:
+    """Default GeminiLLMProvider configures bounded native SDK HttpRetryOptions."""
+    provider = GeminiLLMProvider(api_key="sk-secret-do-not-log-123", model="gemini-2.5-flash", timeout=120.0)
+    opts = provider.retry_options
+    assert opts.attempts == 7
+    assert opts.initial_delay == 1.0
+    assert opts.max_delay == 20.0
+    assert opts.exp_base == 2.0
+    assert opts.jitter == 1.0
+    assert set(opts.http_status_codes or []) == {408, 429, 500, 502, 503, 504}
+    assert 400 not in (opts.http_status_codes or [])
+    assert 401 not in (opts.http_status_codes or [])
+    assert 403 not in (opts.http_status_codes or [])
+    assert provider._client._api_client._async_retry.stop.max_attempt_number == 7
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_503_then_200_succeeds_and_redacts_secrets(caplog) -> None:
+    """Single 503 followed by 200 succeeds via native SDK retry without leaking API key."""
+    import httpx2
+    import logging
+    from app.services.llm_provider import LLMMessage, build_gemini_retry_options
+
+    secret_key = "AIza-SUPER-SECRET-TEST-KEY-987654"
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx2.Response(
+                503,
+                json=_gemini_error_json(503, "This model is currently experiencing high demand.", "UNAVAILABLE"),
+            )
+        return httpx2.Response(200, json=_gemini_ok_json("Recovered after 503"))
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key=secret_key,
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+    with caplog.at_level(logging.DEBUG):
+        res = await provider.generate([LLMMessage(role="user", content="hi")], [])
+
+    assert res.text == "Recovered after 503"
+    assert attempts == 2
+    assert secret_key not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_multiple_503_then_200_succeeds() -> None:
+    """Multiple consecutive 503 responses followed by 200 within attempt budget succeed."""
+    import httpx2
+    from app.services.llm_provider import LLMMessage, build_gemini_retry_options
+
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 4:
+            return httpx2.Response(
+                503,
+                json=_gemini_error_json(503, "High demand", "UNAVAILABLE"),
+            )
+        return httpx2.Response(200, json=_gemini_ok_json("Recovered on attempt 5"))
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+    res = await provider.generate([LLMMessage(role="user", content="hi")], [])
+    assert res.text == "Recovered on attempt 5"
+    assert attempts == 5
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_exhaustion_503_stops_at_7_and_raises_503(caplog) -> None:
+    """Continuous 503 terminates at exactly 7 attempts and raises ServiceUnavailableError(503)."""
+    import httpx2
+    import logging
+    from app.core.exceptions import ServiceUnavailableError
+    from app.services.llm_provider import LLMMessage, build_gemini_retry_options
+
+    secret_key = "AIza-EXHAUST-SECRET-KEY-5555"
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx2.Response(
+            503,
+            json=_gemini_error_json(503, "This model is currently experiencing high demand.", "UNAVAILABLE"),
+        )
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key=secret_key,
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(ServiceUnavailableError) as exc_info:
+            await provider.generate([LLMMessage(role="user", content="hi")], [])
+
+    assert attempts == 7
+    assert exc_info.value.status_code == 503
+    assert "temporarily unavailable" in exc_info.value.message.lower()
+    assert secret_key not in exc_info.value.message
+    assert secret_key not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+async def test_gemini_permanent_client_errors_are_not_retried(status_code: int) -> None:
+    """HTTP 400, 401, and 403 are permanent errors and must execute exactly 1 attempt."""
+    import httpx2
+    from app.core.exceptions import ConfigurationError, ServiceUnavailableError
+    from app.services.llm_provider import LLMMessage, build_gemini_retry_options
+
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx2.Response(
+            status_code,
+            json=_gemini_error_json(status_code, "Permanent client error", "INVALID_ARGUMENT"),
+        )
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+    expected_exc = ConfigurationError if status_code in (401, 403) else ServiceUnavailableError
+    with pytest.raises(expected_exc):
+        await provider.generate([LLMMessage(role="user", content="hi")], [])
+    assert attempts == 1
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_429_retries_within_bounded_policy() -> None:
+    """HTTP 429 follows the configured transient retry policy and recovers cleanly."""
+    import httpx2
+    from app.services.llm_provider import LLMMessage, build_gemini_retry_options
+
+    attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return httpx2.Response(
+                429,
+                json=_gemini_error_json(429, "Quota temporarily exceeded", "RESOURCE_EXHAUSTED"),
+            )
+        return httpx2.Response(200, json=_gemini_ok_json("Recovered after 429"))
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+    res = await provider.generate([LLMMessage(role="user", content="hi")], [])
+    assert res.text == "Recovered after 429"
+    assert attempts == 3
+
+
+@pytest.mark.anyio
+async def test_gemini_tool_call_not_replayed_when_followup_generation_fails_503(
+    test_db_engine,
+    db_session: Session,
+) -> None:
+    """When turn-2 Gemini generation fails after exhausting 503 retries, MCP mutation executes exactly once."""
+    import httpx2
+    from sqlalchemy import select
+    from app.models.entities import CartItem
+    from app.services.llm_provider import build_gemini_retry_options
+
+    turn_1_attempts = 0
+    turn_2_attempts = 0
+    turn_3_attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal turn_1_attempts, turn_2_attempts, turn_3_attempts
+        body = json.loads(request.content.decode("utf-8"))
+        fr_count = sum(
+            1
+            for c in (body.get("contents") or [])
+            for part in (c.get("parts") or [])
+            if "functionResponse" in part
+        )
+        if fr_count == 0:
+            turn_1_attempts += 1
+            if turn_1_attempts == 1:
+                return httpx2.Response(
+                    503,
+                    json=_gemini_error_json(503, "High demand", "UNAVAILABLE"),
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "id": "fc_menu_once",
+                                            "name": "get_menu",
+                                            "args": {"restaurant_id": 2},
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        if fr_count == 1:
+            turn_2_attempts += 1
+            return httpx2.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "id": "fc_add_once",
+                                            "name": "add_to_cart",
+                                            "args": {"menu_item_id": target_item_id, "quantity": 1},
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        turn_3_attempts += 1
+        return httpx2.Response(
+            503,
+            json=_gemini_error_json(503, "High demand on followup", "UNAVAILABLE"),
+        )
+
+    mock_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GeminiLLMProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        timeout=30.0,
+        retry_options=build_gemini_retry_options(initial_delay=0.0, max_delay=0.0, jitter=0.0),
+        httpx_async_client=mock_client,
+    )
+
+    async with open_wired_chat_client(
+        test_db_engine,
+        db_session,
+        llm_factory=lambda _s: provider,
+    ) as (api_client, _store):
+        uid, headers = await mint_auth_headers(api_client)
+        menu = (await api_client.get("/api/restaurants/2/menu", headers=headers)).json()
+        dosa = next(i for i in menu if i["name"] == "Mysore Masala Dosa")
+        target_item_id = dosa["id"]
+
+        resp = await api_client.post(
+            "/api/chat",
+            json={"message": "Show Dosa Darbar menu and add 1 Mysore Masala Dosa to my cart"},
+            headers=headers,
+        )
+        assert resp.status_code == 503
+        # Turn 1 recovered from 503->200 (get_menu once); turn 2 emitted add_to_cart once; turn 3 exhausted 7 attempts
+        assert turn_1_attempts == 2
+        assert turn_2_attempts == 1
+        assert turn_3_attempts == 7
+
+        # Real DB cart proves add_to_cart executed strictly ONCE (quantity == 1, not replayed!)
+        with Session(test_db_engine) as verify_s:
+            items = list(verify_s.scalars(select(CartItem)).all())
+            assert len(items) == 1
+            assert items[0].menu_item_id == target_item_id
+            assert items[0].quantity == 1

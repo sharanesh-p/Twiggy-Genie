@@ -29,6 +29,33 @@ _PLACEHOLDER_VALUES = {
     "replace_me",
 }
 
+GEMINI_RETRY_ATTEMPTS = 7
+GEMINI_RETRY_INITIAL_DELAY = 1.0
+GEMINI_RETRY_MAX_DELAY = 20.0
+GEMINI_RETRY_EXP_BASE = 2.0
+GEMINI_RETRY_JITTER = 1.0
+GEMINI_RETRYABLE_STATUS_CODES: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
+
+
+def build_gemini_retry_options(
+    *,
+    attempts: int = GEMINI_RETRY_ATTEMPTS,
+    initial_delay: float = GEMINI_RETRY_INITIAL_DELAY,
+    max_delay: float = GEMINI_RETRY_MAX_DELAY,
+    exp_base: float = GEMINI_RETRY_EXP_BASE,
+    jitter: float = GEMINI_RETRY_JITTER,
+    http_status_codes: tuple[int, ...] = GEMINI_RETRYABLE_STATUS_CODES,
+) -> genai_types.HttpRetryOptions:
+    """Build bounded native google-genai retry options for transient HTTP errors."""
+    return genai_types.HttpRetryOptions(
+        attempts=attempts,
+        initial_delay=initial_delay,
+        max_delay=max_delay,
+        exp_base=exp_base,
+        jitter=jitter,
+        http_status_codes=list(http_status_codes),
+    )
+
 
 @dataclass(frozen=True)
 class LLMToolCall:
@@ -224,12 +251,21 @@ class GeminiLLMProvider(BaseLLMProvider):
         model: str,
         temperature: float = 0.2,
         timeout: float = 30.0,
+        retry_options: genai_types.HttpRetryOptions | None = None,
+        httpx_async_client: Any = None,
     ) -> None:
         self.provider_name = "gemini"
         self.model_name = model
         self.temperature = temperature
         self.timeout = timeout
-        self._client = genai.Client(api_key=api_key)
+        self.retry_options = retry_options or build_gemini_retry_options()
+        http_opts_kwargs: dict[str, Any] = {"retry_options": self.retry_options}
+        if httpx_async_client is not None:
+            http_opts_kwargs["httpx_async_client"] = httpx_async_client
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(**http_opts_kwargs),
+        )
 
     @staticmethod
     def _clone_provider_content(content: genai_types.Content) -> genai_types.Content:
@@ -357,6 +393,11 @@ class GeminiLLMProvider(BaseLLMProvider):
             if exc.code == 429:
                 raise ServiceUnavailableError(
                     "Gemini LLM provider rate limit reached. Please retry shortly."
+                ) from exc
+            if exc.code in (503, 504):
+                raise ServiceUnavailableError(
+                    "Gemini LLM provider is temporarily unavailable. Please retry shortly.",
+                    status_code=503,
                 ) from exc
             raise ServiceUnavailableError(
                 "Gemini LLM provider returned an error while generating a response.",
