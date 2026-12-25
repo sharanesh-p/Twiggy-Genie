@@ -84,9 +84,9 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 
 ## 7. Health Checks
 
-- **Backend Health:** `GET https://<backend-host>/health` -> `{"status": "ok", ...}`
-- **AI & MCP Connectivity:** `GET https://<backend-host>/api/chat/health` -> verifies LLM configuration and live MCP tool discovery (`8` tools) without exposing keys.
-- **MCP Server Health:** `GET https://<mcp-host>/health` -> `{"status": "ok", "transport": "streamable-http", ...}`
+- **Backend Health:** `GET https://twiggy-genie-backend-zmq0.onrender.com/health` -> `{"status": "ok", ...}`
+- **AI & MCP Connectivity:** `GET https://twiggy-genie-backend-zmq0.onrender.com/api/chat/health` -> verifies LLM configuration and live MCP tool discovery (`8` tools) without exposing keys.
+- **MCP Server Health:** `GET https://twiggy-genie-mcp-nk7m.onrender.com/health` -> `{"status": "ok", "transport": "streamable-http", ...}`
 
 ## 8. Common Deployment Errors
 
