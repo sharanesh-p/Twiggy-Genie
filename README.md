@@ -268,7 +268,7 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
 ### 4. Example Natural-Language Interactions
 
 1. `"Find a South Indian restaurant near Jayanagar."` -> invokes `search_restaurants`
-2. `"Show me its vegetarian menu."` -> invokes `get_restaurant_menu`
+2. `"Show me its vegetarian menu."` -> invokes `get_menu`
 3. `"Add two Mysore Masala Dosas to my cart."` -> invokes `add_to_cart`
 4. `"Place my order to 42 MG Road, Bengaluru."` -> summarizes cart and sets `requires_confirmation: true`
 5. `"Yes, confirm my order."` (or `POST /api/chat/confirm` with `confirm: true`) -> invokes `place_order` and returns the real order ID and status
