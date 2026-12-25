@@ -13,7 +13,7 @@ Twiggy Genie is deployed as three independent services backed by a persistent ma
 
 ## 2. Hosting Requirements
 
-A ready-to-use Render Blueprint is provided in [`render.yaml`](render.yaml), alongside container definitions in [`backend/Dockerfile`](backend/Dockerfile) and [`mcp_server/Dockerfile`](mcp_server/Dockerfile).
+Container definitions are provided in [`backend/Dockerfile`](backend/Dockerfile) and [`mcp_server/Dockerfile`](mcp_server/Dockerfile). The checked-in `render.yaml` is a legacy Blueprint snapshot and is **not currently authoritative for the live Render services**; its historical hostnames and configuration must be reviewed and corrected before any Blueprint sync. Do not sync it as-is.
 
 Required accounts & credentials before deploying:
 - A cloud hosting account (e.g., Render, Railway, or Google Cloud Run) supporting Python web services, static sites, and managed PostgreSQL.
@@ -31,11 +31,11 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 | `APP_DEBUG` | `false` | Must stay `false` in production |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DATABASE_URL` | Managed PostgreSQL URL | `postgres://` / `postgresql://` URLs are automatically normalized to `postgresql+psycopg://` |
-| `MCP_SERVER_URL` | `https://<mcp-host>/mcp` | Public HTTPS URL of the deployed MCP server |
-| `CORS_ORIGINS` | `https://<frontend-host>` | Comma-separated allowed HTTPS frontend origins |
+| `MCP_SERVER_URL` | `https://twiggy-genie-mcp-nk7m.onrender.com/mcp` | Public HTTPS URL of the deployed MCP server |
+| `CORS_ORIGINS` | `https://twiggy-genie-web.onrender.com` | Comma-separated allowed HTTPS frontend origins |
 | `LLM_PROVIDER` | `openai_compatible` or `gemini` | Active LLM provider implementation |
 | `LLM_API_KEY` | *(secret)* | Server-side API key; never exposed to frontend |
-| `LLM_MODEL` | `gpt-4o-mini` or `gemini-2.5-flash` | Model identifier for the chosen provider |
+| `LLM_MODEL` | `gpt-4o-mini` or `gemini-3.5-flash-lite` | Model identifier for the chosen provider |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | Required for custom OpenAI-compatible endpoints |
 | `LLM_TEMPERATURE` | `0.2` | Sampling temperature (`0.0`–`2.0`) |
 
@@ -45,12 +45,12 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 | `MCP_HOST` | `0.0.0.0` | Listen interface |
 | `PORT` / `MCP_PORT` | Injected `$PORT` (or `8001`) | `MCPSettings` reads `PORT` automatically |
 | `MCP_PATH` | `/mcp` | Streamable HTTP mount path |
-| `BACKEND_BASE_URL` | `https://<backend-host>` | HTTPS URL of the Commerce Backend |
+| `BACKEND_BASE_URL` | `https://twiggy-genie-backend-zmq0.onrender.com` | HTTPS URL of the Commerce Backend |
 
 ### Frontend (`twiggy-genie-web`)
 | Variable | Production Example | Notes |
 | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | `https://<backend-host>` | Baked into the Vite production bundle at build time; must use HTTPS |
+| `VITE_API_BASE_URL` | `https://twiggy-genie-backend-zmq0.onrender.com` | Baked into the Vite production bundle at build time; must use HTTPS |
 
 ## 4. Database Setup & Seeding
 
