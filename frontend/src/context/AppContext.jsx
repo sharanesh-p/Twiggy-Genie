@@ -53,6 +53,9 @@ export function AppProvider({ children }) {
   const [orders, setOrders] = useState([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState(null);
+  const [pendingAllergyWarning, setPendingAllergyWarning] = useState(null);
+  const [allergyBusy, setAllergyBusy] = useState(false);
+  const [allergyNotice, setAllergyNotice] = useState(null);
 
   const [health, setHealth] = useState({
     backendOnline: null,
@@ -152,10 +155,11 @@ export function AppProvider({ children }) {
 
   const loadSession = useCallback(
     async (targetSessionId) => {
-      if (!targetSessionId) return;
+      if (!targetSessionId || !getStoredAccessToken()) return;
       setChatError(null);
       try {
-        const data = await api.getChatSessionHistory(targetSessionId, userId);
+        // Omit deprecated user_id so backend derives identity strictly from JWT
+        const data = await api.getChatSessionHistory(targetSessionId);
         setSessionId(data.session_id);
         setMessages(
           (data.messages || []).map((m, idx) => ({
@@ -171,18 +175,22 @@ export function AppProvider({ children }) {
             : null
         );
       } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
-          // Prototype memory resets on backend restart — start cleanly
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          // Clear stale or cross-user session ID cleanly
           setSessionId(null);
           setMessages([]);
           setPendingConfirmation(null);
-          setChatError('Previous chat session expired after a backend restart. Starting a new session.');
+          setChatError(
+            err.status === 403
+              ? 'Previous chat session belonged to a different account. Starting a new session.'
+              : 'Previous chat session expired after a backend restart. Starting a new session.'
+          );
         } else {
           setChatError(err instanceof Error ? err.message : 'Unable to load conversation.');
         }
       }
     },
-    [setSessionId, userId]
+    [setSessionId]
   );
 
   const refreshProfile = useCallback(async () => {
@@ -218,6 +226,8 @@ export function AppProvider({ children }) {
       setCartError(null);
       setOrders([]);
       setOrdersError(null);
+      setPendingAllergyWarning(null);
+      setAllergyNotice(null);
       setRecentSessions(getStoredRecentSessions(nextUserId));
     },
     [setSessionId]
@@ -298,10 +308,13 @@ export function AppProvider({ children }) {
     refreshHealth();
     refreshCart();
     refreshOrders();
-    if (sessionId) {
+  }, [refreshHealth, refreshCart, refreshOrders]);
+
+  useEffect(() => {
+    if (authInitialized && authUser?.user_id && sessionId) {
       loadSession(sessionId);
     }
-  }, [refreshHealth, refreshCart, refreshOrders, loadSession]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [authInitialized, authUser?.user_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const startNewChat = useCallback(() => {
     setSessionId(null);
@@ -322,7 +335,6 @@ export function AppProvider({ children }) {
 
       try {
         const res = await api.sendChatMessage({
-          userId,
           message: text,
           sessionId,
           deliveryAddress: options.deliveryAddress || null,
@@ -340,9 +352,23 @@ export function AppProvider({ children }) {
           toolCalls: res.tool_calls || [],
           requiresConfirmation: Boolean(res.requires_confirmation),
           pendingOrder: res.pending_order || null,
+          pendingAllergyWarning: res.pending_allergy_warning || null,
           order: res.order || null,
         };
         setMessages((prev) => [...prev, assistantMsg]);
+
+        if (
+          res.pending_allergy_warning?.requires_allergy_acknowledgement &&
+          res.pending_allergy_warning?.acknowledgement_token
+        ) {
+          setPendingAllergyWarning({
+            ...res.pending_allergy_warning,
+            action: 'add',
+            source: 'chat',
+            menuItemId: res.pending_allergy_warning.menu_item_id,
+            quantity: res.pending_allergy_warning.quantity,
+          });
+        }
 
         if (res.requires_confirmation && res.pending_order) {
           setPendingConfirmation({
@@ -392,7 +418,6 @@ export function AppProvider({ children }) {
       try {
         const res = await api.confirmPendingOrder({
           sessionId: targetSessionId,
-          userId,
           confirm,
           deliveryAddress: deliveryAddress || null,
         });
@@ -430,20 +455,35 @@ export function AppProvider({ children }) {
         setIsConfirmingOrder(false);
       }
     },
-    [isConfirmingOrder, pendingConfirmation, refreshCart, refreshOrders, sessionId, userId]
+    [isConfirmingOrder, pendingConfirmation, refreshCart, refreshOrders, sessionId]
   );
 
   const addItemDirectly = useCallback(
-    async (menuItemId, quantity = 1) => {
+    async (menuItemId, quantity = 1, allergyAcknowledgementToken = null) => {
       setCartError(null);
       try {
-        const updatedCart = await api.addToCart({ menuItemId, quantity });
+        const updatedCart = await api.addToCart({
+          menuItemId,
+          quantity,
+          allergyAcknowledgementToken,
+        });
         setCart(updatedCart);
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
       } catch (err) {
         const status = err instanceof ApiError ? err.status : 0;
         const message = err instanceof Error ? err.message : 'Could not add item to cart.';
+        const data = err instanceof ApiError ? err.data : null;
+        if (status === 409 && data?.requires_allergy_acknowledgement && data?.acknowledgement_token) {
+          setPendingAllergyWarning({
+            ...data,
+            message,
+            action: 'add',
+            menuItemId,
+            quantity,
+          });
+          return { ok: false, error: message, status, requiresAllergyAcknowledgement: true };
+        }
         if (status === 401) {
           setStoredAccessToken(null);
           setAuthUser(null);
@@ -456,15 +496,31 @@ export function AppProvider({ children }) {
   );
 
   const updateCartQuantity = useCallback(
-    async (cartItemId, quantity) => {
+    async (cartItemId, quantity, allergyAcknowledgementToken = null) => {
       setCartError(null);
       try {
-        const updatedCart = await api.updateCartItem({ cartItemId, quantity });
+        const updatedCart = await api.updateCartItem({
+          cartItemId,
+          quantity,
+          allergyAcknowledgementToken,
+        });
         setCart(updatedCart);
         setPendingConfirmation(null);
         return { ok: true, cart: updatedCart };
       } catch (err) {
+        const status = err instanceof ApiError ? err.status : 0;
         const message = err instanceof Error ? err.message : 'Could not update cart item.';
+        const data = err instanceof ApiError ? err.data : null;
+        if (status === 409 && data?.requires_allergy_acknowledgement && data?.acknowledgement_token) {
+          setPendingAllergyWarning({
+            ...data,
+            message,
+            action: 'update',
+            cartItemId,
+            quantity,
+          });
+          return { ok: false, error: message, status, requiresAllergyAcknowledgement: true };
+        }
         setCartError(message);
         return { ok: false, error: message };
       }
@@ -509,7 +565,17 @@ export function AppProvider({ children }) {
       const preview = await api.previewOrder({ deliveryAddress });
       return { ok: true, preview };
     } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
       const message = err instanceof Error ? err.message : 'Could not preview order.';
+      const data = err instanceof ApiError ? err.data : null;
+      if (status === 409 && data?.requires_allergy_acknowledgement && data?.acknowledgement_token) {
+        setPendingAllergyWarning({
+          ...data,
+          message,
+          action: 'checkout',
+        });
+        return { ok: false, error: message, requiresAllergyAcknowledgement: true };
+      }
       setCartError(message);
       return { ok: false, error: message };
     }
@@ -541,13 +607,111 @@ export function AppProvider({ children }) {
         await refreshOrders();
         return { ok: true, order };
       } catch (err) {
+        const status = err instanceof ApiError ? err.status : 0;
         const message = err instanceof Error ? err.message : 'Could not place order.';
+        const data = err instanceof ApiError ? err.data : null;
+        if (status === 409 && data?.requires_allergy_acknowledgement && data?.acknowledgement_token) {
+          setPendingAllergyWarning({
+            ...data,
+            message,
+            action: 'checkout',
+          });
+          return { ok: false, error: message, requiresAllergyAcknowledgement: true };
+        }
         setCartError(message);
         return { ok: false, error: message };
       }
     },
     [refreshCart, refreshOrders]
   );
+
+  const acknowledgeAllergyWarning = useCallback(async () => {
+    const warning = pendingAllergyWarning;
+    if (!warning?.acknowledgement_token || allergyBusy) return { ok: false };
+    setAllergyBusy(true);
+    setCartError(null);
+    try {
+      await api.confirmAllergyAcknowledgement(warning.acknowledgement_token);
+      setPendingAllergyWarning(null);
+      setAllergyNotice({
+        type: 'success',
+        action: warning.action,
+        itemName: warning.item_name || 'the dish',
+        text:
+          warning.action === 'checkout'
+            ? `Explicit acknowledgement recorded for '${warning.item_name || 'the dish'}' (for someone who is not allergic). Click Review Order / Confirm to continue checkout.`
+            : `Explicit acknowledgement recorded for '${warning.item_name || 'the dish'}' (for someone who is not allergic).`,
+      });
+      if (warning.action === 'add') {
+        const addResult = await addItemDirectly(
+          warning.menuItemId,
+          warning.quantity,
+          warning.acknowledgement_token
+        );
+        if (warning.source === 'chat') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMsgId(),
+              role: 'assistant',
+              content: addResult.ok
+                ? `Added ${warning.item_name || 'the item'} (qty ${warning.quantity}) to your cart after your explicit acknowledgement that it is for someone else.`
+                : addResult.error || 'Could not add the acknowledged item to your cart.',
+              toolCalls: [],
+            },
+          ]);
+        }
+        return addResult;
+      }
+      if (warning.action === 'update') {
+        return await updateCartQuantity(
+          warning.cartItemId,
+          warning.quantity,
+          warning.acknowledgement_token
+        );
+      }
+      return { ok: true, acknowledged: true };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not record allergy acknowledgement.';
+      setCartError(message);
+      setPendingAllergyWarning(null);
+      return { ok: false, error: message };
+    } finally {
+      setAllergyBusy(false);
+    }
+  }, [addItemDirectly, allergyBusy, pendingAllergyWarning, updateCartQuantity]);
+
+  const declineAllergyWarning = useCallback(async () => {
+    const warning = pendingAllergyWarning;
+    setPendingAllergyWarning(null);
+    if (!warning) return { ok: true };
+    const existingCartItemId = warning.cart_item_id ?? warning.cartItemId ?? null;
+    let res = { ok: true };
+    if (existingCartItemId && (warning.action === 'update' || warning.action === 'checkout')) {
+      res = await removeCartItem(existingCartItemId);
+    }
+    setAllergyNotice({
+      type: 'info',
+      action: warning.action,
+      itemName: warning.item_name || 'the item',
+      text: existingCartItemId && (warning.action === 'update' || warning.action === 'checkout')
+        ? `Removed '${warning.item_name || 'the conflicting item'}' from your cart.`
+        : `Cancelled — '${warning.item_name || 'the conflicting item'}' was not added to your cart.`,
+    });
+    if (warning.source === 'chat') {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeMsgId(),
+          role: 'assistant',
+          content: `Cancelled — ${warning.item_name || 'the conflicting item'} was not added to your cart.`,
+          toolCalls: [],
+        },
+      ]);
+    }
+    return res;
+  }, [pendingAllergyWarning, removeCartItem]);
 
   const cancelOrder = useCallback(async (orderId) => {
     setOrdersError(null);
@@ -607,6 +771,12 @@ export function AppProvider({ children }) {
         confirmHighValuePreview,
         placeOrderFromPreview,
         cancelOrder,
+        pendingAllergyWarning,
+        allergyBusy,
+        allergyNotice,
+        setAllergyNotice,
+        acknowledgeAllergyWarning,
+        declineAllergyWarning,
       }}
     >
       {children}

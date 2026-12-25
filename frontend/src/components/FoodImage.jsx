@@ -1,9 +1,25 @@
 import React, { useState } from 'react';
 import { GenieLogoIcon } from './Icons';
 
+export function isSafeImageSrc(src) {
+  if (typeof src !== 'string') return false;
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  // Allow app-relative static paths like /images/... (reject protocol-relative //...)
+  if (/^\/(?!\/)[^\s"'<>]+$/.test(trimmed)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Lazy-loaded restaurant or dish image with graceful warm placeholder fallback.
- * Never displays broken-image icons when image_url is missing or fails to load.
+ * Never displays broken-image icons when image_url is missing, invalid, or fails to load.
  */
 export function FoodImage({
   src,
@@ -14,7 +30,8 @@ export function FoodImage({
   style,
 }) {
   const [failedSrc, setFailedSrc] = useState(null);
-  const showImage = Boolean(src) && failedSrc !== src;
+  const safeSrc = isSafeImageSrc(src) ? src.trim() : null;
+  const showImage = Boolean(safeSrc) && failedSrc !== safeSrc;
 
   if (!showImage) {
     return (
@@ -34,13 +51,13 @@ export function FoodImage({
 
   return (
     <img
-      src={src}
+      src={safeSrc}
       alt={alt}
       loading="lazy"
       decoding="async"
       className={`food-image ${variant} ${className}`.trim()}
       style={style}
-      onError={() => setFailedSrc(src)}
+      onError={() => setFailedSrc(safeSrc)}
     />
   );
 }

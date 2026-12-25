@@ -77,6 +77,15 @@ export function CartPanel({
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
                       Unit price: {formatINR(item.unit_price)}
                     </div>
+                    {Array.isArray(item.allergens) && item.allergens.length > 0 ? (
+                      <div style={{ fontSize: '0.72rem', color: 'var(--warning)' }}>
+                        Allergens: {item.allergens.join(', ')}
+                      </div>
+                    ) : item.allergens_verified === false ? (
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                        Allergen info: unverified / unavailable
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 

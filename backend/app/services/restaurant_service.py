@@ -537,7 +537,11 @@ def list_restaurants_with_meta(
                 "price_band": r.price_band,
                 "delivery_time": r.delivery_time,
                 "is_available": r.is_available,
-                "image_url": resolve_restaurant_image_url(r.dataset_id, r.image_url),
+                "image_url": resolve_restaurant_image_url(
+                    r.dataset_id,
+                    r.image_url,
+                    cuisine=r.cuisine_type or r.cuisine,
+                ),
                 **eta_dict,
             }
         )
@@ -918,7 +922,11 @@ def serialize_restaurant_dict(
         "price_band": r.price_band,
         "delivery_time": r.delivery_time,
         "is_available": r.is_available,
-        "image_url": resolve_restaurant_image_url(r.dataset_id, r.image_url),
+        "image_url": resolve_restaurant_image_url(
+                    r.dataset_id,
+                    r.image_url,
+                    cuisine=r.cuisine_type or r.cuisine,
+                ),
         **(eta_dict or {}),
     }
 
@@ -936,6 +944,7 @@ def serialize_menu_item_dict(item: MenuItem) -> dict:
         "jain_friendly": item.jain_friendly,
         "spice_level": item.spice_level,
         "allergens": list(item.allergens or []),
+        "allergens_verified": bool(getattr(item, "allergens_verified", False)),
         "price": float(item.price),
         "prep_minutes": item.prep_minutes,
         "rating": item.rating,

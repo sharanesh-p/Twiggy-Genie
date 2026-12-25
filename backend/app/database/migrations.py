@@ -624,6 +624,50 @@ def _apply_008_menu_item_allergen_verification(engine: Engine) -> None:
                 )
 
 
+def _apply_009_allergy_acknowledgements(engine: Engine) -> None:
+    """Create allergy_acknowledgements table portably for SQLite and PostgreSQL."""
+    is_pg = engine.dialect.name == "postgresql"
+    id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    ts_col = "TIMESTAMPTZ" if is_pg else "DATETIME"
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"CREATE TABLE IF NOT EXISTS allergy_acknowledgements ("
+                f"id {id_col}, "
+                "token VARCHAR(100) NOT NULL UNIQUE, "
+                "user_id VARCHAR(100) NOT NULL, "
+                "menu_item_id INTEGER NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE, "
+                "quantity INTEGER NOT NULL CHECK (quantity > 0), "
+                "matched_allergens JSON NOT NULL, "
+                "cart_fingerprint VARCHAR(64) NOT NULL, "
+                "purpose VARCHAR(32) NOT NULL DEFAULT 'cart_add', "
+                f"created_at {ts_col} NOT NULL, "
+                f"expires_at {ts_col} NOT NULL, "
+                f"acknowledged_at {ts_col}, "
+                f"used_at {ts_col}"
+                ")"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_allergy_acknowledgements_user_id "
+                "ON allergy_acknowledgements (user_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_allergy_acknowledgements_menu_item_id "
+                "ON allergy_acknowledgements (menu_item_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_allergy_acknowledgements_cart_fingerprint "
+                "ON allergy_acknowledgements (cart_fingerprint)"
+            )
+        )
+
+
 MIGRATIONS = [
     (
         MIGRATION_VERSION_001,
@@ -664,6 +708,11 @@ MIGRATIONS = [
         MIGRATION_VERSION_008,
         "Add menu_items.allergens_verified and backfill official dataset dishes",
         _apply_008_menu_item_allergen_verification,
+    ),
+    (
+        "009_allergy_acknowledgements",
+        "Create allergy_acknowledgements table for explicit profile-allergy warnings",
+        _apply_009_allergy_acknowledgements,
     ),
 ]
 

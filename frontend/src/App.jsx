@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { AllergyWarningModal } from './components/AllergyWarningModal';
 import { GenieLogoIcon, MenuHamburgerIcon } from './components/Icons';
 import { ProfileAvatarControl } from './components/ProfileAvatarControl';
 import { Sidebar } from './components/Sidebar';
@@ -65,6 +66,12 @@ function RequireOnboardedApp({ children }) {
 
 function MainAppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const {
+    pendingAllergyWarning,
+    allergyBusy,
+    acknowledgeAllergyWarning,
+    declineAllergyWarning,
+  } = useApp();
 
   return (
     <div className="app-shell">
@@ -105,6 +112,12 @@ function MainAppLayout() {
           </Routes>
         </main>
       </div>
+      <AllergyWarningModal
+        warning={pendingAllergyWarning}
+        busy={allergyBusy}
+        onConfirm={acknowledgeAllergyWarning}
+        onDecline={declineAllergyWarning}
+      />
     </div>
   );
 }

@@ -140,7 +140,18 @@ class MCPClient:
                 parsed = json.loads(content_text)
                 data = parsed if isinstance(parsed, dict) else {"result": parsed}
             except ValueError:
-                data = {"message": content_text}
+                sdk_prefix = f"Error executing tool {tool_name}:"
+                parsed_err_dict = None
+                if result.is_error and content_text.startswith(sdk_prefix):
+                    candidate = content_text[len(sdk_prefix) :].strip()
+                    if candidate.startswith("{"):
+                        try:
+                            parsed = json.loads(candidate)
+                            if isinstance(parsed, dict):
+                                parsed_err_dict = parsed
+                        except ValueError:
+                            parsed_err_dict = None
+                data = parsed_err_dict if parsed_err_dict is not None else {"message": content_text}
         else:
             data = {}
 

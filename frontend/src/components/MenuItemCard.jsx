@@ -170,11 +170,15 @@ export function MenuItemCard({
         </div>
       )}
 
-      {Array.isArray(item.allergens) && item.allergens.length > 0 && (
+      {Array.isArray(item.allergens) && item.allergens.length > 0 ? (
         <div style={{ fontSize: '0.72rem', color: 'var(--warning)' }}>
           Allergens: {item.allergens.join(', ')}
         </div>
-      )}
+      ) : item.allergens_verified === false ? (
+        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+          Allergen info: unverified / unavailable
+        </div>
+      ) : null}
 
       <div className="meta-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
         <span className={`avail-badge ${item.is_available ? 'open' : 'closed'}`}>

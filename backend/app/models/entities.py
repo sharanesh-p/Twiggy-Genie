@@ -448,3 +448,43 @@ class User(Base):
         default=utc_now,
         onupdate=utc_now,
     )
+
+
+class AllergyAcknowledgement(Base):
+    """Explicit, user-owned acknowledgement allowing a verified allergen dish for someone else."""
+
+    __tablename__ = "allergy_acknowledgements"
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="ck_allergy_ack_quantity_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    token: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    menu_item_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("menu_items.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    matched_allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    cart_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False, default="cart_add")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

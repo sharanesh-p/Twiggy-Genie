@@ -31,9 +31,15 @@ from app.schemas.cart import (
 )
 from app.services.preference_catalog import resolve_dish_image_url
 from app.services.safety_service import (
+    SafetyRejectionReason,
     TrustedSafetyContext,
     assert_dish_safe,
+    compute_cart_state_fingerprint,
+    evaluate_menu_item_safety,
+    has_valid_allergen_acknowledgement,
     load_trusted_safety_context,
+    raise_allergy_acknowledgement_required,
+    validate_confirmed_allergen_token,
 )
 
 MAX_ITEM_QUANTITY = 50
@@ -61,6 +67,7 @@ def _load_cart_by_user(db: Session, user_id: str, *, for_update: bool = False) -
             selectinload(Cart.items).selectinload(CartItem.menu_item),
         )
         .where(Cart.user_id == user_id)
+        .execution_options(populate_existing=True)
     )
     if for_update and _is_postgresql(db):
         stmt = stmt.with_for_update()
@@ -98,6 +105,8 @@ def _build_cart_response(cart: Cart | None, user_id: str) -> CartResponse:
                 quantity=item.quantity,
                 unit_price=float(unit_price_dec),
                 subtotal=float(subtotal_dec),
+                allergens=list(item.menu_item.allergens or []),
+                allergens_verified=bool(getattr(item.menu_item, "allergens_verified", False)),
                 image_url=resolve_dish_image_url(
                     item.menu_item.dataset_id,
                     item.menu_item.name,
@@ -198,23 +207,46 @@ def add_item_to_cart(
         if not menu_item.is_available:
             raise ConflictError(f"Menu item '{menu_item.name}' is currently unavailable.")
 
-        assert_dish_safe(trusted_context, menu_item)
+        safety_decision = evaluate_menu_item_safety(trusted_context, menu_item)
+        if not safety_decision.safe and safety_decision.reason != SafetyRejectionReason.ALLERGEN_MATCH:
+            assert_dish_safe(trusted_context, menu_item)
 
         authoritative_price = float(_to_money(menu_item.price))
 
         try:
             cart = _load_cart_by_user(db, effective_user_id, for_update=True)
-            if cart is None:
-                cart = Cart(user_id=effective_user_id, restaurant_id=menu_item.restaurant_id)
-                db.add(cart)
-                db.flush()
-            else:
+            current_cart_items = (
+                [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in cart.items]
+                if cart is not None and cart.items
+                else []
+            )
+            current_fp = compute_cart_state_fingerprint(
+                cart.restaurant_id if cart is not None and cart.items else None,
+                current_cart_items,
+            )
+
+            existing_qty = 0
+            if cart is not None:
                 for existing_item in cart.items:
-                    assert_dish_safe(
-                        trusted_context,
-                        existing_item.menu_item,
-                        cart_conflict=True,
-                    )
+                    if existing_item.menu_item_id == menu_item.id:
+                        existing_qty = existing_item.quantity
+                        continue
+                    ex_decision = evaluate_menu_item_safety(trusted_context, existing_item.menu_item)
+                    if not ex_decision.safe:
+                        if ex_decision.reason == SafetyRejectionReason.ALLERGEN_MATCH and has_valid_allergen_acknowledgement(
+                            db,
+                            user_id=effective_user_id,
+                            menu_item_id=existing_item.menu_item_id,
+                            quantity=existing_item.quantity,
+                            matched_allergens=ex_decision.matched_allergens,
+                            cart_fingerprint=current_fp,
+                        ):
+                            continue
+                        assert_dish_safe(
+                            trusted_context,
+                            existing_item.menu_item,
+                            cart_conflict=True,
+                        )
                 if (
                     cart.items
                     and cart.restaurant_id is not None
@@ -224,6 +256,40 @@ def add_item_to_cart(
                         "Cart already contains items from another restaurant. "
                         "Remove existing items before adding from a different restaurant."
                     )
+
+            resulting_qty = existing_qty + payload.quantity
+            if resulting_qty > MAX_ITEM_QUANTITY:
+                raise ValidationDomainError(f"Maximum quantity per item is {MAX_ITEM_QUANTITY}.")
+
+            ack_to_consume = None
+            if not safety_decision.safe and safety_decision.reason == SafetyRejectionReason.ALLERGEN_MATCH:
+                if payload.allergy_acknowledgement_token:
+                    ack_to_consume = validate_confirmed_allergen_token(
+                        db,
+                        token=payload.allergy_acknowledgement_token,
+                        user_id=effective_user_id,
+                        menu_item_id=menu_item.id,
+                        quantity=resulting_qty,
+                        matched_allergens=safety_decision.matched_allergens,
+                        cart_fingerprint=current_fp,
+                        expected_purpose="cart_add",
+                    )
+                else:
+                    raise_allergy_acknowledgement_required(
+                        db,
+                        user_id=effective_user_id,
+                        menu_item=menu_item,
+                        quantity=resulting_qty,
+                        matched_allergens=safety_decision.matched_allergens,
+                        cart_fingerprint=current_fp,
+                        purpose="cart_add",
+                    )
+
+            if cart is None:
+                cart = Cart(user_id=effective_user_id, restaurant_id=menu_item.restaurant_id)
+                db.add(cart)
+                db.flush()
+            else:
                 cart.restaurant_id = menu_item.restaurant_id
 
             incremented = _atomic_increment_cart_item(
@@ -242,6 +308,22 @@ def add_item_to_cart(
                         unit_price=authoritative_price,
                     )
                 )
+
+            db.flush()
+            if ack_to_consume is not None:
+                from datetime import datetime, timezone
+
+                post_rows = db.execute(
+                    select(CartItem.menu_item_id, CartItem.quantity, MenuItem.price)
+                    .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
+                    .where(CartItem.cart_id == cart.id)
+                ).all()
+                post_fp = compute_cart_state_fingerprint(
+                    cart.restaurant_id if post_rows else None,
+                    [(int(mid), int(qty), price) for mid, qty, price in post_rows],
+                )
+                ack_to_consume.cart_fingerprint = post_fp
+                ack_to_consume.used_at = datetime.now(timezone.utc)
 
             db.commit()
             db.expire_all()
@@ -278,6 +360,14 @@ def update_cart_item(
         provided_context=safety_context,
     )
 
+    # Global lock order: User -> Cart -> CartItem -> AllergyAcknowledgement
+    target_cart_id = db.scalar(select(CartItem.cart_id).where(CartItem.id == cart_item_id))
+    if target_cart_id is None:
+        raise NotFoundError(f"Cart item with id {cart_item_id} was not found.")
+
+    if _is_postgresql(db):
+        db.scalar(select(Cart.id).where(Cart.id == target_cart_id).with_for_update())
+
     stmt = (
         select(CartItem)
         .options(
@@ -287,6 +377,7 @@ def update_cart_item(
             selectinload(CartItem.menu_item).selectinload(MenuItem.restaurant),
         )
         .where(CartItem.id == cart_item_id)
+        .execution_options(populate_existing=True)
     )
     if _is_postgresql(db):
         stmt = stmt.with_for_update()
@@ -303,14 +394,58 @@ def update_cart_item(
     if not cart_item.menu_item.is_available:
         raise ConflictError(f"Menu item '{cart_item.menu_item.name}' is currently unavailable.")
 
-    assert_dish_safe(trusted_context, cart_item.menu_item)
+    current_fp = compute_cart_state_fingerprint(
+        cart_item.cart.restaurant_id,
+        [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in cart_item.cart.items],
+    )
+
+    safety_decision = evaluate_menu_item_safety(trusted_context, cart_item.menu_item)
+    ack_to_consume = None
+    if not safety_decision.safe:
+        if safety_decision.reason == SafetyRejectionReason.ALLERGEN_MATCH:
+            if payload.allergy_acknowledgement_token:
+                ack_to_consume = validate_confirmed_allergen_token(
+                    db,
+                    token=payload.allergy_acknowledgement_token,
+                    user_id=effective_user_id,
+                    menu_item_id=cart_item.menu_item_id,
+                    quantity=payload.quantity,
+                    matched_allergens=safety_decision.matched_allergens,
+                    cart_fingerprint=current_fp,
+                    expected_purpose="cart_update",
+                )
+            else:
+                raise_allergy_acknowledgement_required(
+                    db,
+                    user_id=effective_user_id,
+                    menu_item=cart_item.menu_item,
+                    quantity=payload.quantity,
+                    matched_allergens=safety_decision.matched_allergens,
+                    cart_fingerprint=current_fp,
+                    purpose="cart_update",
+                    cart_item_id=cart_item.id,
+                )
+        else:
+            assert_dish_safe(trusted_context, cart_item.menu_item)
+
     for sibling_item in cart_item.cart.items:
         if sibling_item.id != cart_item.id:
-            assert_dish_safe(
-                trusted_context,
-                sibling_item.menu_item,
-                cart_conflict=True,
-            )
+            sib_decision = evaluate_menu_item_safety(trusted_context, sibling_item.menu_item)
+            if not sib_decision.safe:
+                if sib_decision.reason == SafetyRejectionReason.ALLERGEN_MATCH and has_valid_allergen_acknowledgement(
+                    db,
+                    user_id=effective_user_id,
+                    menu_item_id=sibling_item.menu_item_id,
+                    quantity=sibling_item.quantity,
+                    matched_allergens=sib_decision.matched_allergens,
+                    cart_fingerprint=current_fp,
+                ):
+                    continue
+                assert_dish_safe(
+                    trusted_context,
+                    sibling_item.menu_item,
+                    cart_conflict=True,
+                )
 
     db.execute(
         update(CartItem)
@@ -320,6 +455,21 @@ def update_cart_item(
             unit_price=float(_to_money(cart_item.menu_item.price)),
         )
     )
+    db.flush()
+    if ack_to_consume is not None:
+        from datetime import datetime, timezone
+
+        post_rows = db.execute(
+            select(CartItem.menu_item_id, CartItem.quantity, MenuItem.price)
+            .join(MenuItem, CartItem.menu_item_id == MenuItem.id)
+            .where(CartItem.cart_id == cart_item.cart_id)
+        ).all()
+        post_fp = compute_cart_state_fingerprint(
+            cart_item.cart.restaurant_id if post_rows else None,
+            [(int(mid), int(qty), price) for mid, qty, price in post_rows],
+        )
+        ack_to_consume.cart_fingerprint = post_fp
+        ack_to_consume.used_at = datetime.now(timezone.utc)
     db.commit()
     db.expire_all()
 
@@ -330,10 +480,19 @@ def update_cart_item(
 def remove_cart_item(db: Session, cart_item_id: int, user_id: str) -> CartResponse:
     """Remove an item from the authenticated user's cart and clear restaurant lock if empty."""
     cleaned_user_id = user_id.strip()
+    target_cart_id = db.scalar(select(CartItem.cart_id).where(CartItem.id == cart_item_id))
+    if target_cart_id is None:
+        raise NotFoundError(f"Cart item with id {cart_item_id} was not found.")
+
+    # Serialize parent cart mutation before deleting item (matches global lock order)
+    if _is_postgresql(db):
+        db.scalar(select(Cart.id).where(Cart.id == target_cart_id).with_for_update())
+
     cart_item = db.scalar(
         select(CartItem)
         .options(selectinload(CartItem.cart))
         .where(CartItem.id == cart_item_id)
+        .execution_options(populate_existing=True)
     )
     if cart_item is None:
         raise NotFoundError(f"Cart item with id {cart_item_id} was not found.")

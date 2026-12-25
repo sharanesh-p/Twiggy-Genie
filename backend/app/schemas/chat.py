@@ -95,6 +95,22 @@ class PendingOrderSummary(BaseModel):
     delivery_address: str | None = None
 
 
+class PendingAllergyWarning(BaseModel):
+    """Backend-owned allergy warning awaiting explicit user confirmation in the UI."""
+
+    code: str = "allergy_acknowledgement_required"
+    requires_allergy_acknowledgement: bool = True
+    acknowledgement_token: str
+    menu_item_id: int
+    item_name: str
+    quantity: int
+    matched_allergens: list[str] = []
+    allergens_verified: bool = True
+    purpose: str = "cart_add"
+    message: str
+    expires_at: str | None = None
+
+
 class ChatResponse(BaseModel):
     """Response returned by the conversational AI endpoint."""
 
@@ -104,6 +120,7 @@ class ChatResponse(BaseModel):
     tool_calls: list[ToolExecutionRecord] = []
     requires_confirmation: bool = False
     pending_order: PendingOrderSummary | None = None
+    pending_allergy_warning: PendingAllergyWarning | None = None
     order: dict[str, Any] | None = None
 
 

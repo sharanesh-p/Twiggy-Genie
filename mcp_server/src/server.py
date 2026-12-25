@@ -1,5 +1,6 @@
 """Twiggy MCP Server exposing the 8 canonical authenticated ordering tools over Streamable HTTP."""
 
+import json
 import logging
 from typing import Annotated, Any
 
@@ -56,6 +57,7 @@ def _format_restaurant_summary(restaurant: dict[str, Any]) -> dict[str, Any]:
         "delivery_time": restaurant["delivery_time"],
         "is_open": restaurant.get("is_open", restaurant["is_available"]),
         "is_available": restaurant["is_available"],
+        "image_url": restaurant.get("image_url"),
     }
 
 
@@ -71,9 +73,11 @@ def _format_menu_item(item: dict[str, Any]) -> dict[str, Any]:
         "jain_friendly": item.get("jain_friendly"),
         "spice_level": item.get("spice_level"),
         "allergens": item.get("allergens") or [],
+        "allergens_verified": bool(item.get("allergens_verified", False)),
         "prep_minutes": item.get("prep_minutes"),
         "rating": item.get("rating"),
         "is_available": item["is_available"],
+        "image_url": item.get("image_url"),
     }
 
 
@@ -170,6 +174,7 @@ def create_mcp_server(
                                 "restaurant_rating": rest["rating"],
                                 "restaurant_delivery_time": rest["delivery_time"],
                                 "restaurant_location": rest["location"],
+                                "restaurant_image_url": rest.get("image_url"),
                                 **_format_menu_item(item),
                             }
                         )
@@ -289,6 +294,30 @@ def create_mcp_server(
                 auth_token=token,
             )
         except BackendClientError as exc:
+            if (
+                exc.status_code == 409
+                and isinstance(exc.payload, dict)
+                and exc.payload.get("code") == "allergy_acknowledgement_required"
+                and exc.payload.get("requires_allergy_acknowledgement") is True
+            ):
+                # Forward token-free structured correlation metadata so orchestrator binds
+                # strictly to the exact item/quantity/allergens without exposing aa_ tokens.
+                raise ToolError(
+                    json.dumps(
+                        {
+                            "error": exc.message,
+                            "code": "allergy_acknowledgement_required",
+                            "requires_allergy_acknowledgement": True,
+                            "status_code": 409,
+                            "menu_item_id": exc.payload.get("menu_item_id"),
+                            "item_name": exc.payload.get("item_name"),
+                            "quantity": exc.payload.get("quantity"),
+                            "matched_allergens": exc.payload.get("matched_allergens") or [],
+                            "purpose": exc.payload.get("purpose"),
+                            "expires_at": exc.payload.get("expires_at"),
+                        }
+                    )
+                ) from exc
             raise ToolError(exc.message) from exc
 
         return {

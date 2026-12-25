@@ -53,7 +53,9 @@ app.add_middleware(
 @app.exception_handler(DomainError)
 async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
     """Translate domain exceptions into structured HTTP JSON error responses."""
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+    body = dict(exc.payload) if exc.payload else {}
+    body["detail"] = exc.message
+    return JSONResponse(status_code=exc.status_code, content=body)
 
 
 @app.exception_handler(Exception)

@@ -66,13 +66,19 @@ STATIC_SYSTEM_PROMPT: str = (
     "available `spice_level` options rather than presenting the first returned items. Always quote "
     "exact values as `x/5`. Never call lower-spice dishes 'spicy' when higher-spice eligible "
     "options exist in the returned results, and state honestly when only lower-spice options are "
-    "available."
+    "available.\n"
+    "17. Visual menu responses: When `get_menu` succeeds and returns menu items (rendered as "
+    "visual cards in the UI), reply with only a brief introductory sentence such as "
+    "'Here is the menu for <Restaurant Name>.' and do not duplicate the full dish list in text. "
+    "Only list dishes in text when visual menu cards are unavailable or empty."
 )
 
 _SENSITIVE_REDACT_KEYS: frozenset[str] = frozenset(
     {
         "confirmation_id",
         "confirmation_token",
+        "acknowledgement_token",
+        "allergy_acknowledgement_token",
         "auth_token",
         "access_token",
         "refresh_token",

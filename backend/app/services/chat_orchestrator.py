@@ -169,6 +169,103 @@ def _merge_eta_record(
         existing["eta"] = eta_minutes
 
 
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+", re.MULTILINE)
+_TABLE_ROW_RE = re.compile(r"^\s*\|.+\|\s*$", re.MULTILINE)
+_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:-]+(?:\|[\s:-]+)+\|\s*$")
+_MENU_COMPACT_PRESERVE_RE = re.compile(
+    r"\b("
+    r"allerg(?:y|ic|en|ens)|cannot|can['’]t|couldn['’]t|sorry|unable|refus(?:e|ed|ing)|"
+    r"unsafe|conflict(?:s|ing)?|avoid|restrict(?:ed|ion|ions)|instead|alternative(?:s)?|"
+    r"safe option(?:s)?|safe alternative(?:s)?|dietary|budget|exceeds?|not safe|"
+    r"unavailable|not available|warning|acknowledge|someone else|filtered out|"
+    r"prohibited|won['’]t|shouldn['’]t|exclude(?:d|s)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def compact_menu_reply_when_cards_present(
+    reply: str,
+    executed_tools: list[ToolExecutionRecord],
+) -> str:
+    """Shorten redundant full textual menus when get_menu returned items for visual cards.
+
+    Leaves replies untouched when visual menu cards are unavailable/empty, when a mutation
+    or checkout tool executed in this turn, when prose lines communicate a refusal, allergy,
+    dietary restriction, budget constraint, warning, or safe alternative, or when the reply
+    is already brief.
+    """
+    if not reply or not executed_tools:
+        return reply
+
+    has_mutation_or_preview = any(
+        (not tc.is_error)
+        and tc.tool_name in {"add_to_cart", "preview_order", "place_order", "cancel_order"}
+        for tc in executed_tools
+    )
+    if has_mutation_or_preview:
+        return reply
+
+    prose_lines = [
+        line.strip()
+        for line in reply.splitlines()
+        if line.strip()
+        and not _BULLET_LINE_RE.match(line)
+        and not _TABLE_ROW_RE.match(line)
+        and not line.strip().lower().startswith("note:")
+    ]
+    if prose_lines and _MENU_COMPACT_PRESERVE_RE.search(" ".join(prose_lines)):
+        return reply
+
+    menu_restaurants: list[str] = []
+    seen_names: set[str] = set()
+    dish_names: list[str] = []
+
+    for tc in executed_tools:
+        if tc.is_error or tc.tool_name != "get_menu" or not isinstance(tc.result, dict):
+            continue
+        items = tc.result.get("menu_items")
+        if not isinstance(items, list) or len(items) == 0:
+            continue
+        rest = tc.result.get("restaurant") if isinstance(tc.result.get("restaurant"), dict) else {}
+        r_name = str(rest.get("name") or "").strip()
+        if r_name and r_name.lower() not in seen_names:
+            seen_names.add(r_name.lower())
+            menu_restaurants.append(r_name)
+        for item in items:
+            if isinstance(item, dict):
+                d_name = str(item.get("name") or "").strip()
+                if len(d_name) >= 3:
+                    dish_names.append(d_name)
+
+    if not menu_restaurants and not dish_names:
+        return reply
+
+    bullet_count = len(_BULLET_LINE_RE.findall(reply))
+    table_data_rows = [
+        line
+        for line in _TABLE_ROW_RE.findall(reply)
+        if not _TABLE_SEP_RE.match(line)
+    ]
+    reply_lower = reply.lower()
+    mentioned_dishes = {
+        dn.lower() for dn in dish_names if dn.lower() in reply_lower
+    }
+    # Compact only when reply duplicates a substantial dish list or table
+    if not (bullet_count >= 3 or len(table_data_rows) >= 4 or len(mentioned_dishes) >= 3):
+        return reply
+
+    if len(menu_restaurants) == 1:
+        return f"Here is the menu for {menu_restaurants[0]}."
+    if len(menu_restaurants) > 1:
+        if len(menu_restaurants) == 2:
+            joined = f"{menu_restaurants[0]} and {menu_restaurants[1]}"
+        else:
+            joined = ", ".join(menu_restaurants[:-1]) + f", and {menu_restaurants[-1]}"
+        return f"Here are the menus for {joined}."
+    return "Here is the menu you requested."
+
+
 def ensure_delivery_time_disclosure(
     user_message: str,
     reply: str,
@@ -490,6 +587,33 @@ class ChatOrchestrator:
             )
             return updated.high_value_confirmation_token
 
+    def _lookup_pending_allergy_warning(
+        self,
+        *,
+        user_id: str,
+        menu_item_id: int,
+        quantity: int,
+        expected_purpose: str,
+        matched_allergens: list[str] | None,
+        created_after,
+    ) -> dict[str, Any] | None:
+        """Read exact backend-owned allergy challenge without exposing tokens to the LLM."""
+        from app.services import safety_service
+
+        session_factory = getattr(self.store, "_session_factory", None)
+        if session_factory is None:
+            return None
+        with session_factory() as db:
+            return safety_service.find_latest_pending_allergy_acknowledgement(
+                db=db,
+                user_id=user_id,
+                menu_item_id=menu_item_id,
+                quantity=quantity,
+                expected_purpose=expected_purpose,
+                matched_allergens=matched_allergens,
+                created_after=created_after,
+            )
+
     async def _issue_backend_preview(
         self,
         *,
@@ -593,9 +717,13 @@ class ChatOrchestrator:
             )
         )
 
+        from datetime import datetime, timezone
+
+        turn_started_at = datetime.now(timezone.utc)
         executed_tools: list[ToolExecutionRecord] = []
         seen_tool_calls: set[tuple[str, str]] = set()
         placed_order: dict[str, Any] | None = None
+        pending_allergy_warning: dict[str, Any] | None = None
         requires_confirmation = False
         final_reply: str | None = None
 
@@ -896,6 +1024,59 @@ class ChatOrchestrator:
                 if not mcp_result.is_error:
                     record_tool_provenance(auth_ctx, tc.name, mcp_result.data)
 
+                if tc.name == "add_to_cart" and mcp_result.is_error:
+                    err_data = mcp_result.data if isinstance(mcp_result.data, dict) else {}
+                    req_item_id = int(tool_args["menu_item_id"])
+                    err_item_id = err_data.get("menu_item_id")
+                    err_qty = err_data.get("quantity")
+                    err_purpose = err_data.get("purpose")
+                    is_exact_allergy_409 = (
+                        err_data.get("code") == "allergy_acknowledgement_required"
+                        and err_data.get("requires_allergy_acknowledgement") is True
+                        and err_data.get("status_code") == 409
+                        and not isinstance(err_item_id, bool)
+                        and err_item_id == req_item_id
+                        and not isinstance(err_qty, bool)
+                        and isinstance(err_qty, int)
+                        and err_qty > 0
+                        and err_purpose == "cart_add"
+                    )
+                    if is_exact_allergy_409:
+                        raw_allergens = err_data.get("matched_allergens")
+                        allergens_list = (
+                            [str(a) for a in raw_allergens]
+                            if isinstance(raw_allergens, list)
+                            else None
+                        )
+                        warning = self._lookup_pending_allergy_warning(
+                            user_id=authenticated_user_id,
+                            menu_item_id=req_item_id,
+                            quantity=err_qty,
+                            expected_purpose="cart_add",
+                            matched_allergens=allergens_list,
+                            created_after=turn_started_at,
+                        )
+                        if warning is not None:
+                            pending_allergy_warning = warning
+                            llm_payload = {
+                                "error": warning["message"],
+                                "requires_user_confirmation_in_ui": True,
+                                "item_added": False,
+                                "note": (
+                                    "An allergy warning dialog has been presented to the user in the UI. "
+                                    "Do NOT claim the item was added and do NOT confirm or acknowledge on the user's behalf."
+                                ),
+                            }
+                            llm_messages.append(
+                                LLMMessage(
+                                    role="tool",
+                                    tool_call_id=tc.id,
+                                    name=tc.name,
+                                    content=serialize_tool_output_for_llm(tc.name, llm_payload),
+                                )
+                            )
+                            continue
+
                 if tc.name == "add_to_cart" and not mcp_result.is_error:
                     mark_add_to_cart_executed(
                         auth_ctx,
@@ -952,6 +1133,10 @@ class ChatOrchestrator:
                 "Please review your current cart or rephrase your next step."
             )
 
+        final_reply = compact_menu_reply_when_cards_present(
+            final_reply,
+            executed_tools,
+        )
         final_reply = ensure_delivery_time_disclosure(
             request.message,
             final_reply,
@@ -961,9 +1146,16 @@ class ChatOrchestrator:
         self.store.append_message(session, "user", request.message)
         self.store.append_message(session, "assistant", final_reply)
 
+        from app.schemas.chat import PendingAllergyWarning
+
         pending_summary = (
             build_pending_order_summary(session.pending_confirmation)
             if session.pending_confirmation is not None
+            else None
+        )
+        allergy_warning_model = (
+            PendingAllergyWarning(**pending_allergy_warning)
+            if pending_allergy_warning is not None
             else None
         )
         return ChatResponse(
@@ -973,6 +1165,7 @@ class ChatOrchestrator:
             tool_calls=executed_tools,
             requires_confirmation=requires_confirmation or (session.pending_confirmation is not None),
             pending_order=pending_summary,
+            pending_allergy_warning=allergy_warning_model,
             order=placed_order,
         )
 

@@ -11,9 +11,15 @@ logger = logging.getLogger(__name__)
 class BackendClientError(Exception):
     """Clean, user-safe error raised when the Commerce Backend rejects or fails a request."""
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         self.message = message
         self.status_code = status_code
+        self.payload = payload
         super().__init__(message)
 
 
@@ -83,8 +89,12 @@ class TwiggyBackendClient:
                 ) from exc
 
         if 400 <= response.status_code < 500:
-            detail = self._extract_error_detail(response)
-            raise BackendClientError(detail, status_code=response.status_code)
+            detail, payload = self._extract_error_detail_and_payload(response)
+            raise BackendClientError(
+                detail,
+                status_code=response.status_code,
+                payload=payload,
+            )
 
         logger.error("Backend server error %s for %s %s", response.status_code, method, path)
         raise BackendClientError(
@@ -93,24 +103,32 @@ class TwiggyBackendClient:
         )
 
     @staticmethod
-    def _extract_error_detail(response: httpx.Response) -> str:
+    def _extract_error_detail_and_payload(
+        response: httpx.Response,
+    ) -> tuple[str, dict[str, Any] | None]:
         try:
             payload = response.json()
         except ValueError:
-            return f"Request rejected by commerce backend (HTTP {response.status_code})."
+            return f"Request rejected by commerce backend (HTTP {response.status_code}).", None
 
         if not isinstance(payload, dict):
-            return f"Request rejected by commerce backend (HTTP {response.status_code})."
+            return f"Request rejected by commerce backend (HTTP {response.status_code}).", None
 
         detail = payload.get("detail")
         if isinstance(detail, str) and detail.strip():
-            return detail.strip()
+            return detail.strip(), payload
         if isinstance(detail, list) and detail:
             first = detail[0]
             if isinstance(first, dict) and "msg" in first:
                 loc = ".".join(str(part) for part in first.get("loc", []))
-                return f"Validation error ({loc}): {first['msg']}" if loc else str(first["msg"])
-        return f"Request rejected by commerce backend (HTTP {response.status_code})."
+                msg = f"Validation error ({loc}): {first['msg']}" if loc else str(first["msg"])
+                return msg, payload
+        return f"Request rejected by commerce backend (HTTP {response.status_code}).", payload
+
+    @classmethod
+    def _extract_error_detail(cls, response: httpx.Response) -> str:
+        detail, _payload = cls._extract_error_detail_and_payload(response)
+        return detail
 
     # Discovery endpoints (optionally authenticated via request-scoped Bearer header)
 

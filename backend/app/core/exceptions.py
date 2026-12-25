@@ -1,12 +1,20 @@
 """Domain exceptions and HTTP status mapping for the commerce backend."""
 
+from typing import Any
+
 
 class DomainError(Exception):
     """Base exception for business rule and resource errors."""
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         self.message = message
         self.status_code = status_code
+        self.payload = payload
         super().__init__(message)
 
 
@@ -20,8 +28,12 @@ class NotFoundError(DomainError):
 class ConflictError(DomainError):
     """Raised when an operation violates state rules (e.g., cross-restaurant cart)."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, status_code=409)
+    def __init__(
+        self,
+        message: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=409, payload=payload)
 
 
 class ForbiddenError(DomainError):

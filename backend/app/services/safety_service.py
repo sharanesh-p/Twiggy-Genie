@@ -706,3 +706,418 @@ def assert_dish_safe(
     raise ConflictError(
         decision.message or "Dish does not satisfy your dietary or allergen restrictions."
     )
+
+
+# ---------------------------------------------------------------------------
+# Profile-based allergy warning & explicit acknowledgement (bound to DB state)
+# ---------------------------------------------------------------------------
+
+ALLERGY_ACK_TTL_MINUTES = 15
+VALID_ALLERGY_ACK_PURPOSES: frozenset[str] = frozenset({"cart_add", "cart_update", "checkout"})
+
+_ALLERGEN_DISPLAY_LABELS: dict[str, str] = {
+    "dairy": "dairy",
+    "egg": "eggs",
+    "gluten": "gluten",
+    "peanut": "peanuts",
+    "shellfish": "shellfish",
+    "soy": "soy",
+    "tree_nut": "tree nuts",
+}
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt):
+    from datetime import timezone
+
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_allergy_warning_message(
+    matched_allergens: Sequence[str],
+    item_name: str | None = None,
+) -> str:
+    """Format clear account-holder allergy warning naming dish, allergens, and non-safe disclaimer."""
+    labels = [
+        _ALLERGEN_DISPLAY_LABELS.get(str(a).strip().lower(), str(a).strip().lower())
+        for a in sorted({str(x).strip().lower() for x in matched_allergens if str(x).strip()})
+    ]
+    if not labels:
+        joined = "an excluded allergen"
+    elif len(labels) == 1:
+        joined = labels[0]
+    elif len(labels) == 2:
+        joined = f"{labels[0]} and {labels[1]}"
+    else:
+        joined = ", ".join(labels[:-1]) + f", and {labels[-1]}"
+    cleaned_name = (item_name or "").strip()
+    dish_ref = f"'{cleaned_name}'" if cleaned_name else "This dish"
+    return (
+        f"You have declared an allergy to {joined}. "
+        f"{dish_ref} contains {joined}. "
+        "Are you ordering this for someone else who is not allergic? "
+        "This acknowledgement does not make the dish safe for you."
+    )
+
+
+def compute_cart_state_fingerprint(
+    restaurant_id: int | None,
+    items: Sequence[tuple[int, int, Decimal | float | int | str]],
+) -> str:
+    """Compute canonical SHA-256 fingerprint for (restaurant_id, sorted(menu_item_id, qty, unit_price))."""
+    import hashlib
+    import json
+
+    normalized = sorted(
+        [
+            {
+                "menu_item_id": int(mid),
+                "quantity": int(qty),
+                "unit_price": str(to_money_decimal(price)),
+            }
+            for mid, qty, price in items
+        ],
+        key=lambda row: row["menu_item_id"],
+    )
+    payload = {"restaurant_id": restaurant_id, "items": normalized}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _canonical_sorted_allergens(values: Sequence[str]) -> list[str]:
+    return sorted({str(a).strip().lower() for a in values if str(a).strip()})
+
+
+def has_valid_allergen_acknowledgement(
+    db: Session,
+    *,
+    user_id: str,
+    menu_item_id: int,
+    quantity: int,
+    matched_allergens: Sequence[str],
+    cart_fingerprint: str,
+    now=None,
+) -> bool:
+    """Return True iff an explicit, user-confirmed, unexpired ack matches exact live state."""
+    from app.models.entities import AllergyAcknowledgement
+
+    current_time = _ensure_utc(now or _utc_now())
+    expected = _canonical_sorted_allergens(matched_allergens)
+    rows = db.scalars(
+        select(AllergyAcknowledgement)
+        .where(
+            AllergyAcknowledgement.user_id == user_id,
+            AllergyAcknowledgement.menu_item_id == menu_item_id,
+            AllergyAcknowledgement.quantity == quantity,
+            AllergyAcknowledgement.cart_fingerprint == cart_fingerprint,
+            AllergyAcknowledgement.acknowledged_at.is_not(None),
+        )
+        .execution_options(populate_existing=True)
+    ).all()
+    for ack in rows:
+        if current_time > _ensure_utc(ack.expires_at):
+            continue
+        if _canonical_sorted_allergens(ack.matched_allergens or []) == expected:
+            return True
+    return False
+
+
+def validate_confirmed_allergen_token(
+    db: Session,
+    *,
+    token: str,
+    user_id: str,
+    menu_item_id: int,
+    quantity: int,
+    matched_allergens: Sequence[str],
+    cart_fingerprint: str,
+    expected_purpose: str,
+    now=None,
+):
+    """Validate an explicit user-confirmed single-use token before applying a cart mutation."""
+    from app.models.entities import AllergyAcknowledgement
+
+    cleaned_token = token.strip()
+    if not cleaned_token:
+        raise ConflictError("Allergy acknowledgement token is required.")
+    if expected_purpose not in VALID_ALLERGY_ACK_PURPOSES:
+        raise ValidationDomainError(f"Unsupported allergy acknowledgement purpose '{expected_purpose}'.")
+
+    current_time = _ensure_utc(now or _utc_now())
+    stmt = (
+        select(AllergyAcknowledgement)
+        .where(AllergyAcknowledgement.token == cleaned_token)
+        .execution_options(populate_existing=True)
+    )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        # Global lock order: User -> Cart -> CartItem -> AllergyAcknowledgement
+        stmt = stmt.with_for_update()
+    ack = db.scalar(stmt)
+    if ack is None:
+        raise ConflictError("Invalid allergy acknowledgement token. Please review the warning again.")
+    if ack.user_id != user_id:
+        raise ForbiddenError("This allergy acknowledgement belongs to a different user.")
+    if ack.purpose != expected_purpose:
+        raise ConflictError(
+            "This allergy acknowledgement was issued for a different action and cannot be reused here. "
+            "Please review and confirm the warning again."
+        )
+    if ack.acknowledged_at is None:
+        raise ConflictError(
+            "Explicit user acknowledgement is required before adding this dish. "
+            "Confirm the allergy warning first."
+        )
+    if ack.used_at is not None:
+        raise ConflictError(
+            "This allergy acknowledgement has already been used. Please confirm the warning again."
+        )
+    if current_time > _ensure_utc(ack.expires_at):
+        raise ConflictError(
+            "This allergy acknowledgement has expired. Please review and confirm the warning again."
+        )
+    if (
+        ack.menu_item_id != menu_item_id
+        or ack.quantity != quantity
+        or ack.cart_fingerprint != cart_fingerprint
+        or _canonical_sorted_allergens(ack.matched_allergens or [])
+        != _canonical_sorted_allergens(matched_allergens)
+    ):
+        raise ConflictError(
+            "Allergy acknowledgement is no longer valid because the dish, quantity, cart state, "
+            "or allergen details changed. Please review the warning again."
+        )
+    return ack
+
+
+def raise_allergy_acknowledgement_required(
+    db: Session,
+    *,
+    user_id: str,
+    menu_item: "MenuItem",
+    quantity: int,
+    matched_allergens: Sequence[str],
+    cart_fingerprint: str,
+    purpose: str,
+    cart_item_id: int | None = None,
+    now=None,
+) -> None:
+    """Persist an unconfirmed aa_... warning challenge and raise HTTP 409 with structured payload."""
+    from datetime import timedelta
+    import secrets
+
+    from app.models.entities import AllergyAcknowledgement
+
+    if purpose not in VALID_ALLERGY_ACK_PURPOSES:
+        raise ValidationDomainError(f"Unsupported allergy acknowledgement purpose '{purpose}'.")
+    current_time = _ensure_utc(now or _utc_now())
+    expires_at = current_time + timedelta(minutes=ALLERGY_ACK_TTL_MINUTES)
+    sorted_allergens = _canonical_sorted_allergens(matched_allergens)
+    token = f"aa_{secrets.token_urlsafe(24)}"
+    warning_msg = format_allergy_warning_message(sorted_allergens, item_name=menu_item.name)
+
+    db.add(
+        AllergyAcknowledgement(
+            token=token,
+            user_id=user_id,
+            menu_item_id=menu_item.id,
+            quantity=quantity,
+            matched_allergens=sorted_allergens,
+            cart_fingerprint=cart_fingerprint,
+            purpose=purpose,
+            created_at=current_time,
+            expires_at=expires_at,
+            acknowledged_at=None,
+            used_at=None,
+        )
+    )
+    db.commit()
+
+    payload = {
+        "code": "allergy_acknowledgement_required",
+        "requires_allergy_acknowledgement": True,
+        "acknowledgement_token": token,
+        "menu_item_id": menu_item.id,
+        "item_name": menu_item.name,
+        "quantity": quantity,
+        "matched_allergens": sorted_allergens,
+        "allergens_verified": True,
+        "purpose": purpose,
+        "expires_at": expires_at.isoformat(),
+    }
+    if cart_item_id is not None:
+        payload["cart_item_id"] = cart_item_id
+    raise ConflictError(warning_msg, payload=payload)
+
+
+def find_latest_pending_allergy_acknowledgement(
+    db: Session,
+    *,
+    user_id: str,
+    menu_item_id: int,
+    quantity: int,
+    expected_purpose: str = "cart_add",
+    matched_allergens: Sequence[str] | None = None,
+    created_after=None,
+    now=None,
+) -> dict | None:
+    """Look up the exact unconfirmed, unused, unexpired allergy challenge for an MCP operation.
+
+    Requires exact (user_id, menu_item_id, quantity, purpose) match (and matched_allergens
+    when provided) so unrelated pending challenges are never attached to another request.
+    """
+    from app.models.entities import AllergyAcknowledgement, MenuItem
+
+    cleaned_user_id = (user_id or "").strip()
+    if not cleaned_user_id or expected_purpose not in VALID_ALLERGY_ACK_PURPOSES:
+        return None
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+        return None
+    current_time = _ensure_utc(now or _utc_now())
+    stmt = (
+        select(AllergyAcknowledgement)
+        .where(
+            AllergyAcknowledgement.user_id == cleaned_user_id,
+            AllergyAcknowledgement.menu_item_id == int(menu_item_id),
+            AllergyAcknowledgement.quantity == int(quantity),
+            AllergyAcknowledgement.purpose == expected_purpose,
+            AllergyAcknowledgement.acknowledged_at.is_(None),
+            AllergyAcknowledgement.used_at.is_(None),
+        )
+        .order_by(AllergyAcknowledgement.id.desc())
+        .execution_options(populate_existing=True)
+    )
+    rows = db.scalars(stmt).all()
+    after_dt = _ensure_utc(created_after) if created_after is not None else None
+    expected_allergens = (
+        _canonical_sorted_allergens(matched_allergens)
+        if matched_allergens is not None
+        else None
+    )
+    for ack in rows:
+        created_dt = _ensure_utc(ack.created_at)
+        if after_dt is not None and created_dt < after_dt:
+            continue
+        if current_time > _ensure_utc(ack.expires_at):
+            continue
+        matched = _canonical_sorted_allergens(ack.matched_allergens or [])
+        if expected_allergens is not None and matched != expected_allergens:
+            continue
+        menu_item = db.get(MenuItem, ack.menu_item_id)
+        item_name = menu_item.name if menu_item is not None else f"Item #{ack.menu_item_id}"
+        return {
+            "code": "allergy_acknowledgement_required",
+            "requires_allergy_acknowledgement": True,
+            "acknowledgement_token": ack.token,
+            "menu_item_id": ack.menu_item_id,
+            "item_name": item_name,
+            "quantity": ack.quantity,
+            "matched_allergens": matched,
+            "allergens_verified": True,
+            "purpose": ack.purpose,
+            "message": format_allergy_warning_message(matched, item_name=item_name),
+            "expires_at": _ensure_utc(ack.expires_at).isoformat(),
+        }
+    return None
+
+
+def confirm_allergy_acknowledgement(
+    db: Session,
+    *,
+    token: str,
+    authenticated_user_id: str,
+    now=None,
+) -> dict:
+    """Record explicit account-holder confirmation after revalidating live dish, profile & cart state."""
+    from sqlalchemy.orm import selectinload
+
+    from app.core.exceptions import NotFoundError
+    from app.models.entities import AllergyAcknowledgement, Cart, CartItem, MenuItem
+
+    cleaned_user_id = (authenticated_user_id or "").strip()
+    cleaned_token = (token or "").strip()
+    if not cleaned_user_id:
+        raise UnauthorizedError("Authenticated user identity is required.")
+    if not cleaned_token:
+        raise ValidationDomainError("acknowledgement_token must not be empty.")
+
+    trusted_context = load_trusted_safety_context(db, cleaned_user_id, for_update=True)
+    current_time = _ensure_utc(now or _utc_now())
+
+    # Global lock order: User -> Cart -> CartItem -> AllergyAcknowledgement
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.scalar(select(Cart.id).where(Cart.user_id == cleaned_user_id).with_for_update())
+
+    stmt = (
+        select(AllergyAcknowledgement)
+        .where(AllergyAcknowledgement.token == cleaned_token)
+        .execution_options(populate_existing=True)
+    )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    ack = db.scalar(stmt)
+    if ack is None:
+        raise NotFoundError("Allergy acknowledgement token was not found.")
+    if ack.user_id != cleaned_user_id:
+        raise ForbiddenError("This allergy acknowledgement belongs to a different user.")
+    if ack.used_at is not None:
+        raise ConflictError("This allergy acknowledgement has already been used.")
+    if current_time > _ensure_utc(ack.expires_at):
+        raise ConflictError("This allergy acknowledgement has expired. Please review the warning again.")
+
+    menu_item = db.scalar(
+        select(MenuItem)
+        .options(selectinload(MenuItem.restaurant))
+        .where(MenuItem.id == ack.menu_item_id)
+    )
+    if menu_item is None:
+        raise NotFoundError("Menu item referenced by this acknowledgement was not found.")
+    if not menu_item.restaurant.is_open or not menu_item.restaurant.is_available or not menu_item.is_available:
+        raise ConflictError("This dish or restaurant is no longer available.")
+
+    # Re-evaluate live safety: dietary, unsupported, or unverified metadata still FAIL CLOSED!
+    decision = evaluate_menu_item_safety(trusted_context, menu_item)
+    if decision.safe:
+        raise ConflictError("This dish no longer triggers an allergen warning for your profile.")
+    if decision.reason != SafetyRejectionReason.ALLERGEN_MATCH:
+        raise ConflictError(decision.message or "This dish cannot be acknowledged due to safety restrictions.")
+
+    current_overlap = _canonical_sorted_allergens(decision.matched_allergens)
+    if current_overlap != _canonical_sorted_allergens(ack.matched_allergens or []):
+        raise ConflictError(
+            "Allergen details changed since this warning was shown. Please review the updated warning."
+        )
+
+    cart = db.scalar(
+        select(Cart)
+        .options(selectinload(Cart.items).selectinload(CartItem.menu_item))
+        .where(Cart.user_id == cleaned_user_id)
+        .execution_options(populate_existing=True)
+    )
+    live_fp = compute_cart_state_fingerprint(
+        cart.restaurant_id if cart and cart.items else None,
+        [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in (cart.items if cart else [])],
+    )
+    if live_fp != ack.cart_fingerprint:
+        raise ConflictError(
+            "Your cart changed since this allergy warning was shown. Please review the warning again."
+        )
+
+    ack.acknowledged_at = current_time
+    db.commit()
+    db.refresh(ack)
+    return {
+        "acknowledgement_token": ack.token,
+        "menu_item_id": ack.menu_item_id,
+        "item_name": menu_item.name,
+        "quantity": ack.quantity,
+        "matched_allergens": current_overlap,
+        "purpose": ack.purpose,
+        "acknowledged": True,
+        "expires_at": _ensure_utc(ack.expires_at).isoformat(),
+    }

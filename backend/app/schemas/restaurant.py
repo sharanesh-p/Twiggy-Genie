@@ -18,6 +18,7 @@ class MenuItemResponse(BaseModel):
     jain_friendly: bool = False
     spice_level: int | None = None
     allergens: list[str] = []
+    allergens_verified: bool = False
     price: float
     prep_minutes: int | None = None
     rating: float | None = None

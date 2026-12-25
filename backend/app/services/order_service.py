@@ -21,6 +21,7 @@ from app.core.exceptions import (
 from app.models.entities import (
     Cart,
     CartItem,
+    MenuItem,
     Order,
     OrderItem,
     OrderPreview,
@@ -40,9 +41,14 @@ from app.services.eta_service import compute_city_centers, estimate_delivery_eta
 from app.services.order_simulator import OrderStatusSimulator
 from app.services.preference_catalog import resolve_dish_image_url
 from app.services.safety_service import (
+    SafetyRejectionReason,
     TrustedSafetyContext,
     assert_dish_safe,
+    compute_cart_state_fingerprint,
+    evaluate_menu_item_safety,
+    has_valid_allergen_acknowledgement,
     load_trusted_safety_context,
+    raise_allergy_acknowledgement_required,
 )
 
 
@@ -129,6 +135,7 @@ def _validate_live_cart(
     *,
     lock_cart: bool = False,
     lock_user: bool = False,
+    rollback_before_allergy_raise: bool = False,
     safety_context: TrustedSafetyContext | None = None,
 ) -> tuple[Cart, list[dict], Decimal, int]:
     """Load and validate cart, enforcing open restaurant, safety policy, availability, and DB pricing."""
@@ -167,6 +174,10 @@ def _validate_live_cart(
     total_dec = Decimal("0.00")
     max_prep = 0
     snapshot_items: list[dict] = []
+    live_fp = compute_cart_state_fingerprint(
+        cart.restaurant_id,
+        [(ci.menu_item_id, ci.quantity, ci.menu_item.price) for ci in cart.items],
+    )
 
     for cart_item in cart.items:
         menu_item = cart_item.menu_item
@@ -175,7 +186,38 @@ def _validate_live_cart(
         if menu_item.restaurant_id != cart.restaurant_id:
             raise ConflictError("All order items must belong to the same restaurant.")
 
-        assert_dish_safe(trusted_context, menu_item)
+        decision = evaluate_menu_item_safety(trusted_context, menu_item)
+        if not decision.safe:
+            if decision.reason == SafetyRejectionReason.ALLERGEN_MATCH:
+                if not has_valid_allergen_acknowledgement(
+                    db,
+                    user_id=user_id,
+                    menu_item_id=menu_item.id,
+                    quantity=cart_item.quantity,
+                    matched_allergens=decision.matched_allergens,
+                    cart_fingerprint=live_fp,
+                ):
+                    target_item_id = menu_item.id
+                    target_qty = cart_item.quantity
+                    target_allergens = tuple(decision.matched_allergens)
+                    target_cart_item_id = cart_item.id
+                    if rollback_before_allergy_raise:
+                        # Roll back any in-flight preview claim BEFORE persisting the ack challenge
+                        db.rollback()
+                        menu_item = db.get(MenuItem, target_item_id)
+                        assert menu_item is not None
+                    raise_allergy_acknowledgement_required(
+                        db,
+                        user_id=user_id,
+                        menu_item=menu_item,
+                        quantity=target_qty,
+                        matched_allergens=target_allergens,
+                        cart_fingerprint=live_fp,
+                        purpose="checkout",
+                        cart_item_id=target_cart_item_id,
+                    )
+            else:
+                assert_dish_safe(trusted_context, menu_item)
 
         unit_price_dec = _to_money(menu_item.price)
         subtotal_dec = _to_money(unit_price_dec * cart_item.quantity)
@@ -191,6 +233,11 @@ def _validate_live_cart(
                 "quantity": cart_item.quantity,
                 "unit_price": float(unit_price_dec),
                 "subtotal": float(subtotal_dec),
+                "image_url": resolve_dish_image_url(
+                    menu_item.dataset_id,
+                    menu_item.name,
+                    menu_item.image_url,
+                ),
             }
         )
 
@@ -458,6 +505,7 @@ def create_order_from_preview(
             cleaned_user_id,
             lock_cart=True,
             lock_user=True,
+            rollback_before_allergy_raise=True,
             safety_context=safety_context,
         )
         live_fingerprint = _compute_cart_fingerprint(cart.restaurant_id, snapshot_items)

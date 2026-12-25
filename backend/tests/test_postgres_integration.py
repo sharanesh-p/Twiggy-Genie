@@ -40,6 +40,7 @@ from app.database.migrations import (  # noqa: E402
 from app.database.session import Base, get_db, normalize_database_url  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.entities import (  # noqa: E402
+    AllergyAcknowledgement,
     Cart,
     CartItem,
     MenuItem,
@@ -51,7 +52,7 @@ from app.models.entities import (  # noqa: E402
     Restaurant,
     User,
 )
-from app.schemas.cart import AddCartItemRequest  # noqa: E402
+from app.schemas.cart import AddCartItemRequest, UpdateCartItemRequest  # noqa: E402
 from app.schemas.order import CreateOrderRequest, OrderPreviewRequest  # noqa: E402
 from app.services import cart_service, order_service  # noqa: E402
 from dataset.seed import seed_database  # noqa: E402
@@ -422,6 +423,7 @@ def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
     assert MIGRATION_VERSION_006 in applied
     assert MIGRATION_VERSION_007 in applied
     assert MIGRATION_VERSION_008 in applied
+    assert "009_allergy_acknowledgements" in applied
 
     # Verify migration 007 and 008 columns added cleanly on PostgreSQL
     user_cols = {c["name"] for c in inspect(engine).get_columns("users")}
@@ -434,7 +436,7 @@ def test_postgres_m1_to_current_migration_preserves_data(isolated_pg) -> None:
     assert apply_migrations(engine) == []
 
     tables = set(inspect(engine).get_table_names())
-    assert {"order_previews", "order_status_history"}.issubset(tables)
+    assert {"order_previews", "order_status_history", "allergy_acknowledgements"}.issubset(tables)
 
     with engine.begin() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM restaurants")).scalar() == 120
@@ -825,5 +827,389 @@ def test_postgres_api_end_to_end_journey(isolated_pg) -> None:
         cancelled = client.post(f"/api/orders/{oid}/cancel", headers=headers)
         assert cancelled.status_code == 200
         assert cancelled.json()["order_status"] == OrderStatus.CANCELLED.value
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_postgres_migration_009_and_allergy_acknowledgement_hardening(isolated_pg) -> None:
+    """Verify clean migration 009, idempotency, lifecycle, expiry, cross-user & concurrent token consumption on PG."""
+    engine, session_factory, _db_name = isolated_pg
+
+    # 1. Clean PostgreSQL database migration + idempotent re-execution
+    Base.metadata.create_all(bind=engine)
+    applied = apply_migrations(engine)
+    assert "009_allergy_acknowledgements" in applied
+    assert apply_migrations(engine) == []
+
+    inspector = inspect(engine)
+    assert "allergy_acknowledgements" in set(inspector.get_table_names())
+    ack_cols = {c["name"] for c in inspector.get_columns("allergy_acknowledgements")}
+    assert {
+        "id",
+        "token",
+        "user_id",
+        "menu_item_id",
+        "quantity",
+        "matched_allergens",
+        "cart_fingerprint",
+        "purpose",
+        "created_at",
+        "expires_at",
+        "acknowledged_at",
+        "used_at",
+    }.issubset(ack_cols)
+
+    # Seed isolated restaurant + verified peanut dish
+    with session_factory() as db:
+        rest = Restaurant(
+            dataset_id="R909",
+            name="PG Allergy Test Kitchen",
+            city="Bengaluru",
+            cuisine="South Indian",
+            cuisine_type="South Indian",
+            description="Isolated PG test restaurant",
+            location="Bengaluru",
+            latitude=12.9716,
+            longitude=77.5946,
+            rating=4.5,
+            is_open=True,
+            is_available=True,
+        )
+        db.add(rest)
+        db.flush()
+        peanut_item = MenuItem(
+            dataset_id=None,
+            restaurant_id=rest.id,
+            name="Peanut Chikki",
+            veg_type="veg",
+            jain_friendly=True,
+            allergens=["peanut"],
+            allergens_verified=True,
+            price=120.0,
+            prep_minutes=5,
+            is_vegetarian=True,
+            is_available=True,
+        )
+        db.add(peanut_item)
+        db.commit()
+        peanut_item_id = peanut_item.id
+
+    def _override_get_db():
+        with session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        client = TestClient(app)
+        tok_a_jwt = client.post(
+            "/api/eval/token",
+            json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500},
+        ).json()["token"]
+        tok_b_jwt = client.post(
+            "/api/eval/token",
+            json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500},
+        ).json()["token"]
+        headers_a = {"Authorization": f"Bearer {tok_a_jwt}"}
+        headers_b = {"Authorization": f"Bearer {tok_b_jwt}"}
+        uid_a = client.get("/api/users/me", headers=headers_a).json()["user_id"]
+
+        # 2. Allergy acknowledgement creation
+        warn = client.post(
+            "/api/cart/items",
+            headers=headers_a,
+            json={"menu_item_id": peanut_item_id, "quantity": 1},
+        )
+        assert warn.status_code == 409
+        warn_body = warn.json()
+        assert warn_body["requires_allergy_acknowledgement"] is True
+        ack_token = warn_body["acknowledgement_token"]
+        assert ack_token.startswith("aa_")
+
+        # 3. Cross-user confirmation rejection
+        cross_resp = client.post(
+            f"/api/cart/allergy-acknowledgements/{ack_token}/confirm",
+            headers=headers_b,
+        )
+        assert cross_resp.status_code == 403
+
+        # 4. Correct-user confirmation
+        conf_resp = client.post(
+            f"/api/cart/allergy-acknowledgements/{ack_token}/confirm",
+            headers=headers_a,
+        )
+        assert conf_resp.status_code == 200
+        assert conf_resp.json()["acknowledged"] is True
+
+        # 5. Concurrent token-consumption protection (SELECT ... FOR UPDATE)
+        barrier = threading.Barrier(2)
+
+        def _consume_token() -> tuple[str, str | None]:
+            barrier.wait()
+            with session_factory() as thread_db:
+                try:
+                    cart_service.add_item_to_cart(
+                        db=thread_db,
+                        payload=AddCartItemRequest(
+                            menu_item_id=peanut_item_id,
+                            quantity=1,
+                            allergy_acknowledgement_token=ack_token,
+                        ),
+                        authenticated_user_id=uid_a,
+                    )
+                    return ("ok", None)
+                except ConflictError as exc:
+                    thread_db.rollback()
+                    return ("conflict", exc.message)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _i: _consume_token(), range(2)))
+
+        statuses = sorted(o[0] for o in outcomes)
+        assert statuses == ["conflict", "ok"], f"Expected exactly one winner, got: {outcomes}"
+
+        # 6. Single-use token enforcement (cart quantity must remain 1, reuse fails with 409)
+        cart_state = client.get("/api/cart/me", headers=headers_a).json()
+        assert cart_state["item_count"] == 1
+        assert cart_state["items"][0]["quantity"] == 1
+
+        reuse_resp = client.post(
+            "/api/cart/items",
+            headers=headers_a,
+            json={
+                "menu_item_id": peanut_item_id,
+                "quantity": 1,
+                "allergy_acknowledgement_token": ack_token,
+            },
+        )
+        assert reuse_resp.status_code == 409
+
+        # 7. Expired-token rejection (both confirm & use fail with 409)
+        warn_exp = client.post(
+            "/api/cart/items",
+            headers=headers_b,
+            json={"menu_item_id": peanut_item_id, "quantity": 1},
+        )
+        assert warn_exp.status_code == 409
+        exp_token = warn_exp.json()["acknowledgement_token"]
+        with session_factory() as db:
+            ack_row = db.scalar(
+                select(AllergyAcknowledgement).where(AllergyAcknowledgement.token == exp_token)
+            )
+            assert ack_row is not None
+            ack_row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            db.commit()
+
+        exp_confirm = client.post(
+            f"/api/cart/allergy-acknowledgements/{exp_token}/confirm",
+            headers=headers_b,
+        )
+        assert exp_confirm.status_code == 409
+
+        # Even if previously confirmed before expiry, expired token cannot be consumed
+        with session_factory() as db:
+            ack_row = db.scalar(
+                select(AllergyAcknowledgement).where(AllergyAcknowledgement.token == exp_token)
+            )
+            assert ack_row is not None
+            ack_row.acknowledged_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+            db.commit()
+
+        exp_use = client.post(
+            "/api/cart/items",
+            headers=headers_b,
+            json={
+                "menu_item_id": peanut_item_id,
+                "quantity": 1,
+                "allergy_acknowledgement_token": exp_token,
+            },
+        )
+        assert exp_use.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_postgres_concurrent_update_and_remove_cart_item_serialization(isolated_pg) -> None:
+    """Concurrent update_cart_item + remove_cart_item serialize via parent Cart lock without deadlocks or stale acks."""
+    engine, session_factory, _db_name = isolated_pg
+    Base.metadata.create_all(bind=engine)
+    apply_migrations(engine)
+
+    with session_factory() as db:
+        rest = Restaurant(
+            dataset_id="R915",
+            name="PG Lock Order Kitchen",
+            city="Bengaluru",
+            cuisine="South Indian",
+            cuisine_type="South Indian",
+            description="Concurrent cart mutation test restaurant",
+            location="Bengaluru",
+            latitude=12.9716,
+            longitude=77.5946,
+            rating=4.5,
+            is_open=True,
+            is_available=True,
+        )
+        db.add(rest)
+        db.flush()
+        safe_item = MenuItem(
+            dataset_id=None,
+            restaurant_id=rest.id,
+            name="Idli Sambar",
+            veg_type="veg",
+            jain_friendly=True,
+            allergens=[],
+            allergens_verified=True,
+            price=150.0,
+            prep_minutes=10,
+            is_vegetarian=True,
+            is_available=True,
+        )
+        peanut_item = MenuItem(
+            dataset_id=None,
+            restaurant_id=rest.id,
+            name="Peanut Chikki",
+            veg_type="veg",
+            jain_friendly=True,
+            allergens=["peanut"],
+            allergens_verified=True,
+            price=120.0,
+            prep_minutes=5,
+            is_vegetarian=True,
+            is_available=True,
+        )
+        db.add_all([safe_item, peanut_item])
+        db.commit()
+        safe_item_id = safe_item.id
+        peanut_item_id = peanut_item.id
+
+    def _override_get_db():
+        with session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        client = TestClient(app)
+        jwt_tok = client.post(
+            "/api/eval/token",
+            json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 1000},
+        ).json()["token"]
+        headers = {"Authorization": f"Bearer {jwt_tok}"}
+        uid = client.get("/api/users/me", headers=headers).json()["user_id"]
+
+        # Seed cart: [safe_item x1, peanut_item x1 (explicitly acknowledged)]
+        safe_add = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"menu_item_id": safe_item_id, "quantity": 1},
+        )
+        assert safe_add.status_code == 201
+        safe_ci_id = safe_add.json()["items"][0]["id"]
+
+        warn_add = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"menu_item_id": peanut_item_id, "quantity": 1},
+        )
+        assert warn_add.status_code == 409
+        tok_add = warn_add.json()["acknowledgement_token"]
+        assert client.post(f"/api/cart/allergy-acknowledgements/{tok_add}/confirm", headers=headers).status_code == 200
+        peanut_add = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={
+                "menu_item_id": peanut_item_id,
+                "quantity": 1,
+                "allergy_acknowledgement_token": tok_add,
+            },
+        )
+        assert peanut_add.status_code == 201
+        peanut_ci_id = next(i["id"] for i in peanut_add.json()["items"] if i["menu_item_id"] == peanut_item_id)
+
+        # Obtain and confirm a cart_update token for peanut_item qty 1 -> 2 against [safe x1, peanut x1]
+        warn_upd = client.patch(
+            f"/api/cart/items/{peanut_ci_id}",
+            headers=headers,
+            json={"quantity": 2},
+        )
+        assert warn_upd.status_code == 409
+        assert warn_upd.json()["purpose"] == "cart_update"
+        tok_upd = warn_upd.json()["acknowledgement_token"]
+        assert client.post(f"/api/cart/allergy-acknowledgements/{tok_upd}/confirm", headers=headers).status_code == 200
+
+        # Run update_cart_item(peanut -> 2) and remove_cart_item(safe) concurrently under parent Cart lock
+        barrier = threading.Barrier(2)
+
+        def _do_update() -> tuple[str, str, str | None]:
+            barrier.wait()
+            with session_factory() as tdb:
+                try:
+                    cart_service.update_cart_item(
+                        db=tdb,
+                        cart_item_id=peanut_ci_id,
+                        payload=UpdateCartItemRequest(
+                            quantity=2,
+                            allergy_acknowledgement_token=tok_upd,
+                        ),
+                        authenticated_user_id=uid,
+                    )
+                    return ("update", "ok", None)
+                except ConflictError as exc:
+                    tdb.rollback()
+                    return ("update", "conflict", exc.message)
+
+        def _do_remove() -> tuple[str, str, str | None]:
+            barrier.wait()
+            with session_factory() as tdb:
+                try:
+                    cart_service.remove_cart_item(
+                        db=tdb,
+                        cart_item_id=safe_ci_id,
+                        user_id=uid,
+                    )
+                    return ("remove", "ok", None)
+                except ConflictError as exc:
+                    tdb.rollback()
+                    return ("remove", "conflict", exc.message)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_upd = pool.submit(_do_update)
+            f_rem = pool.submit(_do_remove)
+            res_upd = f_upd.result(timeout=15)
+            res_rem = f_rem.result(timeout=15)
+
+        assert res_rem[1] == "ok", f"remove_cart_item unexpectedly failed: {res_rem}"
+        assert res_upd[1] in {"ok", "conflict"}, f"unexpected update outcome: {res_upd}"
+
+        # Final cart state and totals must be strictly consistent with the winning serialization
+        final_cart = client.get("/api/cart/me", headers=headers).json()
+        assert len(final_cart["items"]) == 1
+        remaining = final_cart["items"][0]
+        assert remaining["menu_item_id"] == peanut_item_id
+        if res_upd[1] == "ok":
+            # Serialization A: update committed before remove -> [peanut x2]
+            assert remaining["quantity"] == 2
+            assert final_cart["item_count"] == 2
+            assert final_cart["total_amount"] == 240.0
+        else:
+            # Serialization B: remove committed before update -> [peanut x1]
+            assert remaining["quantity"] == 1
+            assert final_cart["item_count"] == 1
+            assert final_cart["total_amount"] == 120.0
+
+        # Neither old token may be reused or authorize checkout on the changed cart fingerprint
+        reuse_upd = client.patch(
+            f"/api/cart/items/{peanut_ci_id}",
+            headers=headers,
+            json={"quantity": 2, "allergy_acknowledgement_token": tok_upd},
+        )
+        assert reuse_upd.status_code == 409
+
+        prev = client.post(
+            "/api/orders/preview",
+            headers=headers,
+            json={"delivery_address": "12 MG Road, Bengaluru"},
+        )
+        assert prev.status_code == 409
+        assert prev.json().get("requires_allergy_acknowledgement") is True
     finally:
         app.dependency_overrides.clear()

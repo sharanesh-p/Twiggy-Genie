@@ -30,11 +30,12 @@ export function setStoredAccessToken(token) {
 }
 
 export class ApiError extends Error {
-  constructor(message, status = 0, kind = 'api') {
+  constructor(message, status = 0, kind = 'api', data = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.kind = kind; // 'network' | 'config' | 'session' | 'validation' | 'api'
+    this.data = data;
   }
 }
 
@@ -115,7 +116,7 @@ async function request(path, options = {}) {
     kind = 'validation';
   }
 
-  throw new ApiError(detail, response.status, kind);
+  throw new ApiError(detail, response.status, kind, payload);
 }
 
 export const api = {
@@ -124,12 +125,12 @@ export const api = {
     return request('/api/chat/health');
   },
 
-  sendChatMessage({ userId, message, sessionId = null, deliveryAddress = null, confirmOrder = false }) {
+  sendChatMessage({ userId = null, message, sessionId = null, deliveryAddress = null, confirmOrder = false }) {
     const body = {
-      user_id: userId,
       message,
       confirm_order: confirmOrder,
     };
+    if (userId) body.user_id = userId;
     if (sessionId) body.session_id = sessionId;
     if (deliveryAddress) body.delivery_address = deliveryAddress;
     return request('/api/chat', {
@@ -138,12 +139,12 @@ export const api = {
     });
   },
 
-  confirmPendingOrder({ sessionId, userId, confirm, deliveryAddress = null }) {
+  confirmPendingOrder({ sessionId, userId = null, confirm, deliveryAddress = null }) {
     const body = {
       session_id: sessionId,
-      user_id: userId,
       confirm,
     };
+    if (userId) body.user_id = userId;
     if (deliveryAddress) body.delivery_address = deliveryAddress;
     return request('/api/chat/confirm', {
       method: 'POST',
@@ -151,9 +152,9 @@ export const api = {
     });
   },
 
-  getChatSessionHistory(sessionId, userId) {
-    const qs = new URLSearchParams({ user_id: userId });
-    return request(`/api/chat/sessions/${encodeURIComponent(sessionId)}?${qs.toString()}`);
+  getChatSessionHistory(sessionId, userId = null) {
+    const qs = userId ? `?${new URLSearchParams({ user_id: userId }).toString()}` : '';
+    return request(`/api/chat/sessions/${encodeURIComponent(sessionId)}${qs}`);
   },
 
   getPreferenceCatalog({ search = '', diet = '', excludeAllergens = [] } = {}) {
@@ -292,22 +293,34 @@ export const api = {
     return request('/api/cart/me', { method: 'DELETE' });
   },
 
-  addToCart({ menuItemId, quantity }) {
+  addToCart({ menuItemId, quantity, allergyAcknowledgementToken = null }) {
+    const body = {
+      menu_item_id: menuItemId,
+      quantity,
+    };
+    if (allergyAcknowledgementToken) {
+      body.allergy_acknowledgement_token = allergyAcknowledgementToken;
+    }
     return request('/api/cart/items', {
       method: 'POST',
-      body: JSON.stringify({
-        menu_item_id: menuItemId,
-        quantity,
-      }),
+      body: JSON.stringify(body),
     });
   },
 
-  updateCartItem({ cartItemId, quantity }) {
+  updateCartItem({ cartItemId, quantity, allergyAcknowledgementToken = null }) {
+    const body = { quantity };
+    if (allergyAcknowledgementToken) {
+      body.allergy_acknowledgement_token = allergyAcknowledgementToken;
+    }
     return request(`/api/cart/items/${cartItemId}`, {
       method: 'PATCH',
-      body: JSON.stringify({
-        quantity,
-      }),
+      body: JSON.stringify(body),
+    });
+  },
+
+  confirmAllergyAcknowledgement(token) {
+    return request(`/api/cart/allergy-acknowledgements/${encodeURIComponent(token)}/confirm`, {
+      method: 'POST',
     });
   },
 

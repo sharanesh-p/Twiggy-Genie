@@ -34,6 +34,8 @@ export function FoodResultCard({
     setAdding(false);
     if (res?.ok) {
       setFeedback({ type: 'success', text: 'Added to cart' });
+    } else if (res?.requiresAllergyAcknowledgement) {
+      setFeedback({ type: 'warning', text: 'Allergy warning — please confirm or cancel.' });
     } else {
       setFeedback({ type: 'error', text: res?.error || 'Could not add item' });
     }

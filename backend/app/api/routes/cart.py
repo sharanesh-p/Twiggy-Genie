@@ -7,7 +7,12 @@ from app.api.dependencies.auth import get_current_user
 from app.core.exceptions import ForbiddenError
 from app.database.session import get_db
 from app.models.entities import User
-from app.schemas.cart import AddCartItemRequest, CartResponse, UpdateCartItemRequest
+from app.schemas.cart import (
+    AddCartItemRequest,
+    AllergyAcknowledgementConfirmResponse,
+    CartResponse,
+    UpdateCartItemRequest,
+)
 from app.schemas.common import ErrorResponse
 from app.services import cart_service, safety_service
 
@@ -70,6 +75,34 @@ def add_cart_item(
         authenticated_user_id=current_user.user_id,
         safety_context=safety_context,
     )
+
+
+@router.post(
+    "/allergy-acknowledgements/{token}/confirm",
+    response_model=AllergyAcknowledgementConfirmResponse,
+    summary="Explicitly acknowledge a profile allergy warning",
+    description=(
+        "Record explicit account-holder acknowledgement confirming a conflicting dish is "
+        "being ordered for someone else who does not have the declared allergy."
+    ),
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized"},
+        403: {"model": ErrorResponse, "description": "Acknowledgement belongs to another user"},
+        404: {"model": ErrorResponse, "description": "Token not found"},
+        409: {"model": ErrorResponse, "description": "Expired, used, invalidated, or safety conflict"},
+    },
+)
+def confirm_allergy_acknowledgement(
+    token: str = Path(..., min_length=8, max_length=120, description="Allergy acknowledgement token"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AllergyAcknowledgementConfirmResponse:
+    result = safety_service.confirm_allergy_acknowledgement(
+        db=db,
+        token=token,
+        authenticated_user_id=current_user.user_id,
+    )
+    return AllergyAcknowledgementConfirmResponse(**result)
 
 
 @router.get(

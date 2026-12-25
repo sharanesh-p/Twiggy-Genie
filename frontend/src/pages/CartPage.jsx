@@ -22,6 +22,8 @@ export function CartPage() {
     cart,
     cartLoading,
     cartError,
+    allergyNotice,
+    setAllergyNotice,
     refreshCart,
     updateCartQuantity,
     removeCartItem,
@@ -44,6 +46,16 @@ export function CartPage() {
     setPreview(null);
     setCheckoutMsg(null);
   }, [authUser?.user_id, authUser?.delivery_address]);
+
+  useEffect(() => {
+    if (allergyNotice && (allergyNotice.action === 'checkout' || allergyNotice.action === 'update')) {
+      setCheckoutMsg({
+        type: allergyNotice.type === 'success' ? 'success' : 'warning',
+        text: allergyNotice.text,
+      });
+      setAllergyNotice(null);
+    }
+  }, [allergyNotice, setAllergyNotice]);
 
   const handleUpdateQty = async (cartItemId, quantity) => {
     if (busyItemId !== null || clearingCart || checkoutBusy) return;
@@ -86,6 +98,12 @@ export function CartPage() {
     setCheckoutBusy(false);
     if (res.ok) {
       setPreview(res.preview);
+    } else if (res.requiresAllergyAcknowledgement) {
+      setPreview(null);
+      setCheckoutMsg({
+        type: 'warning',
+        text: 'Please review and respond to the allergy warning before continuing checkout.',
+      });
     } else {
       setPreview(null);
       setCheckoutMsg({ type: 'error', text: res.error });

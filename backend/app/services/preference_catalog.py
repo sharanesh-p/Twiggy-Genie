@@ -151,9 +151,29 @@ def clear_image_manifest_cache() -> None:
     load_official_dataset_ids.cache_clear()
 
 
+_LEGACY_CUISINE_RESTAURANT_IMAGES: dict[str, str] = {
+    "north indian": "/images/restaurants/north-indian-1.webp",
+    "south indian": "/images/restaurants/south-indian-1.webp",
+    "chinese": "/images/restaurants/chinese-1.webp",
+    "pan-asian": "/images/restaurants/chinese-1.webp",
+    "pan asian": "/images/restaurants/chinese-1.webp",
+    "biryani": "/images/restaurants/biryani-1.webp",
+    "hyderabadi": "/images/restaurants/biryani-1.webp",
+    "healthy": "/images/restaurants/healthy-1.webp",
+    "healthy & salads": "/images/restaurants/healthy-1.webp",
+    "street food": "/images/restaurants/street-food-1.webp",
+    "chaat": "/images/restaurants/street-food-1.webp",
+    "seafood": "/images/restaurants/seafood-1.webp",
+    "coastal": "/images/restaurants/seafood-1.webp",
+    "desserts": "/images/restaurants/desserts-1.webp",
+    "bakery": "/images/restaurants/desserts-1.webp",
+}
+
+
 def resolve_restaurant_image_url(
     dataset_id: str | None,
     stored_image_url: str | None = None,
+    cuisine: str | None = None,
 ) -> str | None:
     """Resolve restaurant image URL, preferring authoritative manifest mapping over stale DB URLs."""
     manifest = load_image_manifest()
@@ -163,6 +183,11 @@ def resolve_restaurant_image_url(
             return str(manifest_url).strip()
     if is_valid_image_url(stored_image_url):
         return str(stored_image_url).strip()
+    if cuisine:
+        key = " ".join(str(cuisine).strip().lower().split())
+        fallback = _LEGACY_CUISINE_RESTAURANT_IMAGES.get(key)
+        if is_valid_image_url(fallback):
+            return fallback
     return None
 
 

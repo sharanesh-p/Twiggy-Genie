@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatINR, formatOrderStatus } from '../utils/formatters';
+import { FoodImage } from './FoodImage';
 import { FoodResultCard } from './FoodResultCard';
 import { MarkdownContent } from './MarkdownContent';
 import { MenuItemCard } from './MenuItemCard';
@@ -47,6 +48,75 @@ function sanitizeContradictoryEmptyMessage(content, { hasMatchingItems, hasResta
   return hasMatchingItems
     ? 'Here are the matching dishes I found:'
     : 'Here are the matching restaurants I found:';
+}
+
+const MENU_COMPACT_PRESERVE_REGEX =
+  /\b(allerg(?:y|ic|en|ens)|cannot|can['’]t|couldn['’]t|sorry|unable|refus(?:e|ed|ing)|unsafe|conflict(?:s|ing)?|avoid|restrict(?:ed|ion|ions)|instead|alternative(?:s)?|safe option(?:s)?|dietary|budget|exceeds?|not safe|unavailable|not available|warning|acknowledge|someone else|filtered out|prohibited|won['’]t|shouldn['’]t|exclude(?:d|s)?)\b/i;
+
+const BULLET_LINE_REGEX = /^\s*(?:[-*•]|\d+[.)])\s+/;
+const TABLE_ROW_REGEX = /^\s*\|.+\|\s*$/;
+const TABLE_SEP_REGEX = /^\s*\|[\s:-]+(?:\|[\s:-]+)+\|\s*$/;
+
+function compactMenuMessageWhenCardsPresent(content, menuGroups) {
+  if (!content || !Array.isArray(menuGroups)) return content;
+  const nonEmptyGroups = menuGroups.filter(
+    (g) => Array.isArray(g.items) && g.items.length > 0
+  );
+  if (nonEmptyGroups.length === 0) return content;
+
+  const text = String(content);
+  const lines = text.split(/\n+/);
+  const proseText = lines
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line &&
+        !BULLET_LINE_REGEX.test(line) &&
+        !TABLE_ROW_REGEX.test(line) &&
+        !/^note:/i.test(line)
+    )
+    .join(' ');
+  if (proseText && MENU_COMPACT_PRESERVE_REGEX.test(proseText)) {
+    return content;
+  }
+
+  const bulletCount = (text.match(/^\s*(?:[-*•]|\d+[.)])\s+/gm) || []).length;
+  const tableDataRowCount = lines.filter(
+    (line) => TABLE_ROW_REGEX.test(line) && !TABLE_SEP_REGEX.test(line)
+  ).length;
+  const dishNames = [];
+  for (const group of nonEmptyGroups) {
+    for (const item of group.items) {
+      if (item?.name && String(item.name).trim().length >= 3) {
+        dishNames.push(String(item.name).trim().toLowerCase());
+      }
+    }
+  }
+  const lower = text.toLowerCase();
+  const mentionedCount = new Set(dishNames.filter((n) => lower.includes(n))).size;
+  if (bulletCount < 3 && tableDataRowCount < 4 && mentionedCount < 3) return content;
+
+  const restNames = [
+    ...new Set(
+      nonEmptyGroups
+        .map((g) => String(g.restaurant?.name || '').trim())
+        .filter(Boolean)
+    ),
+  ];
+  let intro = 'Here is the menu you requested.';
+  if (restNames.length === 1) {
+    intro = `Here is the menu for ${restNames[0]}.`;
+  } else if (restNames.length === 2) {
+    intro = `Here are the menus for ${restNames[0]} and ${restNames[1]}.`;
+  } else if (restNames.length > 2) {
+    intro = `Here are the menus for ${restNames.slice(0, -1).join(', ')}, and ${restNames[restNames.length - 1]}.`;
+  }
+
+  const noteLines = text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => /^note:/i.test(line));
+  return noteLines.length > 0 ? `${intro}\n\n${noteLines.join('\n')}` : intro;
 }
 
 export function ChatMessage({
@@ -105,12 +175,15 @@ export function ChatMessage({
     (item) => item.restaurant_is_available === false
   );
   const sortedRestaurants = sortRestaurantsByAvailability(restaurants);
-  const displayContent = isUser
+  const rawDisplayContent = isUser
     ? message.content
     : sanitizeContradictoryEmptyMessage(message.content, {
         hasMatchingItems: sortedMatchingItems.length > 0,
         hasRestaurants: sortedRestaurants.length > 0,
       });
+  const displayContent = isUser
+    ? rawDisplayContent
+    : compactMenuMessageWhenCardsPresent(rawDisplayContent, menuGroups);
 
   const orderStatusInfo = message.order ? formatOrderStatus(message.order.order_status) : null;
 
@@ -192,13 +265,45 @@ export function ChatMessage({
           return (
             <div key={`menu-${gIdx}`} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
               {group.restaurant && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                    Menu — {group.restaurant.name} ({group.items.length} items)
-                  </span>
-                  <span className={`avail-badge ${restaurantOpen ? 'open' : 'closed'}`}>
-                    {restaurantOpen ? 'Open' : 'Unavailable'}
-                  </span>
+                <div
+                  className="card"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    padding: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div className="order-item-thumb-wrap" style={{ width: 64, height: 64 }}>
+                    <FoodImage
+                      src={group.restaurant.image_url}
+                      alt={group.restaurant.name}
+                      variant="restaurant"
+                    />
+                  </div>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '0.96rem', color: 'var(--text-primary)' }}>
+                        {group.restaurant.name}
+                      </strong>
+                      <span className={`avail-badge ${restaurantOpen ? 'open' : 'closed'}`}>
+                        {restaurantOpen ? 'Open' : 'Unavailable'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                      {[
+                        group.restaurant.cuisine_type || group.restaurant.cuisine,
+                        group.restaurant.rating != null
+                          ? `★ ${Number(group.restaurant.rating).toFixed(1)}`
+                          : null,
+                        group.restaurant.location || group.restaurant.city,
+                        `${group.items.length} ${group.items.length === 1 ? 'item' : 'items'}`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  </div>
                 </div>
               )}
               <div className="inline-results-grid" aria-label="Menu results">
