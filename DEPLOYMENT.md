@@ -6,7 +6,7 @@ Twiggy Genie is deployed as three independent services backed by a persistent ma
 
 1. **Genie Web Application (`frontend/`)** — Static React + Vite SPA served over HTTPS.
 2. **Twiggy Commerce Backend (`backend/`)** — FastAPI REST & AI orchestration service served over HTTPS.
-3. **Twiggy MCP Server (`mcp_server/`)** — Official Python MCP SDK (`mcp==2.4.0`) server exposing 9 ordering tools via Streamable HTTP (`/mcp`) over HTTPS.
+3. **Twiggy MCP Server (`mcp_server/`)** — Official Python MCP SDK (`mcp==2.4.0`) server exposing 8 canonical ordering tools via Streamable HTTP (`/mcp`) over HTTPS.
 4. **Managed PostgreSQL Database** — Persistent relational storage for restaurants, menus, carts, and orders.
 
 > **Important Database Rule:** Never deploy SQLite onto an ephemeral container filesystem (such as Render, Railway, Cloud Run, or serverless platforms) without a persistent volume—container restarts will wipe cart and order history. Use managed PostgreSQL (`DATABASE_URL`) in production.
@@ -85,7 +85,7 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 ## 7. Health Checks
 
 - **Backend Health:** `GET https://<backend-host>/health` -> `{"status": "ok", ...}`
-- **AI & MCP Connectivity:** `GET https://<backend-host>/api/chat/health` -> verifies LLM configuration and live MCP tool discovery (`9` tools) without exposing keys.
+- **AI & MCP Connectivity:** `GET https://<backend-host>/api/chat/health` -> verifies LLM configuration and live MCP tool discovery (`8` tools) without exposing keys.
 - **MCP Server Health:** `GET https://<mcp-host>/health` -> `{"status": "ok", "transport": "streamable-http", ...}`
 
 ## 8. Common Deployment Errors
@@ -98,5 +98,10 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 
 ## 9. Deployment Status
 
-- **Live Application URL:** *Not yet deployed (requires cloud hosting account/approval).*
-- **Live MCP Endpoint:** *Not yet deployed (requires cloud hosting account/approval).*
+- **Live Web Application:** https://twiggy-genie-web.onrender.com
+- **Live Backend:** https://twiggy-genie-backend-zmq0.onrender.com
+- **Live MCP Streamable HTTP Endpoint:** https://twiggy-genie-mcp-nk7m.onrender.com/mcp
+- **Backend deployment verified:** Render deployment `dep-dcn54vqvcj2c73cjj05g`, commit `4041d9c`, status `Live` (25 December 2026).
+- **Service verification:** Frontend routes tested returned HTTP 200; backend `/health` and `/api/chat/health` returned HTTP 200; chat health reported Gemini configured, MCP connected, and 8 tools; MCP `/health` returned HTTP 200.
+- **Production verification boundary:** Read-only production smoke tests passed. Authenticated production ordering mutations, real payment, and restaurant fulfillment were not executed. The isolated end-to-end suite verified cart and checkout preview through the confirmation boundary without creating an order.
+- **Database lifecycle:** The current Render Free PostgreSQL instance is scheduled to expire on **21 January 2027**. Plan migration/backup before expiry; do not assume ongoing persistence beyond that date.
