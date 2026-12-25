@@ -1,3 +1,5 @@
+> **Current production baseline (verified 25 December 2026):** Twiggy Genie is deployed at https://twiggy-genie-web.onrender.com, with the FastAPI backend at https://twiggy-genie-backend-zmq0.onrender.com and the Streamable HTTP MCP endpoint at https://twiggy-genie-mcp-nk7m.onrender.com/mcp. The deployed MCP server exposes **8 canonical tools** and the backend reports Gemini configured with MCP connected. Production smoke testing verified service health and security headers; authenticated production mutations, payment, and restaurant fulfillment were intentionally not exercised. See [DEPLOYMENT.md](DEPLOYMENT.md) for current status and verification boundaries.
+
 # Twiggy Genie
 
 **Twiggy Genie** is an AI-powered food ordering platform built for the **India AI Open Round 2** challenge. It enables users to discover restaurants, browse menus, manage carts, place orders, and track order statuses through natural-language conversations powered by the **Model Context Protocol (MCP)**.
@@ -54,12 +56,12 @@ Twiggy-Genie/
 │   │   └── favicon.svg       # Twiggy Genie SVG icon
 │   ├── src/
 │   │   ├── components/       # Sidebar, RestaurantCard, MenuItemCard, CartPanel, ChatMessage, OrderConfirmationCard
-│   │   ├── context/          # AppContext managing prototype session, cart, orders, chat, and health
+│   │   ├── context/          # AppContext managing authenticated user, cart, orders, chat, and health
 │   │   ├── pages/            # ChatPage, RestaurantsPage, CartPage, OrdersPage
 │   │   ├── services/         # Fetch API client reading VITE_API_BASE_URL
 │   │   ├── styles/           # Responsive warm food-tech CSS design system
 │   │   ├── test/             # Vitest + React Testing Library test suite
-│   │   ├── utils/            # INR/date formatters and prototype browser session helpers
+│   │   ├── utils/            # INR/date formatters and authentication/session helpers
 │   │   ├── App.jsx           # Router and responsive layout shell
 │   │   └── main.jsx          # React entry point
 │   ├── index.html            # HTML shell loading Plus Jakarta Sans & /src/main.jsx
@@ -266,7 +268,7 @@ If `LLM_API_KEY` or `LLM_MODEL` is missing or left as a placeholder, `POST /api/
 ### 4. Example Natural-Language Interactions
 
 1. `"Find a South Indian restaurant near Jayanagar."` -> invokes `search_restaurants`
-2. `"Show me its vegetarian menu."` -> invokes `get_restaurant_menu`
+2. `"Show me its vegetarian menu."` -> invokes `get_menu`
 3. `"Add two Mysore Masala Dosas to my cart."` -> invokes `add_to_cart`
 4. `"Place my order to 42 MG Road, Bengaluru."` -> summarizes cart and sets `requires_confirmation: true`
 5. `"Yes, confirm my order."` (or `POST /api/chat/confirm` with `confirm: true`) -> invokes `place_order` and returns the real order ID and status
@@ -343,7 +345,7 @@ npm run build
 - All sensitive credentials (such as `LLM_API_KEY` and database credentials) must be stored in environment variables via a local `.env` file.
 - `.env` and `*.db` files are excluded from version control via `.gitignore`.
 - Use `.env.example` as the template when setting up a local development environment.
-- **Prototype Identity Limitation & M1 Authentication Status:**
+- **JWT Authentication & Profile:**
   - M1 adds Argon2id password hashing, JWT Bearer authentication (`JWT_SECRET_KEY`, `JWT_ALGORITHM`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`), `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/users/me`, `/api/users/{user_id}` (owner-only), and the exact competition evaluation endpoint `POST /api/eval/token`.
   - **Standalone Authentication & Profile Pages:**
     - `/login` (`frontend/src/pages/LoginPage.jsx`): standalone Sign In card (no sidebar or mobile topbar) with validation, password visibility toggle, loading/duplicate-submit guards, and links to `/signup` and `/restaurants`.
@@ -363,7 +365,7 @@ npm run build
 - **Approximate Delivery ETA (`backend/app/services/eta_service.py`):**
   - `ETA = prep_minutes + ceil((haversine_km / DEFAULT_DELIVERY_SPEED_KMH) * 60)` (default speed `25.0 km/h`).
   - At the restaurant level (before a specific dish is selected), `prep_minutes` uses the minimum `prep_minutes` across matching dishes (or all restaurant dishes). Falls back to deterministic dataset-derived city-centre mean coordinates when `origin_lat`/`origin_lng` are omitted; never fabricates customer coordinates or claims live traffic data.
-- **Authenticated & Concurrency-Safe Cart (`GET/DELETE /api/cart/me`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{cart_item_id}`, owner-only `GET /api/cart/{user_id}`):** strictly JWT-authenticated, single-restaurant, quantity `1..50`, open-restaurant (`is_open` & `is_available`), `Decimal`-safe DB pricing. Uses `UNIQUE(user_id)` on `carts`, `UNIQUE(cart_id, menu_item_id)` on `cart_items`, PostgreSQL `SELECT ... FOR UPDATE` row locks, SQLite `PRAGMA busy_timeout=5000`, atomic SQL quantity increments (`quantity = quantity + delta`), and `IntegrityError` retry so concurrent calls cannot create duplicate rows or lose updates.
+- **Authenticated & Concurrency-Safe Cart (`GET/DELETE /api/cart/me`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{cart_item_id}`, owner-only `GET /api/cart/{user_id}`):** strictly JWT-authenticated, multi-restaurant, quantity `1..50`, open-restaurant (`is_open` & `is_available`), `Decimal`-safe DB pricing. Uses `UNIQUE(user_id)` on `carts`, `UNIQUE(cart_id, menu_item_id)` on `cart_items`, PostgreSQL `SELECT ... FOR UPDATE` row locks, SQLite `PRAGMA busy_timeout=5000`, atomic SQL quantity increments (`quantity = quantity + delta`), and `IntegrityError` retry so concurrent calls cannot create duplicate rows or lose updates.
 - **Preview-Confirmation Checkout & Idempotency:**
   - `POST /api/orders/preview` returns an expiring, cryptographically random `confirmation_id` bound to the authenticated user, delivery address, and SHA-256 cart fingerprint (`ORDER_CONFIRMATION_EXPIRE_MINUTES=10`).
   - `POST /api/orders` claims `OrderPreview` atomically via conditional `UPDATE` (plus `FOR UPDATE` on PostgreSQL and unique `order_id` constraint), rejects mismatched delivery addresses (`409` requiring re-preview), rolls back the claim on any failure, revalidates open restaurant, item availability, DB prices, and fingerprint atomically, and clears the cart only on success.
@@ -385,15 +387,15 @@ npm run build
     export TEST_POSTGRES_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"
     cd backend && python scripts/run_postgres_tests.py
     ```
-  - *Verification Status:* Prepared and skipped locally (`4 skipped`) because Docker and PostgreSQL server binaries are not installed in the current Windows environment; live Render PostgreSQL was intentionally left untouched.
+  - *Verification Status:* The latest local regression run skipped 7 PostgreSQL-specific tests because `TEST_POSTGRES_URL` was unset. A previous PostgreSQL 16 run passed 7/7 before commit `4041d9c`; the live Render database was not used for destructive or integration tests.
 
 ## Current Project Status
 
 - **Stage 1 (Initial Setup):** Completed repository cloning, modular folder structure, environment templates, `.gitignore`, and architectural documentation.
 - **Stage 2 (Commerce Backend, Database & Core APIs):** Implemented SQLAlchemy models (`Restaurant`, `MenuItem`, `Cart`, `CartItem`, `Order`, `OrderItem`), idempotent seed dataset (`dataset/restaurants.json`, `dataset/seed.py`), core REST APIs (`/api/restaurants`, `/api/cart`, `/api/orders`), mandatory order ownership checks, Swagger `/docs`, and pytest verification.
-- **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 9 commerce tools, backend REST integration, and Streamable HTTP pytest verification.
-- **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, bounded in-memory session store, `/api/chat` endpoints, and automated tests.
-- **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), prototype browser session management, Vitest suite, Vite production build, and browser visual verification.
+- **Stage 3 (Twiggy MCP Server):** Implemented `Twiggy Genie MCP Server` (`mcp>=2.0.0`, `MCPServer` over Streamable HTTP at `/mcp`) with all 8 canonical commerce tools, backend REST integration, and Streamable HTTP pytest verification.
+- **Stage 4 (AI Assistant & LLM Integration):** Implemented modular `BaseLLMProvider` (`OpenAICompatibleLLMProvider` + `GeminiLLMProvider`), Streamable HTTP `MCPClient`, `ChatOrchestrator` with server-enforced order confirmation & cart fingerprint verification, database-backed conversation store, `/api/chat` endpoints, and automated tests.
+- **Stage 5 (Genie Web Application):** Implemented responsive React + Vite frontend (`ChatPage`, `RestaurantsPage`, `CartPage`, `OrdersPage`, `OrderConfirmationCard`), JWT-authenticated login, signup, and profile management, Vitest suite, Vite production build, and browser visual verification.
 - **Stage 6 (Final Integration & Deployment Readiness):** Added production exception/CORS/debug hardening, PostgreSQL `psycopg[binary]` & URL normalization, MCP `/health` route, full E2E integration tests, `render.yaml`, Dockerfiles, `DEPLOYMENT.md`, and `SUBMISSION.md`.
 - **Persistent Chat Sessions Update:** Replaced `InMemoryConversationStore` with `DatabaseConversationStore` backed by SQLAlchemy `chat_sessions` and `chat_messages` tables so conversation history and pending order confirmations survive backend restarts and deployments (`31` backend tests, `4` MCP tests, `3` frontend tests).
 - **Official Round 2 Dataset & Database Foundation:** Integrated unmodified official `twiggy_genie_v1` dataset (`120` restaurants `R001`–`R120`, `3,000` dishes `D0001`–`D3000`, `40` intents), added `dataset_id` mapping and all dataset columns to `Restaurant` and `MenuItem`, added versioned non-destructive migrations (`backend/app/database/migrations.py`), and verified (`37` backend tests, `5` MCP tests, `4` frontend tests + production build).
@@ -404,6 +406,8 @@ npm run build
     - `--mode live` (or `--mode live --limit 25` for at least 25 end-to-end cases): Runs the configured LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`) and fails fast (exit code `2`) if credentials are missing or placeholders.
   - **Evidence-based scoring (`PASS` / `FAIL` / `REQUIRES_REVIEW`):** Empty carts/menus, missing city-compatible dataset records (Intent #5 Paneer Biryani in Pune; Intents #15 & #29 Chicken Biryani in Delhi/Pune), and generic replies return `REQUIRES_REVIEW` rather than vacuous `PASS`es, are excluded from pass rates, and cause nonzero CLI exit code `1`. `asks_again_above_2000` requires a real backend cart `> ₹2,000`, active `OrderPreview`, high-value reconfirmation gate (`₹3,430` official `D0076` test in `test_m6_evaluation.py`), and zero premature orders.
   - Reports (`eval_<mode>_latest.json` and `.md`, redacted and gitignored) are written to `backend/evaluation_results/`.
+  - **Latest live-provider run (25 intents, isolated test DB):** 13 PASS, 1 ERROR, 11 REQUIRES_REVIEW, 15 NOT_RUN; strict pass rate 52%. This is an engineering evaluation result, not an official competition score. The error was a transient MCP failure; unresolved review cases include known dataset coverage gaps. Do not present this as a 100% evaluation pass.
+
   - Run from `backend/`:
     ```bash
     python -m app.evaluation.cli --mode offline

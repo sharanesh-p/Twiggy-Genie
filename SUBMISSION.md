@@ -7,20 +7,20 @@
 https://github.com/sharanesh-p/Twiggy-Genie.git
 
 ## 3. Live Application URL
-Not yet deployed (deployment blueprint [`render.yaml`](render.yaml) and [`DEPLOYMENT.md`](DEPLOYMENT.md) are prepared; blocked pending hosting account credentials and LLM API key configuration).
+https://twiggy-genie-web.onrender.com
 
 ## 4. Public MCP Endpoint
-Not yet deployed (locally verified over Streamable HTTP at `http://localhost:8001/mcp` with `GET /health`).
+https://twiggy-genie-mcp-nk7m.onrender.com/mcp
 
 ## 5. Three-Line Project Description
 Twiggy Genie is an AI-powered food ordering platform that lets users discover restaurants, browse menus, manage carts, and track orders through natural-language conversations.
-Its Model Context Protocol (MCP) server exposes 9 schema-validated commerce tools over Streamable HTTP so configurable LLM assistants can execute real backend actions without duplicating domain logic.
-Users complete real orders backed by SQLite/PostgreSQL persistence through a server-enforced cart-fingerprint and delivery-address confirmation gate before order creation.
+Its Model Context Protocol (MCP) server exposes 8 authenticated, schema-validated commerce tools over Streamable HTTP so configurable LLM assistants can execute real backend actions without duplicating domain logic.
+The backend supports order creation only after a server-enforced cart-fingerprint, delivery-address, and explicit-confirmation gate; payment processing and external restaurant/courier fulfillment are not integrated or verified.
 
 ## 6. Main Features
 - Natural-language food ordering powered by dynamic MCP tool discovery and execution.
-- 9 MCP tools (`search_restaurants`, `get_restaurant_menu`, `add_to_cart`, `get_cart`, `update_cart_item`, `remove_cart_item`, `place_order`, `get_order_status`, `get_user_orders`).
-- Commerce REST APIs with single-restaurant cart locking, availability checks, backend-calculated pricing, and immutable order item snapshots.
+- 8 canonical MCP tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`).
+- Commerce REST APIs with multi-restaurant cart grouping and atomic parent checkout / child-order creation, availability checks, backend-calculated pricing, and immutable order item snapshots.
 - Server-enforced order confirmation gate (`POST /api/chat/confirm`) preventing unconfirmed or stale-cart orders.
 - Responsive React + Vite web application with Genie Chat, inline Restaurant/Menu/Confirmation cards, Discover Restaurants, Cart, and My Orders views.
 - Pluggable LLM provider layer (`openai_compatible` / `openai` and `gemini`) with strict server-side credential isolation.
@@ -34,26 +34,33 @@ Users complete real orders backed by SQLite/PostgreSQL persistence through a ser
 - **Testing:** `pytest` (`anyio`), `vitest`, `@testing-library/react`
 
 ## 8. Architecture Summary
-The React SPA (`frontend/`) communicates exclusively with the FastAPI Commerce Backend (`backend/`) over REST/HTTPS. The backend manages database persistence, commerce rules, bounded in-memory chat history, and AI orchestration, connecting as an MCP client over Streamable HTTP to the standalone Python MCP Server (`mcp_server/`), which invokes backend REST endpoints so commerce rules remain centralized.
+The React SPA (`frontend/`) communicates exclusively with the FastAPI Commerce Backend (`backend/`) over REST/HTTPS. The backend manages database persistence, commerce rules, database-backed conversation history, and AI orchestration, connecting as an MCP client over Streamable HTTP to the standalone Python MCP Server (`mcp_server/`), which invokes backend REST endpoints so commerce rules remain centralized.
 
 ## 9. Testing Results
-- **Backend & AI Orchestration (`backend/` `pytest`):** 25 passed, 0 failed (isolated SQLite DBs; mocked `ScriptedLLMProvider` for AI tests + real Streamable HTTP MCP execution).
-- **MCP Server (`mcp_server/` `pytest`):** 4 passed, 0 failed (real Streamable HTTP `ClientSession` against FastAPI backend + isolated SQLite DB).
-- **Frontend (`frontend/` `npm test` & `npm run build`):** 3 passed, 0 failed in Vitest (mocked `/api/chat` and `/api/chat/confirm`); Vite production bundle built cleanly.
-- **Browser Visual & REST Verification:** Verified desktop (`1440x900`) and mobile (`390x844`) UI against live FastAPI (`:8000`) and MCP Server (`:8001/mcp`).
-- **Live Paid LLM Verification:** Not tested (no live `LLM_API_KEY` configured in this environment).
+- **Backend & AI Orchestration (`backend/` `pytest`):** 251 passed, 7 skipped (isolated SQLite DBs; mocked `ScriptedLLMProvider` for AI tests + real Streamable HTTP MCP execution).
+- **MCP Server (`mcp_server/` `pytest`):** 8 passed, 0 failed (real Streamable HTTP `ClientSession` against FastAPI backend + isolated SQLite DB).
+- **Frontend (`frontend/` `npm test` & `npm run build`):** 56 passed, 0 failed in Vitest (mocked `/api/chat` and `/api/chat/confirm`); Vite production bundle built cleanly.
+- **Production browser smoke test:** Chrome 159 checked the deployed frontend at desktop (`1440x900`), tablet (`768x1024`), and mobile (`390x844`) viewports. Five screenshots were captured; public routes returned HTTP 200, protected routes redirected signed-out visitors to `/login`, with zero console errors, failed HTTP requests, or viewport overflow. Authenticated production UI journeys were not tested.
+- **Live Gemini evaluation (isolated test database):** 25 official intents were executed with the real Gemini provider and real Streamable HTTP MCP integration: 13 PASS, 1 ERROR, 11 REQUIRES_REVIEW, and 15 NOT_RUN; strict pass rate 52%. This is an engineering evaluation result, not an official competition score. The error was a transient MCP failure; unresolved review cases include known dataset coverage gaps. This run is not a substitute for authenticated production ordering verification.
 
 ## 10. Known Limitations
-- **Prototype Identity:** `user_id` is an unauthenticated browser/session identifier (no JWT or OAuth login); ownership checks prevent cross-user access given a `user_id`, not cryptographic identity proofing.
-- **In-Memory Chat Sessions:** Conversation history is stored in process memory (`InMemoryConversationStore`) capped at `CHAT_HISTORY_LIMIT` and resets when the backend restarts.
-- **Order Lifecycle Scope:** Orders initialize in `PLACED` status without a payment gateway, taxes/delivery fees, or background courier simulation.
-- **Deployment & Live LLM:** Cloud deployment and live LLM calls await external hosting credentials and an LLM API key.
+- **Authenticated identity:** Customer REST routes and all 8 canonical MCP tools use verified JWT Bearer authentication. The production read-only smoke audit confirmed unauthenticated and malformed-token probes were rejected; it did not exercise an authenticated production mutation.
+- **Conversation persistence:** Conversation state is stored through the database-backed conversation store; verify configured database durability and retention separately.
+- **Order Lifecycle Scope:** The application creates and tracks internal order records with simulated status transitions. No third-party payment gateway or external restaurant/courier fulfillment integration is included or verified. Checkout totals/fees are backend-calculated; do not represent them as payment captures or tax invoices.
+- **Deployment & Live LLM:** The web application, backend, and MCP service are deployed on Render. Backend chat health reported Gemini configured and MCP connected on 25 December 2026. Production order creation, payment, and restaurant fulfillment were not verified.
 
 ## 11. Final Submission Checklist
 - [x] Modular repository (`backend/`, `mcp_server/`, `frontend/`, `dataset/`, `documentation/`)
 - [x] No hardcoded secrets, `.env`, or `.db` files committed
-- [x] Backend & MCP automated tests passing (`25 + 4 = 29` pytest tests)
-- [x] Frontend automated tests & production build passing (`3` Vitest tests + `vite build`)
-- [x] `README.md`, `ARCHITECTURE.md`, `DEPLOYMENT.md`, `SUBMISSION.md`, and `render.yaml` ready
-- [ ] Configure live `LLM_API_KEY` & `LLM_MODEL` and verify live LLM ordering
-- [ ] Deploy services via `render.yaml` (or Dockerfiles) and set live URLs
+- [x] Backend regression: 251 passed, 7 PostgreSQL-specific tests skipped because `TEST_POSTGRES_URL` was not set
+- [x] MCP regression: 8 passed
+- [x] Frontend regression: 56 passed; Vite production build passed
+- [x] `README.md`, `ARCHITECTURE.md`, `DEPLOYMENT.md`, and `SUBMISSION.md` refreshed against the production baseline
+- [ ] Review and correct legacy `render.yaml` hostnames/configuration before any future Blueprint sync
+- [x] Deploy frontend, backend, and MCP services and publish live URLs
+- [x] Verify production health endpoints, security headers, MCP tool discovery, and read-only auth rejection
+- [x] Verify safe isolated cart/checkout journey through explicit-confirmation boundary
+- [ ] Complete competition submission and 20-minute AI walkthrough
+- [ ] Plan PostgreSQL backup/migration before Render Free database expiry (21 January 2027)
+
+> **Submission evidence boundary:** Production health and read-only checks are verified. The safe end-to-end test ran against isolated test infrastructure and deliberately stopped before order creation. Do not claim payment processing or restaurant fulfillment is implemented/verified unless separately demonstrated.
