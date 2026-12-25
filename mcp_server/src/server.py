@@ -15,6 +15,10 @@ from src.config import get_mcp_settings
 
 logger = logging.getLogger(__name__)
 
+# Cap matching_items returned over Streamable HTTP so broad queries (e.g. "veg")
+# stay safely below the MCP Python SDK's 1 MiB (1,048,576-byte) SSE event limit.
+MAX_SEARCH_MATCHING_ITEMS = 50
+
 
 def _require_non_empty(value: str, field_name: str) -> str:
     cleaned = value.strip()
@@ -155,11 +159,15 @@ def create_mcp_server(
                 )
                 food_results = food_payload.get("results", [])
                 if food_results:
+                    total_item_count = len(food_results)
+                    truncated = total_item_count > MAX_SEARCH_MATCHING_ITEMS
+                    bounded_results = food_results[:MAX_SEARCH_MATCHING_ITEMS]
+
                     seen_rest_ids: set[int] = set()
                     matched_restaurants: list[dict[str, Any]] = []
                     matching_items: list[dict[str, Any]] = []
 
-                    for entry in food_results:
+                    for entry in bounded_results:
                         rest = entry["restaurant"]
                         item = entry["item"]
                         if rest["id"] not in seen_rest_ids:
@@ -179,15 +187,24 @@ def create_mcp_server(
                             }
                         )
 
-                    return {
+                    payload: dict[str, Any] = {
                         "success": True,
                         "match_type": "food_items",
                         "query": cleaned_search,
                         "count": len(matched_restaurants),
                         "item_count": len(matching_items),
+                        "total_item_count": total_item_count,
+                        "truncated": truncated,
                         "restaurants": matched_restaurants,
                         "matching_items": matching_items,
                     }
+                    if truncated:
+                        payload["message"] = (
+                            f"Showing top {len(matching_items)} of {total_item_count} matching dishes. "
+                            "Results are truncated; narrow your search using location, cuisine, or a "
+                            "more specific dish name to see additional safe matches."
+                        )
+                    return payload
 
                 # No dish matched; check if query matches a restaurant name/cuisine directly
                 restaurants = await client.search_restaurants(

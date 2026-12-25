@@ -766,3 +766,60 @@ async def test_mcp_server_unavailable_returns_503_and_degraded_health(
         )
         assert chat_resp.status_code == 503
         assert "unavailable" in chat_resp.json()["detail"].lower()
+
+
+@pytest.mark.anyio
+async def test_mcp_client_unwraps_nested_exception_group_and_redacts_secrets(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nested BaseExceptionGroup leaf errors are logged clearly with secrets redacted and zero retries."""
+    from contextlib import asynccontextmanager
+    import logging
+
+    from mcp.shared.exceptions import MCPError
+
+    import app.services.mcp_client as mcp_client_mod
+    from app.core.exceptions import ServiceUnavailableError
+
+    fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.supersecret"
+    leaf_exc = MCPError(
+        code=-32000,
+        message=(
+            f"SSE stream failed: Server-sent event exceeded the 1048576 byte limit. "
+            f"Authorization: Bearer {fake_jwt} api_key=sk-secretvalue123"
+        ),
+    )
+    inner_group = BaseExceptionGroup("unhandled errors in a TaskGroup", [leaf_exc])
+    outer_group = BaseExceptionGroup("unhandled errors in a TaskGroup", [inner_group])
+
+    attempts = 0
+
+    @asynccontextmanager
+    async def _failing_streamable_http(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise outer_group
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(mcp_client_mod, "streamable_http_client", _failing_streamable_http)
+
+    client = MCPClient(server_url="http://127.0.0.1:8999/mcp")
+    with caplog.at_level(logging.ERROR, logger="app.services.mcp_client"):
+        with pytest.raises(ServiceUnavailableError, match="unavailable"):
+            await client.call_tool(
+                "add_to_cart",
+                {"menu_item_id": 1, "quantity": 1},
+                auth_token=fake_jwt,
+            )
+
+    # Zero blind retries on tool calls (mutation safety)
+    assert attempts == 1
+
+    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "MCPError" in combined
+    assert "1048576 byte limit" in combined
+    assert "unhandled errors in a TaskGroup" not in combined
+    assert fake_jwt not in combined
+    assert "sk-secretvalue123" not in combined
+    assert "[REDACTED]" in combined

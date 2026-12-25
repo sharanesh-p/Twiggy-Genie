@@ -627,3 +627,102 @@ async def test_mcp_discovery_enforces_stored_profile_and_concurrent_safety_isola
     finally:
         backend_app.dependency_overrides.clear()
         engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_mcp_broad_veg_search_is_bounded_below_1mib_and_preserves_safety(tmp_path) -> None:
+    """Broad 'veg' search over Streamable HTTP stays well below 1 MiB, caps at 50 items, and preserves safety."""
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from app.database.session import Base, get_db
+    from app.main import app as backend_app
+    from dataset.seed import seed_database
+
+    db_file = tmp_path / "broad_veg_mcp.db"
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_fks(dbapi_conn, _rec) -> None:
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SM = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=Session)
+    with SM() as seed_s:
+        seed_database(seed_s)
+
+    def _override_get_db():
+        with SM() as s:
+            yield s
+
+    backend_app.dependency_overrides[get_db] = _override_get_db
+    try:
+        tok = await issue_eval_token(
+            backend_app,
+            diet="veg",
+            allergens=["peanut"],
+            city="Delhi",
+            budget=350,
+        )
+        async with open_mcp_session(backend_app, auth_token=tok) as session:
+            tools_res = await session.list_tools()
+            assert len(tools_res.tools) == 8
+
+            raw_res = await session.call_tool("search_restaurants", {"search": "veg"})
+            assert not raw_res.is_error
+
+            raw_text = "\n".join(
+                getattr(b, "text", "") for b in (raw_res.content or []) if getattr(b, "text", None)
+            )
+            payload_bytes = len(raw_text.encode("utf-8"))
+            assert payload_bytes < 1_048_576
+            assert payload_bytes < 250_000
+
+            data = _parse_tool_payload(raw_res)
+            assert data["success"] is True
+            assert data["match_type"] == "food_items"
+            assert data["item_count"] == 50
+            assert len(data["matching_items"]) == 50
+            assert data["total_item_count"] > 50
+            assert data["truncated"] is True
+            assert "location" in data["message"].lower()
+            assert "cuisine" in data["message"].lower()
+
+            # Restaurant references match returned items cleanly
+            rest_ids = {r["restaurant_id"] for r in data["restaurants"]}
+            assert len(rest_ids) == data["count"]
+            for item in data["matching_items"]:
+                assert item["restaurant_id"] in rest_ids
+                # Stored safety filtering applied before truncation
+                assert item["veg_type"] == "veg"
+                assert item["is_vegetarian"] is True
+                assert "peanut" not in (item["allergens"] or [])
+                assert item["allergens_verified"] is True
+
+            # Ranking preserved: open & available items never follow closed/unavailable items
+            saw_unavailable = False
+            for item in data["matching_items"]:
+                is_active = bool(item["restaurant_is_open"]) and bool(item["restaurant_is_available"])
+                if not is_active:
+                    saw_unavailable = True
+                elif saw_unavailable:
+                    pytest.fail("Ranking violated: active restaurant appeared after closed/unavailable one.")
+
+            # Narrow search is not truncated and keeps exact counts
+            narrow_res = await session.call_tool(
+                "search_restaurants",
+                {"search": "Dal Makhani", "location": "Bengaluru"},
+            )
+            assert not narrow_res.is_error
+            narrow = _parse_tool_payload(narrow_res)
+            assert narrow["match_type"] == "food_items"
+            assert narrow["truncated"] is False
+            assert narrow["total_item_count"] == narrow["item_count"] <= 50
+    finally:
+        backend_app.dependency_overrides.clear()
+        engine.dispose()

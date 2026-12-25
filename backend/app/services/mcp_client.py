@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
+import re
 from typing import Any
 
 import httpx2
@@ -14,6 +15,50 @@ from mcp.shared.exceptions import MCPError
 from app.core.exceptions import ServiceUnavailableError
 
 logger = logging.getLogger(__name__)
+
+_BEARER_HEADER_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]+")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|secret)\s*([:=])\s*['\"]?[^\s,;\"'}]+"
+)
+
+
+def _redact_sensitive_text(text: str) -> str:
+    """Scrub Bearer tokens, Authorization headers, JWTs, and secret assignments from log text."""
+    redacted = _BEARER_HEADER_RE.sub(r"\1[REDACTED]", text)
+    redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _JWT_RE.sub("[REDACTED_JWT]", redacted)
+    redacted = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", redacted)
+    return redacted
+
+
+def _format_exception_summary(
+    exc: BaseException,
+    *,
+    max_leaves: int = 8,
+    max_depth: int = 8,
+) -> str:
+    """Unwrap nested BaseExceptionGroup instances into safe, readable leaf error summaries."""
+    leaves: list[str] = []
+
+    def _walk(err: BaseException, depth: int) -> None:
+        if len(leaves) >= max_leaves:
+            return
+        if isinstance(err, BaseExceptionGroup) and depth < max_depth and err.exceptions:
+            for sub in err.exceptions:
+                _walk(sub, depth + 1)
+                if len(leaves) >= max_leaves:
+                    return
+            return
+        msg = _redact_sensitive_text(str(err).strip())
+        if len(msg) > 400:
+            msg = msg[:400] + "..."
+        label = type(err).__name__
+        leaves.append(f"{label}: {msg}" if msg else label)
+
+    _walk(exc, 0)
+    return " | ".join(leaves) if leaves else type(exc).__name__
 
 
 @dataclass(frozen=True)
@@ -84,12 +129,20 @@ class MCPClient:
                             for tool in result.tools
                         ]
         except httpx2.TimeoutException as exc:
-            logger.warning("Timed out discovering MCP tools from %s: %s", self.server_url, exc)
+            logger.warning(
+                "Timed out discovering MCP tools from %s: %s",
+                self.server_url,
+                _format_exception_summary(exc),
+            )
             raise ServiceUnavailableError(
                 "Timed out connecting to Twiggy MCP Server. Please verify the MCP server is running."
             ) from exc
         except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
-            logger.error("Failed to discover MCP tools from %s: %s", self.server_url, exc)
+            logger.error(
+                "Failed to discover MCP tools from %s: %s",
+                self.server_url,
+                _format_exception_summary(exc),
+            )
             raise ServiceUnavailableError(
                 "Twiggy MCP Server is unavailable or unreachable."
             ) from exc
@@ -116,12 +169,20 @@ class MCPClient:
                         await session.initialize()
                         result = await session.call_tool(tool_name, arguments)
         except httpx2.TimeoutException as exc:
-            logger.warning("MCP tool '%s' timed out: %s", tool_name, exc)
+            logger.warning(
+                "MCP tool '%s' timed out: %s",
+                tool_name,
+                _format_exception_summary(exc),
+            )
             raise ServiceUnavailableError(
                 f"Timed out waiting for MCP tool '{tool_name}'."
             ) from exc
         except (httpx2.HTTPError, MCPError, OSError, ExceptionGroup) as exc:
-            logger.error("MCP communication error calling '%s': %s", tool_name, exc)
+            logger.error(
+                "MCP communication error calling '%s': %s",
+                tool_name,
+                _format_exception_summary(exc),
+            )
             raise ServiceUnavailableError(
                 "Twiggy MCP Server is unavailable or encountered a communication error."
             ) from exc
