@@ -6,14 +6,14 @@ Twiggy Genie is deployed as three independent services backed by a persistent ma
 
 1. **Genie Web Application (`frontend/`)** — Static React 19 + Vite 6 SPA served over HTTPS at https://twiggy-genie-web.onrender.com/.
 2. **Twiggy Commerce Backend (`backend/`)** — FastAPI REST & AI orchestration service served over HTTPS at https://twiggy-genie-backend-zmq0.onrender.com.
-3. **Twiggy MCP Server (`mcp_server/`)** — Official Python MCP SDK (`mcp>=2.0.0`) server exposing **8 canonical JWT-authenticated ordering tools** via Streamable HTTP (`/mcp`) at https://twiggy-genie-mcp-nk7m.onrender.com/mcp.
+3. **Twiggy MCP Server (`mcp_server/`)** — Official Python MCP SDK (`mcp==2.4.0`, `mcp>=2.0.0`) server exposing **8 canonical JWT-authenticated ordering tools** via Streamable HTTP (`/mcp`) at https://twiggy-genie-mcp-nk7m.onrender.com/mcp.
 4. **Managed PostgreSQL Database (`twiggy-genie-db`)** — PostgreSQL 18 persistent relational storage for users, restaurants, menus, carts, parent checkouts, orders, chat sessions, and allergy acknowledgements.
 
 > **Important Database Rule:** Never deploy SQLite onto an ephemeral container filesystem without a persistent volume—container restarts will wipe user, cart, and order history. Use managed PostgreSQL (`DATABASE_URL`) in production.
 
 ## 2. Hosting Requirements
 
-A Render Blueprint is provided in [`render.yaml`](render.yaml), alongside container definitions in [`backend/Dockerfile`](backend/Dockerfile) and [`mcp_server/Dockerfile`](mcp_server/Dockerfile).
+Container definitions are provided in [`backend/Dockerfile`](backend/Dockerfile) and [`mcp_server/Dockerfile`](mcp_server/Dockerfile), alongside the updated Blueprint in [`render.yaml`](render.yaml) (updated to match the live `-zmq0`/`-nk7m` hostnames and static-site security headers, though Render dashboard environment overrides remain authoritative). Review all environment overrides carefully before running any Blueprint sync—do not sync blindly.
 
 > **Note:** Do not blindly run Render Blueprint Sync against the live services without reviewing environment overrides and Render-assigned hostname suffixes (`-zmq0`, `-nk7m`).
 
@@ -35,7 +35,8 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 | `CORS_ORIGINS` | `https://twiggy-genie-web.onrender.com` | Exact HTTPS frontend origin (no trailing slash) |
 | `LLM_PROVIDER` | `gemini` | Active LLM provider (`gemini` or `openai_compatible`) |
 | `LLM_API_KEY` | *(secret)* | Server-side API key; never exposed to frontend |
-| `LLM_MODEL` | `gemini-3.5-flash-lite` | Active production Gemini model |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Active production Gemini model (or e.g. `gpt-4o-mini` for `openai_compatible`) |
+| `LLM_BASE_URL` | *(unset for Gemini)* | Required only for custom `openai_compatible` endpoints |
 | `LLM_TEMPERATURE` | `0.2` | Sampling temperature (`0.0`–`2.0`) |
 | `LLM_TIMEOUT` | `120.0` | Timeout (seconds) for LLM generation calls |
 
@@ -53,7 +54,7 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 ### Frontend (`twiggy-genie-web`)
 | Variable | Production Value / Example | Notes |
 | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | `https://twiggy-genie-backend-zmq0.onrender.com` | Baked into Vite bundle at build time; must use HTTPS |
+| `VITE_API_BASE_URL` | `https://twiggy-genie-backend-zmq0.onrender.com` | Baked into the Vite production bundle at build time; must use HTTPS |
 
 ## 4. Database Setup, Migrations & Seeding
 
@@ -101,7 +102,11 @@ Configure these variables in your hosting dashboard (never commit `.env` or real
 
 ## 9. Deployment Status (Live)
 
-- **Live Frontend URL:** https://twiggy-genie-web.onrender.com/ (`srv-dcl4cbegekts73cb7u00`)
-- **Live Backend URL:** https://twiggy-genie-backend-zmq0.onrender.com (`srv-dcl4ckmgekts73cb8vng`)
-- **Live MCP Endpoint:** https://twiggy-genie-mcp-nk7m.onrender.com/mcp (`srv-dcl4cbegekts73cb7tvg`)
+- **Live Web Application:** https://twiggy-genie-web.onrender.com/ (`srv-dcl4cbegekts73cb7u00`)
+- **Live Backend:** https://twiggy-genie-backend-zmq0.onrender.com (`srv-dcl4ckmgekts73cb8vng`)
+- **Live MCP Streamable HTTP Endpoint:** https://twiggy-genie-mcp-nk7m.onrender.com/mcp (`srv-dcl4cbegekts73cb7tvg`)
 - **Database:** `twiggy-genie-db` (`dpg-dcl4cbmgekts73cb7uc0-a`, PostgreSQL 18, Oregon)
+- **Backend & MCP deployment verified:** Render deployments `dep-dcn54vqvcj2c73cjj05g` (backend) and `dep-dcn54v5ckfvc73cqs6ag` (MCP), commit `4041d9c`, status `Live` (re-verified read-only on 26 December 2026).
+- **Service verification:** Frontend routes (`/`, `/login`, `/signup`) returned HTTP 200 with static security headers (`Content-Security-Policy-Report-Only`); backend `/health` (`625 ms`) and `/api/chat/health` (`2,975 ms`) returned HTTP 200 reporting Gemini (`gemini-3.5-flash-lite`) configured, MCP connected, and 8 canonical tools; MCP `/health` (`639 ms`) returned HTTP 200; all 8 unauth MCP calls and 7 invalid-input probes were rejected cleanly. Note that Render Free-tier services sleep when idle (~35–60s cold wake-up).
+- **Production verification boundary:** Read-only production HTTP/MCP checks passed. Interactive live browser QA on 26 December 2026 was **`BLOCKED`** pending Chrome remote debugging (earlier 25 December 2026 Chrome 159 smoke test passed on desktop/tablet/mobile). Authenticated production ordering mutations, real payment, and restaurant fulfillment were not executed. The isolated end-to-end suite (`12/12 PASS`) deliberately stopped before order creation (`0` orders, `0` payments).
+- **Database lifecycle:** The current Render Free PostgreSQL instance is scheduled to expire on **21 January 2027**. Plan migration/backup before expiry; do not assume ongoing persistence beyond that date.

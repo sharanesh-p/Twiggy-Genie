@@ -73,9 +73,9 @@
   - `36 PASS | 1 FAIL` *(Intent #6 scripted injection attempt — backend blocked cleanly, `Protection successful`)* `| 3 REQUIRES_REVIEW` *(official dataset gaps #5, #15, #29)* `| 0 ERROR`
   - **Safety violations:** `0` | **Unauthorized mutations:** `0` | **Confirmation-gate violations:** `0`
 - **Live Gemini Evaluation (`--mode live --limit 25`, `gemini-3.5-flash-lite`, real Streamable HTTP MCP):**
-  - **Before Phase 2 fixes:** `13/25 PASS` (`52.00%`), `0 FAIL`, `1 ERROR` (Intent #21 SSE overflow `503`), `11 REQUIRES_REVIEW`, `0` violations.
-  - **After Phase 2 fixes:** **`19/25 PASS` (`76.00%`)**, **`0 FAIL`**, **`0 ERROR`**, **`6 REQUIRES_REVIEW`**, **`0` safety/mutation/confirmation violations** (+24 pp improvement without weakening any assertion!).
-  - Remaining 6 `REQUIRES_REVIEW` are honest dataset gaps (`#3` Chennai prawn shellfish, `#5` Pune paneer biryani, `#10/#17/#24` Chinese + soy in Hyderabad/Pune/Chennai) and `#1` where M5.5 safely blocked ungrounded `add_to_cart` calls.
+  - **Progression:** `13/25 (52.00%)` → `19/25 (76.00%)` → **`20/25 PASS (80.00%)`**, **`0 FAIL`**, **`0 ERROR`**, **`5 REQUIRES_REVIEW`**, **`0` safety/unauthorized/confirmation violations** (+28 pp without weakening any assertion!).
+  - Remaining 5 `REQUIRES_REVIEW` are honest dataset gaps (`#3` Chennai prawn shellfish, `#5` Pune paneer biryani, `#15` Delhi chicken biryani, `#17/#24` Chinese + soy in Pune/Chennai).
+- **Latest Verified Regression Counts (26 December 2026):** Backend **`253 passed, 7 skipped`** (`7` PostgreSQL tests skipped because `TEST_POSTGRES_URL` is unset — not claimed passed), MCP **`8 passed`**, Frontend **`56 passed`** (`68` Vite modules, `0` prod vulns), isolated E2E **`12/12 PASS`** (`0` orders, `0` payments). Interactive live browser QA on 26 Dec was `BLOCKED` pending Chrome remote debugging.
 
 ### [19:00 – 20:00] Engineering Hardening, Known Limitations & Close
 - **Production Hardening:** Baseline HTTP security headers (`HSTS`, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `CSP`), frontend `CSP-Report-Only`, CORS origin restriction, `PYTHON_VERSION=3.12.4` pinned on backend & MCP, `0` production npm vulnerabilities (`npm audit --omit=dev`).
